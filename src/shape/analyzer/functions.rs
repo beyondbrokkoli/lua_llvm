@@ -241,14 +241,6 @@ impl Analyzer {
         self.fn_scope_entries.push(self.walk.scopes.len());
         let mut result = Ok(());
         self.with_scope(|an| {
-            // Card 9 (S15): the stored param's cell is a fiction the
-            // lattice can see — a ghost whose mint the call sites feed
-            // with the argument's aliases. The binding carries it so the
-            // reads through the param mint borrower ghosts chained to
-            // the same base, and the stores see it in their obj aliases;
-            // the walk's own param face is Pending, so the binding types
-            // as a table of unknown cells (the checker owns the real
-            // face through the call's signature).
             let mut cell_ghosts: Vec<(String, usize)> = Vec::new();
             for p in params {
                 if an
@@ -260,9 +252,6 @@ impl Analyzer {
                     cell_ghosts.push((p.clone(), g));
                 }
             }
-            // Card 47: the param binding's key — the fn body's
-            // scope, gen 0 (Binding::new). Re-walks replace it,
-            // exactly as the by-name map did.
             let depth = an.walk.scopes.len() - 1;
             let scope = an.walk.scopes.last_mut().unwrap();
             for p in params {
@@ -356,10 +345,6 @@ impl Analyzer {
             return;
         }
         for (d, cap) in &severed {
-            // the capture-sever archive: the binding's real sites, read
-            // BEFORE the poison erases them — a later rebind's
-            // rebind_death consults this archive for the displaced
-            // value's release (the poison left it nothing to grant)
             if let Ok((_, bind)) = self.resolve(cap) {
                 let sites: BTreeSet<usize> = bind
                     .aliases

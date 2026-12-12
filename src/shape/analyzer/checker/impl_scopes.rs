@@ -59,26 +59,6 @@ impl Checker {
         key: Option<BindingKey>,
     ) -> Result<(), Diagnostic> {
         if let Some(frame) = self.frames.last_mut() {
-            // Lua law: a same-scope redeclaration shadows — the new
-            // binding replaces the old in this frame. Safe by
-            // construction: captures resolve through their recorded
-            // definition-site facts (env_faces, stamped at creation),
-            // and the walk plans the displaced binding's release
-            // (rebind_death), so the shadow can neither hijack an
-            // existing closure's capture nor leak its row.
-            //
-            // Card 59, the residual face: "existing closure" is not
-            // the only consumer. A closure created LATER — inside an
-            // expansion of this body, where the capture stamp
-            // resolves through the live stack — must still answer
-            // for the binding the walk pinned, not for the shadow.
-            // The displacement therefore archives the victim's type
-            // under its recorded key, and the capture stamps read
-            // the archive first. An unrecorded victim (no key stamp
-            // — the desync the corpus must never show) archives
-            // nothing: today's resolution, unchanged.
-            // first-write-wins: a re-checked expansion displaces
-            // the same binding again with the same type.
             if let Some(victim) = frame.keys.get(&name).cloned()
                 && key.is_some()
                 && let Some(victim_ty) = frame.types.get(&name)
@@ -92,7 +72,6 @@ impl Checker {
             frame.types.insert(name, ty);
             return Ok(());
         }
-        // root: the chunk body is one block, and Lua shadows there too.
         self.cur_decls.insert(name.clone());
         let (view, _) = self.view_type(lat, &name, &self.decl_snap);
         if view != Some(ty.clone()) {
@@ -101,10 +80,6 @@ impl Checker {
         Ok(())
     }
 
-    // Card 59: the walk's recorded key for this very decl/assign —
-    // the resolution authority for the frame's key stamps and the
-    // displacement archive. Unrecorded shapes (the desync the
-    // corpus must never show) install no stamp: today's behavior.
     pub(super) fn recorded_key(&self, stmt: NodeId, name: &str) -> Option<BindingKey> {
         self.bind_keys_all.get(&(stmt, name.to_string())).cloned()
     }
@@ -195,17 +170,6 @@ impl Checker {
         depth: usize,
     ) -> Result<Ty, Diagnostic> {
         if depth == 0 {
-            // A depth-0 capture stamped inside an expansion must see the
-            // expansion's carried view of the root binding — the
-            // enclosing closure's stamped face — not the per-statement
-            // walk snapshot: the walk runs ahead of the checker, so by
-            // the expansion's line it has already absorbed the nested
-            // bodies' stores into the binding's shape, and a stamp from
-            // that snapshot pins the store's type instead of the
-            // definition-site one. Outside an expansion the frames hold
-            // block locals only, and a depth-0 capture never names one
-            // of those (the walk would have recorded the shadow's own
-            // depth), so the lookup falls through to root unchanged.
             if let Some(ty) = self.frames_resolve(name) {
                 return Ok(lat.resolve(&ty));
             }

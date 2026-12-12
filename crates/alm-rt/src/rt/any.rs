@@ -3,15 +3,6 @@ use std::ptr;
 
 use super::*;
 
-// The decode table (NaN64-design.md §4.2) — still the only runtime unpack,
-// confined to this module plus the driver's boundary renderer. The tag is
-// the cell word's top 16 bits; arg kinds and cell tags are two namespaces
-// and never mix in one expression (design §5.2).
-
-/// The named fatal behind the raw-48-bit pointer encoding (design §3): a
-/// payload pointer that does not fit the lane would silently mis-decode
-/// under LA57 — it fatals loudly instead. Row pointers are not gated by
-/// this; `valid_slot_addr` still owns the table-row bits.
 #[inline]
 fn guard_payload_addr(addr: u64) {
     if addr >> 48 != 0 {
@@ -48,27 +39,16 @@ pub extern "C" fn alm_any_print(v: u64) {
             }
         }
         ALM_CELL_BIGINT => {
-            // Content-addressed pool pointer in libalm_async.so — deref
-            // and print the value (design §1.1: stable for the process
-            // lifetime, which is what makes this deref safe).
             let p = ptr::with_exposed_provenance::<i64>((v & ALM_CELL_PAYLOAD) as usize);
             print!("{}", unsafe { *p });
         }
         t if t >= NAN64_FLOAT_MIN => print!("{}", any_as_float_unchecked(v)),
-        // Reserved tags 0x0005..=0x0007 have no consumer: show the raw
-        // word rather than guessing (design §12.5) — visible, never silent.
         _ => print!("{v:#x}?"),
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alm_any_eq(l: u64, r: u64) -> i32 {
-    // Ruling 2 (NaN64-design.md §2): float vs float is IEEE 754 `==` —
-    // NaN == NaN is false (the pre-15 raw i128 compare made
-    // identical-payload NaNs true) and -0.0 == +0.0 is true. Everything
-    // else stays bitwise: cross-tag Int == Flt stays false, Str and
-    // BigInt are interned-pointer equality with value semantics (the
-    // pools are content-addressed), nil == nil is true.
     if any_is_float(l) && any_is_float(r) {
         return i32::from(any_as_float_unchecked(l) == any_as_float_unchecked(r));
     }
@@ -96,11 +76,6 @@ pub extern "C" fn alm_any_len(v: u64) -> i64 {
     }
 }
 
-/// The single i64 -> Any router (Ruling 1, NaN64-design.md §1.3): an
-/// inline i48 when the value fits `[-2^47, 2^47-1]`, else an interned
-/// BigInt in the process-wide pool. The mint law is by value, so the two
-/// representations never hold the same number and `alm_any_eq` needs no
-/// cross-representation comparison.
 #[unsafe(no_mangle)]
 pub extern "C" fn alm_any_from_int(v: i64) -> u64 {
     if ((v << 16) >> 16) == v {
@@ -132,9 +107,6 @@ pub unsafe extern "C" fn alm_any_from_str(p: *const u8) -> u64 {
 }
 
 pub(crate) unsafe fn any_of_word(w: &[u8]) -> u64 {
-    // Every arm rides a mint law: the router for ints (out-of-i48-range
-    // CLI words intern into the pool), the canonicalizing pack for
-    // floats — a raw to_bits() anywhere is a NaN64 violation (§4.1).
     match classify_word(w) {
         AnyWord::Int(v) => alm_any_from_int(v),
         AnyWord::Float(v) => alm_any_from_float(v),

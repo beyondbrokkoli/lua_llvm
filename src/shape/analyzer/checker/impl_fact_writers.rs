@@ -76,17 +76,6 @@ impl Checker {
         self.ffi_verbs.insert(call.id(), verb);
     }
 
-    // Card 48: the analyzer's interleave hands the checker the
-    // statement's recorded binding resolutions before check_stmt —
-    // keyed by (stmt id, name) and expression id over the whole
-    // subtree, so the recursive check_block faces resolve nested
-    // statements from the same maps. The walk of the statement
-    // completes before its check, so the records are whole.
-    // Card 59: the (stmt id, name)-keyed records are ALSO merged
-    // into a persistent map — keys are unique per decl/assign, so
-    // an expansion's re-check of an earlier statement's body still
-    // reads the recorded key of the decl it re-checks (the
-    // displacement archive's authority).
     pub(crate) fn set_stmt_keys(
         &mut self,
         binds: BTreeMap<String, BindingKey>,
@@ -108,10 +97,6 @@ impl Checker {
             && let Some(mint) = self.ffi_mints.get_mut(&expr.id())
         {
             mint.name = name.to_string();
-            // Card 48: the cap lands on the DECLARED binding's key.
-            // An unrecorded target (a desync the corpus must never
-            // show) installs no wall — the sound direction is fewer
-            // refusals.
             if let Some(key) = self.binds.get(name) {
                 self.mint_caps.insert(key.clone(), mint.capacity);
             }
@@ -124,14 +109,6 @@ impl Checker {
         let Expr::Identifier { name, id, .. } = obj else {
             return Ok(());
         };
-        // Card 48: the wall answers for the READING binding — the
-        // walk's recorded key for this very reference. A same-named
-        // binding in another scope is a different key and never
-        // answers (the by-name lookup this replaced measured an
-        // outer scope's plain table against an inner scope's mint —
-        // the mint_caps_shadow false refusal). An unrecorded
-        // reference skips the wall: the sound direction is fewer
-        // refusals.
         let Some(cap_key) = self.refs.get(id) else {
             return Ok(());
         };

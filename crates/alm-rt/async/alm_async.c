@@ -32,15 +32,9 @@ static void* async_thread_fn(void* argp) {
         void* args = NULL;
         if (x_kind != NULL && x_new != NULL && x_set != NULL && x_kind() >= 0) {
             int32_t kind = x_kind();
-            /* NaN64: the 16u arm died with the 16-byte cell — every
-               scalar row is 8 bytes, bool stays 1 (design §6.1.3). */
             uint64_t esize = (kind == 2) ? 1u : 8u;
             uint32_t in_kind = L(co->in_kind);
             if (kind != 4 && in_kind == 4) {
-                /* Ruled at the execution card (NaN64-design.md §6.1):
-                   the reverse direction refuses — a tagged spawn table
-                   cannot enter a homogeneous row, and pre-15's raw
-                   low-u64 forwarding mis-decodes every NaN64 word. */
                 fprintf(stderr,
                         "alm fatal: async.resume refuses a tagged spawn — the spawn table "
                         "holds any cells (elem kind 4) but the module's boundary is kind %d; "
@@ -63,13 +57,6 @@ static void* async_thread_fn(void* argp) {
                         x_set(args, i, &b);
                     }
                 } else if (kind == 4) {
-                    /* The boxed boundary: in_kind 4 rides verbatim (also
-                       fixing pre-15's dropped tags for Float/Bool/Str
-                       cells); homogeneous lanes box through the callee's
-                       own alm_any_from_* (dlsym'd — the pool lives in
-                       libalm_async.so, the mint law lives in the module);
-                       a null spawn table read in_kind 0 and boxes
-                       Int(0), the zero-lane law. */
                     uint64_t (*x_from_int)(int64_t) =
                         (uint64_t (*)(int64_t))dlsym(co->lib, "alm_any_from_int");
                     uint64_t (*x_from_float)(double) =

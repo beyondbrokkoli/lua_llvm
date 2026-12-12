@@ -118,10 +118,6 @@ impl Analyzer {
                     .or_default()
                     .insert(key_val);
             } else {
-                // an arm-gated store MAY displace at run time: recorded
-                // as a may-displace fact so the call-site claim forms
-                // and the slot keep can plan — never the refusal (a
-                // skipping arm must not refuse).
                 self.fn_may_displace_params
                     .entry(fn_ptr)
                     .or_default()
@@ -159,11 +155,6 @@ impl Analyzer {
             }
             return;
         }
-        // Card 10 (S16): the alias-base store — the store rides a local
-        // whose binding carries the stored param's cell ghost, so the
-        // displacement is the param's own and records under the param's
-        // fact. Flow-sensitive: a rebound alias loses the ghost and
-        // records nothing.
         if let Some(p) = self
             .resolve(name)
             .ok()
@@ -212,10 +203,6 @@ impl Analyzer {
                     } else {
                         None
                     };
-                    // a same-scope shadow bumps the slot's generation: the
-                    // displaced binding keeps its identity (captures that
-                    // pinned it still resolve to it through the lowerer's
-                    // archive), the new binding takes binding_gen + 1
                     let binding_gen = self
                         .walk
                         .scopes
@@ -327,9 +314,6 @@ impl Analyzer {
                 }
 
                 for (name, expr) in names.iter().zip(exprs.iter()) {
-                    // Card 47: the list belongs to the NEW binding's
-                    // key — a shadow inserts beside its displaced
-                    // name's facts, it never replaces them.
                     let depth = self.walk.scopes.len() - 1;
                     let generation = self
                         .walk
@@ -349,12 +333,6 @@ impl Analyzer {
                 }
 
                 let depth = self.walk.scopes.len() - 1;
-                // Card 48: the decl's binding key, recorded for every
-                // declared name (expr-bearing and bare) — the slot is
-                // post-pre-bind, so the key is the NEW binding's. The
-                // checker's mint_caps reads it (a shadow's cap is the
-                // shadow's key, never the displaced binding's); the
-                // lane's frames route the rebind kills by it.
                 for name in names {
                     if let Some(generation) = self
                         .walk
@@ -411,8 +389,6 @@ impl Analyzer {
             }
 
             Stmt::Assignment { name, expr, .. } => {
-                // Card 47: the shape lands on the LIVE binding's key —
-                // the innermost scope that holds the name.
                 let depth_gen = self
                     .walk
                     .scopes
@@ -432,10 +408,6 @@ impl Analyzer {
                         generation,
                     },
                 );
-                // Card 48: record the rebind's target binding — the
-                // checker's mint_caps reads it (the assignment face's
-                // cap removal), the lane's frames route the BaseRebound
-                // kill by it. Same resolution authority, one record.
                 self.holds
                     .bind_keys
                     .insert((stmt.id(), name.clone()), key.clone());
@@ -603,20 +575,12 @@ impl Analyzer {
                         .shape
                         .clone();
                     self.rebind_death(rec, name, depth, stmt, &old, &bind.aliases)?;
-                    // Card 6 (model A): the assignment arm's rebind is a
-                    // VALUE rebind — the binding stays live and may now
-                    // hold a row it does not own. The name joins the
-                    // demotion set its captured cell reads at mint time.
                     self.own.assign_rebinds.insert(name.clone());
                     self.check_row_ownership(name, depth, &bind, &moved_srcs)?;
                     let prov = self.prov_for_bind(Some(expr), &bind);
                     let slot = self.walk.scopes[depth].get_mut(name).expect("just checked");
                     slot.shape = bind;
                     slot.prov = prov;
-                    // Card 10 (S16): a param never owns — the rebind's
-                    // incoming record came from outside the body, so its
-                    // real sites are marked borrowed and the body's
-                    // scope-exit free never fires on them.
                     if let Some((fn_ptr, params)) = self.fn_walk.last()
                         && params.iter().any(|p| p == name)
                         && matches!(slot.shape.ty, Tbl(_))
@@ -668,21 +632,6 @@ impl Analyzer {
                 self.check_uses(rec, obj)?;
                 self.check_uses(rec, key)?;
 
-                // The indexed-release law (runtime.md §2 — D3 Gate 3's
-                // confirmed impossibility): a nil LITERAL never enters a
-                // table's
-                // cell — there is no key deletion, so the refusal is
-                // total (every elem face, both surfaces; --nil=zero
-                // refuses identically). The walk types Expr::Nil as
-                // Conflict, which used to let the store's elem decision
-                // die the generic one-scalar-kind wording at whatever
-                // later read reported the lattice — incidental, never
-                // naming nil. The law's own wording fires here, at the
-                // store's line, the same message the checker's
-                // nil-literal law carries (one law, one wording, two
-                // faces). The ABSENT-READ route stays expressible: a
-                // Table<Any> destination holds ALM_ANY_NIL through Card
-                // 20's box-on-exit — only the literal refuses.
                 if matches!(value, Expr::Nil { .. }) {
                     return Err(ShapeError(Diagnostic::ty(
                         "'nil' is only valid as the right-hand side of 't = nil' — \
@@ -692,29 +641,6 @@ impl Analyzer {
 
                 let (vt, vsites, vlineage) = self.infer_expr(rec, value)?;
 
-                // Tier 3b-iv: the trap's store face — a bracket read in
-                // the store's direct RHS position is a store-trap
-                // candidate: the zero-fill miss does not stay local, the
-                // store LANDS it (the fake zero poisons the destination
-                // cell and corrupts its border — the Luas store nil
-                // here). The record keys on the read's own node id and
-                // carries the destination's RAW site set: the
-                // destination gate (Q10's amendment — Table<Any>
-                // destinations hold ALM_ANY_NIL, a nil RHS is expressible
-                // alm there routing to Card 20's box-on-exit, never a
-                // fatal) is checked at EVALUATION against the converged
-                // lattice, not here — the record-time face is per-pass
-                // and the accumulator unions across passes, so a
-                // destination that widens on a later pass must not keep
-                // a stale candidate alive. The value's infer_expr has
-                // already run (the Index arm ran once); the insert is
-                // order-free. Only the DIRECT RHS records: t[0] =
-                // f(t[j]) is a Call (f(nil) is legal Lua), t[0] = -t[j]
-                // rides the unary face's own record (Card 18). Field
-                // stays out everywhere (the str lane). Gate only: the
-                // --nil=zero escape hatch keeps the zero-render
-                // law untouched (the default surface records —
-                // --nil=minimal, D1's flip).
                 if self.nil_gate() && matches!(*value, Expr::Index { .. }) {
                     self.reads
                         .trap_store_read_candidates
@@ -724,10 +650,6 @@ impl Analyzer {
                 }
                 self.check_uses(rec, value)?;
 
-                // Card 13c: the store's key folds into the site's written
-                // set (or kills its lane), and the stored value's sites
-                // escape — unconditional: a Pending-typed value with sites
-                // is still an escape, and a skipped escape is a missed kill.
                 self.note_nil_store(&obj_sites, key, &kty);
                 self.note_nil_escape(vsites.iter().copied());
 
@@ -1045,11 +967,6 @@ impl Analyzer {
                 if rec.on()
                     && let Some((guard, _)) = extract_guard(condition)
                 {
-                    // Card 47: the recorded pass RECORDS the candidate
-                    // loop with its loop-point scope stack; the plan is
-                    // derived once, after the walk converges (the
-                    // re-derivation at the analyzer's recorded-pass
-                    // tail), from the converged per-binding facts.
                     self.holds.fill_loops.push((
                         stmt.id(),
                         guard.to_string(),
@@ -1167,23 +1084,6 @@ impl Analyzer {
             Stmt::Print { exprs, .. } => {
                 for e in exprs {
                     self.infer_expr(rec, e)?;
-                    // Tier 3b: box-on-exit — print is a VALUE consumer
-                    // of the read (nil-presence-design §2's
-                    // escaping-dynamic row): the zero-fill miss does not
-                    // stay local, the value LEAVES the typed world (0
-                    // printed where the Luas print nil), so the read
-                    // lowers as the guarded value — present packs the
-                    // typed load, absent mints the nil value. Only the
-                    // DIRECT arg records: print(f(t[j])) is a Call
-                    // (f(nil) is legal Lua). Field stays out (the str
-                    // lane). The evaluation subtracts nil_reads (a
-                    // proven-absent arg already types Any and mints
-                    // load_any_nil); Present is not a tracked tier, so a
-                    // present arg rides the same diamond — the runtime
-                    // answer is the arbiter. Gate only: the default
-                    // surface records (--nil=minimal, D1's flip); the
-                    // --nil=zero escape hatch keeps the zero-render
-                    // law untouched.
                     if self.nil_gate() && matches!(*e, Expr::Index { .. }) {
                         self.reads.box_read_candidates.insert(e.id());
                     }
@@ -1241,9 +1141,6 @@ impl Analyzer {
                 if let Some(v) = value {
                     let (ty, mut aliases, lineage) = self.infer_expr(rec, v)?;
                     self.check_uses(rec, v)?;
-                    // the returned value's sites escape — unconditional
-                    // (the Gemini pass: a Pending-typed value with sites
-                    // is still an escape)
                     self.note_nil_escape(aliases.iter().copied());
                     let frame = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()));
                     if let Some((fn_ptr, params)) = frame {
@@ -1315,16 +1212,6 @@ impl Analyzer {
                     .iter()
                     .any(|s| s.contains_key(name));
                 if !survived {
-                    // Card 47: num_assigns keeps the dead binding's
-                    // list — the map is keyed by BINDING, so a dead
-                    // key can only ever be reached through a recorded
-                    // reference to that very binding (the re-derivation's
-                    // guard keys and Var shapes), never through a new
-                    // same-named one. The by-name cleanup this replaces
-                    // deleted exactly the loop-point facts the
-                    // converged re-derivation reads (a guard bound in a
-                    // closing scope — the for-desugar's Do, a body-local
-                    // copy — lost its list before the re-run).
                     self.holds.nil_severed.remove(name);
                     self.holds.moved_severed.remove(name);
                 }

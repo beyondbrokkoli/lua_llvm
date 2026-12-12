@@ -92,11 +92,6 @@ typedef struct {
     _Atomic uint64_t in_a;
     _Atomic uint64_t in_b;
     _Atomic uint64_t in_c;
-    /* NaN64: the spawn table's elem kind, read at resume (0 when the
-       spawn table is null). The worker boxes homogeneous lanes into a
-       kind-4 row through the callee's own alm_any_from_*, forwards
-       kind-4 words verbatim, and refuses a tagged table into a
-       homogeneous boundary (design §6.1). */
     _Atomic uint32_t in_kind;
     _Atomic uint64_t yield_seq;
     int32_t          held_idx;

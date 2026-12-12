@@ -54,12 +54,6 @@ impl Checker {
         let mut face: BTreeMap<String, Ty> = BTreeMap::new();
         let mut face_err: Option<Diagnostic> = None;
         for cap in &caps {
-            // Card 59: the displacement archive answers for the
-            // recorded binding before the live stack — a shadow
-            // between an enclosing closure's creation and its call
-            // displaced the pinned entry inside an expansion (the
-            // nested view's hijack). No displacement: today's
-            // resolution, unchanged.
             let archived = depths.as_ref().and_then(|m| m.get(cap)).and_then(|&d| {
                 let g = gens.as_ref().and_then(|m| m.get(cap)).copied().unwrap_or(0);
                 let key = BindingKey {

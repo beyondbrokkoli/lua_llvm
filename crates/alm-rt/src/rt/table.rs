@@ -134,34 +134,6 @@ pub unsafe extern "C" fn alm_tbl_len(t: *const AlmTable) -> i64 {
     unsafe { (*t).border }
 }
 
-// Tier 3b-i (nil-presence-design §2, the nil-probe row —
-// split-presence): the presence probe. The eq probe's PRESENCE answer,
-// read from the runtime, never from the cell (A1 F2, the unboxed
-// faces: a never-written cell and a written zero are bit-identical —
-// no value test for nil there, and a nil cannot even be stored into a
-// homogeneous cell). Card 25 completes the Any face one layer up: the
-// stored nil in a Table<Any> cell carries the NaN64 nil tag and IS
-// testable — the lowerer's nil-tag diamond adds the alm_any_eq
-// inspection on top of this presence answer (zero new runtime symbols;
-// this symbol stays value-blind, the runtime stays policy-free).
-//
-// The predicate is the span's writtenness itself since the
-// contiguous-write law (runtime.md §2): every cell in `[0, len)` is
-// written (a jump write parks instead of advancing `len`), so
-// `0 <= key < len` IS present — consulted BEFORE the overflow map,
-// because a parked key below `len` is stale by construction (the fast
-// lane's raw stores cover parked keys without evicting; the span cell
-// is the newer value). For a str key the string-key map's hit, a map
-// miss IS absence. Standalone like alm_tbl_len, NOT via
-// define_table_abi!: the esize_dispatch/esize_register_lane machinery
-// is for cell faces; presence reads mode/maps/len only. The null-table
-// answer is has=false (0): the read zero-fills there
-// (null_table_reads_zero), so the probe answers absent — the honest
-// complement, documented, not a fatal.
-// RATIFIED (the lead's finalized sheet, T3B-rulings.md §3.E, Q14
-// CLOSED 12-09): the null-table answer stands as written — has=false,
-// no fatal — the exact complement of null_table_reads_zero!, one law
-// two faces alongside alm_tbl_len.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn alm_tbl_has(t: *const AlmTable, key: i64) -> i64 {
     if t.is_null() {
@@ -253,10 +225,6 @@ impl CellRepr for u64 {
     }
 }
 
-// NaN64: the u128 CellRepr is deleted — the cell IS the word, the u64
-// lane carries the tagged Any cell (design §6.3.1). The register face
-// joins the esize-8 lane through `esize_register_lane!` below.
-
 const _: () = assert!(u8::ESIZE == 1 && u64::ESIZE == 8);
 const _: () = {
     assert!(u8::ALIGN == 8 && u64::ALIGN == 8);
@@ -304,12 +272,6 @@ macro_rules! esize_register_lane {
     ($t:expr, $body:expr) => {
         match unsafe { (&*$t).esize } {
             8 => {
-                // NaN64: the register face requires BOTH the 8-wide lane
-                // and the any elem kind — an accidental `_any` call on a
-                // homogeneous Table<Int>/Float/Str row is its own failure
-                // class, distinct in receipts from the esize one
-                // (design §6.3.4). Null-table register loads return 0
-                // before this check (the reg-load arm's `t.is_null()`).
                 if unsafe { (&*$t).elem_kind } != ALM_ARG_ANY as u8 {
                     alm_fatal!(
                         "alm runtime error: AlmTable elem_kind {} has no register cell face — \
@@ -359,9 +321,6 @@ macro_rules! define_table_abi {
                     dst: *mut u8,
                     esize: usize,
                 ) {
-                    // the ptr_stores mirror: the core is called
-                    // directly, the extra args spliced into the call —
-                    // the trap cores carry their fatal wording this way
                     let cell = unsafe { $l_core::<C>(t, key $(, $l_extra)*) };
                     debug_assert_eq!(
                         esize,
@@ -398,12 +357,6 @@ macro_rules! define_table_abi {
     };
 }
 
-// The two trap wordings, hoisted beside the define_table_abi!
-// invocation (the ptr_loads extra-arg pattern passes them into the
-// core): the arith/unary faces die Lua's own arithmetic wording
-// (Card 16/18), the store face dies the store law's own (Card 19 — a
-// homogeneous Table<T> cannot store nil, nil_minimal_refuse_store's
-// compile-time law; the trap is that refusal's dynamic-key face).
 const NIL_ARITH: &str = "alm runtime error: attempt to perform arithmetic on a nil value";
 const NIL_STORE: &str = "alm runtime error: cannot store nil into a typed table";
 
@@ -545,14 +498,6 @@ unsafe fn set_core<C: CellRepr>(
         return;
     }
 
-    // The contiguous-write law (runtime.md §2, Card 34): a store whose
-    // key jumps past the written extent PARKS in the overflow map
-    // instead of advancing `len` — previously every in-range store
-    // advanced `len` to `index + 1`, and the slots it skipped stayed
-    // zeroed-but-unwritten inside `[0, len)` (the `in-span-hole` law's
-    // territory, retired with this law). Parked keys are always
-    // `>= len`: `len` reaches a parked key only through a store AT it,
-    // which evicts below.
     if tbl.mode == TableMode::Sparse || index < 0 || index > tbl.len {
         if index >= 0 {
             stamp_border(tbl, index);
@@ -572,14 +517,6 @@ unsafe fn set_core<C: CellRepr>(
 
     stamp_border(tbl, index);
     unsafe { span_grow(tbl, index.wrapping_add(1)) };
-    // `len` is the written dense extent (span_len) — one definition,
-    // the highest written dense index + 1. The park branch above took
-    // every `index > len`, so this branch sees `index <= len` and the
-    // bump fires exactly on the append (`index == len`): every cell in
-    // `[0, len)` is written, which is what makes the read predicate
-    // `0 <= index < len` presence-exact for integer keys. The growth
-    // tail (cap beyond span_len) and the reserve hole (reserve bumps
-    // cap only) keep answering ABSENT at the read predicates (Card 28).
     let appended = index == tbl.len;
     if appended {
         tbl.len = index.saturating_add(1);
@@ -603,41 +540,12 @@ unsafe fn set_core<C: CellRepr>(
     }
 }
 
-// The catch-up drain (Q3's ruling — runtime.md §3, the reverse and
-// out-of-order fill's healer): an append that reached the doorstep of
-// a parked run pulls the run's consecutive keys back into the span. A
-// reverse fill parks every store above the cursor, then appends at 0 —
-// before the drain the whole written extent lived in the map and every
-// later read paid a hash lookup; after it the table is one flat span
-// again. Pure perf, zero semantic change, rt_abi untouched:
-//
-// - The map is probed by the EXACT integer key `len`, so the
-//   string-key face of the shared map is structurally unreachable —
-//   the tag makes str keys a disjoint key space (no is_str_key filter
-//   needed on the probe itself).
-// - Ownership MOVES with the lane — no reclaim_displaced_child: the
-//   parked row is not displaced, it is re-housed. The span slot it
-//   lands in sat beyond the written extent (`len` is monotone and the
-//   park rule kept every store above it out of the span), so there is
-//   no displaced child to free and the lane is the whole cell.
-// - `border` stays untouched: the parks stamped it at park time (the
-//   park branch's own stamp_border), and the drain adds nothing the
-//   parks have not already said — `--len=run`'s `#` semantics are
-//   byte-identical.
-// - `span_grow` per key is amortized O(1) (it doubles), and `tbl.data`
-//   is re-read after every grow.
 unsafe fn drain_parked_run<C: CellRepr>(tbl: &mut AlmTable) {
     debug_assert!(matches!(tbl.mode, TableMode::Dense));
     if tbl.sparse_map.is_null() {
         return;
     }
     let mut len = tbl.len;
-    // Edition 2024 rescopes the scrutinee's temporaries before the body
-    // runs — the map borrow is gone by the time span_grow takes its
-    // own &mut AlmTable, so the raw-pointer deref never aliases it
-    // (miri's stacked-borrows leg verifies the shape). The checked_add
-    // rides BEFORE the remove in the chain: a failed add ends the loop
-    // with the map untouched, never a removed lane dropped.
     while let Some(next) = len.checked_add(1)
         && let Some(lane) = (unsafe { (*tbl.sparse_map).remove(&len) })
     {
@@ -778,11 +686,6 @@ pub(crate) unsafe fn get_core<C: CellRepr>(t: *mut AlmTable, index: i64) -> C {
         };
     }
 
-    // The contiguous-write law (runtime.md §2): every cell in
-    // `[0, len)` is written, so the span predicate IS presence — it is
-    // consulted BEFORE the overflow map, because a parked key below
-    // `len` is stale by construction (the fast lane's raw stores cover
-    // parked keys without evicting; the span cell is the newer value).
     if index >= 0 && index < tbl.len {
         let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
         return unsafe { C::load_span(ptr) };
@@ -793,29 +696,6 @@ pub(crate) unsafe fn get_core<C: CellRepr>(t: *mut AlmTable, index: i64) -> C {
     C::from_lane(0)
 }
 
-// Tier 3a (nil-presence-design §2, the typed-consumer row): the guarded
-// load. Verbatim get_core with every miss swapped for the fatal — the
-// trap fires EXACTLY where the get would have rendered a zero, so it
-// can never fire on a cell the old read would have loaded (no false
-// traps, by construction). The wording is the consumer family's own,
-// in the runtime's user-death family (alm runtime error:): NIL_ARITH
-// for the arithmetic and unary faces (Card 16/18), NIL_STORE for the
-// store face (Card 19 — the store would LAND the zero the read
-// zero-fills, poisoning the destination). What stays outside the
-// trap's universe — documented, not accidental: the null-table zero
-// (this entry inherits the macro's null->0, matching get_core). The
-// interior dense gap LEFT the trap's universe with the contiguous-
-// write law (runtime.md §2): a jump write parks instead of advancing
-// `len`, so `[0, len)` is fully written and the span predicate is
-// presence-exact — the trap's miss set is exactly the get's miss set,
-// both faces of one law. The growth tail and the reserve hole left
-// this residual with Card 28's cap/span_len split (runtime.md §4):
-// `len` is the written extent, so reads past it die HERE — the tail
-// now traps exactly like an out-of-span read. The off-by-one class —
-// the loop that reads past the end — is exactly `index >= tbl.len` and
-// dies here. The trap's faces are unboxed only — Card 19's router —
-// and Card 25's nil-tag check rides the Any face's probe diamond,
-// never this trap.
 pub(crate) unsafe fn get_trap_core<C: CellRepr>(
     t: *mut AlmTable,
     index: i64,
@@ -834,8 +714,6 @@ pub(crate) unsafe fn get_trap_core<C: CellRepr>(
         };
     }
 
-    // Span first, mirroring get_core: `[0, len)` is fully written under
-    // the contiguous-write law, and a parked key below `len` is stale.
     if index >= 0 && index < tbl.len {
         let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
         return unsafe { C::load_span(ptr) };

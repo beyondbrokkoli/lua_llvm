@@ -21,17 +21,10 @@ pub unsafe extern "C" fn alm_async_resume(co: i64, t: *mut AlmTable) -> i64 {
     }
     if unsafe { alm_async_slot_status(id) } == 1 && !t.is_null() {
         let esize = unsafe { (&*t).esize };
-        // NaN64: the cell IS the word — no truncation. A raw Table<Int>
-        // `-1` forwarded verbatim into a kind == 4 row must arrive as the
-        // tagged cell, not a low-u64 remnant that decodes as a subnormal
-        // Float (NaN64-design.md §6.1).
         let mut lanes = [0u64; 3];
         for (i, lane) in lanes.iter_mut().enumerate() {
             unsafe { alm_tbl_get(t, i as i64, ptr::addr_of_mut!(*lane).cast(), esize) };
         }
-        // The spawn table's elem kind rides with the words: the worker
-        // boxes homogeneous lanes into the callee's row and refuses a
-        // tagged table into a homogeneous boundary (design §6.1).
         let in_kind = unsafe { (*t).elem_kind } as u32;
         unsafe { alm_async_slot_send(id, in_kind, lanes[0], lanes[1], lanes[2]) };
     }

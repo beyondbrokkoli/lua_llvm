@@ -395,13 +395,6 @@ impl Analyzer {
             .copied()
             .filter(|&s| !is_root(&s) && !incoming.contains(&s) && !self.is_param_cell_ghost(s))
             .collect();
-        // The capture-sever poison erased the old shape's sites before
-        // this rebind could grant their release: the archived sites are
-        // the displaced value's real identity, and the grant lane's
-        // lowering frees the cell's current content — exactly the value
-        // the poison displaced. A MOVE poison must never grant (the
-        // receiver owns the moved value), so the trigger is the
-        // capture-sever archive alone.
         let died = if died.is_empty() && old.aliases.contains(&MOVED_ROOT) {
             self.holds
                 .capture_severed

@@ -101,27 +101,8 @@ pub enum Instr {
         count: i64,
     },
     TableGet(CellGet),
-    // Tier 3a: the guarded load — the same cell get, with the runtime's
-    // zero-fill misses swapped for the Lua-worded fatal. Minted only in
-    // bridges.rs (the sole-mint law) for reads the walk recorded as
-    // trap_reads (numeric-pair consumers of an Indeterminate read,
-    // --nil=minimal).
     TableGetTrap(CellGet),
-    // Tier 3b-iv: the store-face twin of the guarded load — the same
-    // cell get with the runtime's zero-fill misses swapped for the
-    // store-face fatal ("cannot store nil into a typed table"). Minted
-    // only in bridges.rs (the sole-mint law) for store RHS reads the
-    // walk recorded as trap_store_reads (a homogeneous destination,
-    // --nil=minimal): the fatal fires on the READ, before any store
-    // lands — the plain get's zero-fill would poison the destination.
     TableGetTrapStore(CellGet),
-    // Tier 3b-i: the presence probe — the split-presence row's i1
-    // check. Answers PRESENCE, never a value (the zero-fill set's
-    // complement — Card 16's predicate read as its other face), so no
-    // CellRepr generic: presence is repr-independent, every elem face
-    // and both key lanes ride. Minted only in bridges.rs (the
-    // sole-mint law) for eq operands the walk recorded as probe_reads
-    // (the nil literal's sibling, --nil=minimal).
     TableHas {
         target: Reg<Int>,
         table: Reg<Ptr>,
@@ -143,13 +124,6 @@ pub enum Instr {
         attrs: StoreAttrs,
         layout: LayoutVerdict,
         cont: BlockId,
-        // Card 29: false when the store's (loop, base) claim is
-        // sealed — the loop's exit carries the written-extent stamp
-        // once, and this arm stays the bare three-line dense store
-        // the vectorizer can fold into a vector loop. True keeps the
-        // in-arm span_len maintenance (the unsealed shapes: a store
-        // under control flow, a base read inside its own fill loop,
-        // the row_reserve route, a non-uniform guard step).
         maintenance: bool,
     },
     TableSet {
@@ -159,26 +133,11 @@ pub enum Instr {
         attrs: StoreAttrs,
         keeps: Vec<Reg<Ptr>>,
     },
-    // Card 29: the loop-exit written-extent seal. One emission per
-    // sealed (loop, base) claim, at the loop's exit block: len = the
-    // max of the current len and the loop's derivable final extent,
-    // taken only when the loop ran at least one iteration (`entered`
-    // — the entry < bound test; a loop that never ran leaves len
-    // untouched). Replaces the per-store span_len maintenance for the
-    // claim's stores — the shape whose in-arm RMW chain defeated the
-    // fill loops' auto-vectorization.
     TableSpanSeal {
         table: Reg<Ptr>,
         extent: Reg<Int>,
         entered: Reg<Bool>,
     },
-    // Card 30: the border seal — the exit-seal machinery aimed at the
-    // header's border field, for the FillProof claims (the contiguous
-    // prefix proofs) under --len=run. border = the law's own final
-    // value when the loop ran (the highest contiguous key at base-0,
-    // the count face at base-1), 0 when it never ran — a PLAIN
-    // assignment, never a max: border under Run is a contiguity law,
-    // and the prefix proof is what justifies writing it whole.
     TableBorderSeal {
         table: Reg<Ptr>,
         border: Reg<Int>,

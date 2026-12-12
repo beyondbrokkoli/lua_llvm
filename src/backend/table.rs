@@ -59,11 +59,6 @@ pub(super) fn emit_cell_get(
     }
 }
 
-// Tier 3a: the trap variant of emit_cell_get. The trap mint carries a
-// scalar target face (the lowerer only mints it for Int/Flt/Bool —
-// arithmetic on Str/Ptr refuses, so a ptr-face trap read is
-// unreachable); a ptr-face arrival here falls back to the plain get,
-// which zero-fills — the honest downgrade, never a wrong trap.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_cell_get_trap(
     g: &CellGet,
@@ -106,13 +101,6 @@ pub(super) fn emit_cell_get_trap(
     }
 }
 
-// Tier 3b-iv: the store-face twin of emit_cell_get_trap. The faces are
-// the store's: the ptr face rides (Str/Tbl cells live on the esize-8
-// lane and the trap core is face-agnostic), so the Ptr arm mints the
-// store trap where the arith trap's Ptr arm downgrades. Byte/Any keep
-// the plain get (the honest downgrade — a nil RHS into an Any face
-// cell is expressible alm, the zero-render/box-on-exit law's
-// jurisdiction).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_cell_get_trap_store(
     g: &CellGet,
@@ -290,13 +278,6 @@ pub(super) fn emit_table_get<E: Repr>(
     }
 }
 
-// Tier 3a: the trap variant of the ptr-face get — the same call shape
-// as emit_table_get's ptr path, with the runtime's zero-fill misses
-// swapped for the Lua-worded fatal (alm_tbl_get_trap). The trap mint
-// carries a scalar target face (the lowerer only mints it for
-// Int/Flt/Bool — arithmetic on Str/Ptr refuses at the checker), which
-// is the ptr face; the Ptr/Byte/Any CellGet arms above fall back to
-// the plain get, the honest downgrade — never a wrong trap.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_table_get_trap<E: Repr>(
     target: &Reg<E>,
@@ -319,12 +300,6 @@ pub(super) fn emit_table_get_trap<E: Repr>(
     )
 }
 
-// Tier 3b-iv: the store-face twin — the same call shape, the store
-// fatal (alm_tbl_get_trap_store). The faces are the store's: the ptr
-// face rides too (Str/Tbl cells live on the esize-8 lane and the trap
-// core is face-agnostic), so the CellGet::Ptr arm mints the store trap
-// where the arith trap's Ptr arm downgrades — a nil RHS would poison a
-// Table<Str> or row cell exactly as it poisons a scalar cell.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_table_get_trap_store<E: Repr>(
     target: &Reg<E>,
@@ -477,22 +452,6 @@ pub(super) fn emit_table_set_fast<E: Repr>(
     }
 }
 
-// The fast store's inline dense arm (Card 28, runtime.md §4 — the
-// cap/span_len split): the
-// cell write PLUS the written-extent maintenance. `len` is span_len —
-// the highest written dense index + 1, the bound every read predicate
-// — and this arm bypasses set_core (the whole point of the envelope
-// fast path), so the max-bump rides here: without it a proven fill
-// loop would leave span_len trailing its own writes and the reads
-// would call just-written cells ABSENT.
-//
-// Card 29: when the store's (loop, base) claim is sealed, the
-// maintenance leaves the arm — the loop's exit stamps the extent once
-// (TableSpanSeal) — and the arm returns to the bare three-line dense
-// store. The in-arm RMW chain on the len field is a loop-carried
-// memory dependence; its presence defeated the fill loops'
-// auto-vectorization (the gauntlet: 1.94 s → 9.19 s), its absence
-// restores it. The unsealed shapes keep the maintenance.
 fn inline_dense_store(
     f: usize,
     table: &Reg<Ptr>,
@@ -501,12 +460,6 @@ fn inline_dense_store(
     val_use: &str,
     maintenance: bool,
 ) -> String {
-    // The lines emit at column 0 — the shape the pre-split arm had
-    // (the string-continuation escapes ate the indentation, so
-    // attach_dbg never decorated this arm and the locks carry it
-    // bare). Keeping the shape makes a lock diff purely additive: the
-    // three original lines stay byte-identical, the maintenance lines
-    // join them only when the claim is unsealed.
     let bare = format!(
         "%ts{f}.d = load ptr, ptr %v{table}, !alias.scope !0\n\
 %ts{f}.s = getelementptr inbounds {ety}, ptr %ts{f}.d, i64 %v{index}\n\
@@ -536,10 +489,6 @@ store i64 %ts{f}.n, ptr %ts{f}.lp, !noalias !0\n",
     )
 }
 
-// Card 29: the loop-exit written-extent seal's lowering — len = the
-// max of the current len and the loop's derivable final extent, taken
-// only when the loop ran at least one iteration. Column 0, like the
-// arm: attach_dbg-bare, the locks carry it undecorated.
 pub(super) fn emit_table_span_seal(
     table: &Reg<Ptr>,
     extent: &Reg<Int>,
@@ -563,14 +512,6 @@ store i64 %ts{f}.xn, ptr %ts{f}.xp, !noalias !0\n",
     ));
 }
 
-// Card 30: the border seal's lowering — border = the law's own final
-// value when the loop ran, 0 when it never ran. A PLAIN assignment
-// (the prefix proof justifies writing the contiguous-prefix end
-// whole; no max — border under Run is a contiguity law, and a max
-// would lie about gaps), so the form is one select against the zero
-// constant and one store — no load, the old border never matters.
-// Column 0, like the arm and the len seal: attach_dbg-bare, the
-// locks carry it undecorated.
 pub(super) fn emit_table_border_seal(
     table: &Reg<Ptr>,
     border: &Reg<Int>,

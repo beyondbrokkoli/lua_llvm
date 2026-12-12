@@ -37,18 +37,6 @@ impl Analyzer {
         let dying = self.walk.scopes[depth].clone();
         let mut arm_frees: Vec<super::facts::ArmFreeEntry> = Vec::new();
         for (name, bind) in &dying {
-            // The capture-sever or move poison suppressed this binding's
-            // own death free (the possibly-moved law — the outer name's
-            // register IS the cell after boxing). If the binding's cell
-            // is a BORROWER (the lowerer's registry knows: the
-            // initializer was not its own construction, or a rebind
-            // demoted it — Card 6), the cell's final content would have
-            // no freer at all: the lowerer's env-drain owns it instead,
-            // reading the cell's slot back and freeing the content when
-            // the last env holding the cell dies. A binding whose death
-            // free the walk DID plan is never named here, so the drain
-            // cannot double-free it — the poison is the walk-side gate,
-            // the registry the borrower-side one.
             if bind.shape.aliases.contains(&MOVED_ROOT)
                 && self.fn_captures.values().any(|caps| caps.contains(name))
             {
@@ -71,10 +59,6 @@ impl Analyzer {
                 .iter()
                 .copied()
                 .filter(|site| !is_root(site) && !self.is_param_cell_ghost(*site))
-                // Card 10 (S16): a param never owns — the real sites a
-                // param rebind brought in from outside the body are the
-                // caller's; the body's scope-exit free never fires on
-                // them.
                 .filter(|site| !self.rebind_borrowed_site(*site))
                 .collect();
             if roots.is_empty() {
@@ -170,12 +154,6 @@ impl Analyzer {
 
         let mut frees: Vec<super::facts::DoExitFree> = Vec::new();
         for (i, b) in batch.iter().enumerate() {
-            // Card 9 (S15): a ghost chained to a param's cell ghost is
-            // the callee's own borrower — its release rides the detached
-            // lane (the keep marks the row detached; a release of an
-            // unkept row no-ops at the runtime), never the plain free:
-            // the row's housing may live in the caller, which the
-            // callee's walk cannot see.
             let param_borrower = b.ghosts.iter().any(|g| {
                 self.lattice
                     .ghost_mints

@@ -139,55 +139,22 @@ pub const fn str_key_of_bytes(bytes: &[u8]) -> i64 {
     (STR_KEY_TAG as u64 | (h & 0x3FFF_FFFF_FFFF_FFFF)) as i64
 }
 
-// ---------------------------------------------------------------------------
-// NaN64 — the 64-bit boxed value (Card 15)
-//
-// One cell, one word, one tag nibble. The tag is the top 16 bits of the
-// u64 cell word; the payload is the low 48. The eight low tags are
-// exactly the XOR-images of the eight negative-NaN top-16 exponents
-// (`0xFFF8 ^ 0xFFF8 = 0x0000` = the x86 `0.0/0.0` indefinite → `Int(0)`),
-// which is why canonicalizing every NaN *before* the XOR empties the
-// collision zone completely: NaNs are the only unencodable bit patterns.
-// See NaN64-design.md §4 — the constants below are the locked layout.
-// ---------------------------------------------------------------------------
-
-/// The XOR bias between IEEE bits and the encoded float cell.
 pub const NAN64_BIAS: u64 = 0xFFF8_0000_0000_0000;
-/// The one NaN every float canonicalizes to before the XOR — the
-/// positive quiet NaN, sign cleared, payload zero.
 pub const NAN64_CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
-/// The lowest float tag nibble; the encoded cell `0x0008` decodes to -Inf.
 pub const NAN64_FLOAT_MIN: u64 = 0x0008;
 
-/// Cell tags — the top-nibble namespace of the cell word. These are NOT
-/// the boundary/header kinds (`ALM_ARG_*`): arg kind 1 is FLOAT, cell tag
-/// 0x0001 is Nil. The two namespaces never mix in one expression.
 pub const ALM_CELL_INT: u64 = 0x0000;
 pub const ALM_CELL_NIL: u64 = 0x0001;
 pub const ALM_CELL_BOOL: u64 = 0x0002;
 pub const ALM_CELL_STR: u64 = 0x0003;
 pub const ALM_CELL_BIGINT: u64 = 0x0004;
-// 0x0005..=0x0007 reserved — 0x0005 is the async drain word; renderers
-// show any other raw reserved word.
-// 0x0008..=0xFFFF float — `(bits ^ NAN64_BIAS)`, canonicalized first.
 
-/// The nil cell — tag NIL, payload 0. The value a read proven absent
-/// carries under --nil=minimal. Rewrote once under NaN64 (A1's
-/// prediction): it is `2^48`, and the `LoadAnyNil` immediate becomes
-/// `add i64 281474976710656, 0`.
 pub const ALM_ANY_NIL: u64 = ALM_CELL_NIL << 48;
 
-/// The async drain word — reserved cell tag `0x0005`, payload 0. The
-/// tag is one of the three reserved NaN64 tags (`0x0005..=0x0007`),
-/// so no encoded value can ever equal this word; `async.yield` refuses
-/// it, and `async.resume` answers it, and only it, for a drained lane.
-/// (The old sentinel, `i64::MIN`, was the encoding of canonical NaN.)
 pub const ALM_ASYNC_DRAIN: u64 = 0x0005_0000_0000_0000;
 
 #[inline]
 pub fn any_pack_float(v: f64) -> u64 {
-    // Canonicalize BEFORE the XOR — a raw negative NaN would land its
-    // top 16 bits in the low-tag collision zone (NaN64-design.md §4.1).
     (if v.is_nan() {
         NAN64_CANON_NAN
     } else {
@@ -205,7 +172,6 @@ pub fn any_as_float_unchecked(v: u64) -> f64 {
     f64::from_bits(v ^ NAN64_BIAS)
 }
 
-/// The inline i48 payload: sign-extend the low 48 bits.
 #[inline]
 pub fn any_as_int_inline(v: u64) -> i64 {
     ((v as i64) << 16) >> 16
@@ -226,9 +192,6 @@ pub fn any_pack_bigint(p: *const i64) -> u64 {
     (ALM_CELL_BIGINT << 48) | p as u64
 }
 
-/// The 48-bit payload lane every raw pointer must fit — enforced with a
-/// named fatal at the mint sites (`alm_any_from_str`, the BigInt arm of
-/// `alm_any_from_int`), never a silent mis-decode (design §3).
 pub const ALM_CELL_PAYLOAD: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 pub enum AnyWord {
@@ -255,15 +218,6 @@ pub fn classify_word(w: &[u8]) -> AnyWord {
     AnyWord::Str
 }
 
-// Card 28 (runtime.md §1): the header grew 56 → 64 for `cap` — the
-// allocated capacity in elements, amortized by `span_grow` via
-// max(want, cap*2, 8). `len` is the written dense extent (span_len):
-// the read predicates bound on it, `set_core` maintains it, and
-// `alm_tbl_reserve` bumps cap only — the growth tail and the reserve
-// hole answer ABSENT. Measured: a 56-byte request occupies a 64-byte
-// glibc chunk, a 64-byte request an 80-byte one (+16 per table, one
-// cache line); 3b (cap_log2 in the 36..40 padding) was pre-verified
-// feasible and declined on encoding complexity (D2 §2).
 pub const ALM_TABLE_SIZE: usize = 64;
 pub const ALM_TABLE_DATA_OFFSET: usize = 0;
 pub const ALM_TABLE_LEN_OFFSET: usize = 8;

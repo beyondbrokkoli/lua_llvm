@@ -39,25 +39,6 @@ impl<'a> IrLowerer<'a> {
                 })
             }
             Expr::Nil { .. } => {
-                // Tier 3b-i: the nil literal reaches the lowerer in
-                // exactly two shapes, both under --nil=minimal's
-                // eq-probe opening — the checker's release-only law
-                // keeps every other position refused, and the `t = nil`
-                // release never lowers through here (the assignment
-                // path intercepts it). Both shapes are eq operands:
-                //   - the folded comparison's operand — t[3] == nil
-                //     with t[3] proven absent folds at the checker, and
-                //     the eq_folds consume discards both operand mints,
-                //     this one included (still total: the reg exists);
-                //   - the probe comparison's sibling — t[j] == nil with
-                //     t[j] Indeterminate or Present. The probe operand
-                //     minted the presence call (alm_tbl_has, an i64
-                //     bool) and THIS operand mints the zero it is
-                //     compared against: has == 0 IS `== nil`, and the
-                //     NotEqual arm's eq-then-not IS `~= nil`. The mint
-                //     is the comparator, never a nil VALUE — the
-                //     dialect still has none (A1: nil is not a value;
-                //     the release law stands).
                 self.emit(bridges::load_int(Reg::new(reg), 0));
                 Ok(TypedReg {
                     reg: AnyReg::Int(Reg::new(reg)),
@@ -219,10 +200,6 @@ impl<'a> IrLowerer<'a> {
                             .iter()
                             .filter(|(n, _)| !def.params.contains(n))
                             .filter_map(|(n, d)| {
-                                // the capture reads the binding its closure
-                                // pinned at creation (name, depth, binding_gen) —
-                                // through the shadow archive when a
-                                // Lua-legal redeclaration displaced it
                                 let binding_gen = gens.and_then(|g| g.get(n)).copied().unwrap_or(0);
                                 let owner = an.capture_owner(n, *d, binding_gen)?;
                                 let view = if let Some(cell) = owner.cell {
@@ -448,10 +425,6 @@ impl<'a> IrLowerer<'a> {
                 })
             }
             Expr::Index { obj, key, .. } => {
-                // Card 13d: a proven-absent read mints the nil value
-                // without touching the table — the cell holds no value on
-                // any path, so no access face rides it (the table's own
-                // repr is untouched; Reg<Any> carries Ty::Any).
                 if self.shape.nil_reads.contains(&expr.id()) {
                     self.emit(bridges::load_any_nil(Reg::new(reg)));
                     return Ok(TypedReg {
@@ -459,54 +432,16 @@ impl<'a> IrLowerer<'a> {
                         ty: Ty::Any,
                     });
                 }
-                // Tier 3b: box-on-exit (Card 20). The walk recorded this
-                // read as a VALUE consumer's read (print's direct arg, or
-                // a Table<Any> store's direct RHS — nil_reads subtracted,
-                // so a proven-absent read never arrives: it minted the
-                // nil value above). The diamond lowers obj and key once,
-                // probes presence, and joins the consumer's own output:
-                // present packs the plain typed load, absent mints the
-                // nil value — the zero-fill miss never leaves the typed
-                // world. Present is not a tracked tier: a present read
-                // rides the same diamond, the runtime answer is the
-                // arbiter. The set is disjoint from the probe/trap/store
-                // sets by construction (one node, one parent consumer).
                 if self.shape.box_exit_reads.contains(&expr.id()) {
                     let face = self.elem_face_of(obj)?;
                     if pinned_scalar(&face) || matches!(face, Ty::Any) {
                         return self.lower_guarded_read(expr, GuardedConsumer::BoxAny, reg);
                     }
                 }
-                // a box-exit read whose converged face the diamond cannot
-                // carry — a row (Ptr), a byte, an unresolved face —
-                // downgrades to the plain path here: the honest miss
-                // (Card 19's router law — the diamond packs the typed
-                // load into a dynamic cell, and a dynamic cell holds
-                // scalars; the record-time face is per-pass, so the
-                // converged face at this site is the router, never the
-                // walk's record). A pinned scalar packs; an Any cell is
-                // ALREADY the packed form (pack_any is the identity on
-                // it), so the Any face keeps its route.
                 let t_any = self.lower_expr(obj, None)?.reg;
                 let key = self.lower_index_key(key)?;
                 let target_ty = self.elem_face_of(obj)?;
                 let t_reg = ptr_of(t_any)?;
-                // Tier 3b-i: the presence probe. The walk recorded this
-                // read as a nil-comparison operand (probe_reads —
-                // nil_reads subtracted, so a proven-absent operand never
-                // arrives: its comparison folded). The probe mints the
-                // presence call INSTEAD of the load — the comparison
-                // never consumes the cell's value, only its presence (A1
-                // F2: no value test for nil on the unboxed faces) — so
-                // it rides every elem face and both key lanes,
-                // repr-independent. The Any face does NOT arrive here:
-                // Card 25 routes it at the eq (the nil-tag diamond — the
-                // stored nil's NaN64 tag is testable and presence alone
-                // cannot answer). The
-                // probe check comes FIRST: the trap set is disjoint by
-                // construction (one node cannot sit under both an
-                // arithmetic pair and an eq-nil), but the probe is the
-                // only branch whose reg is not the value.
                 if self.shape.probe_reads.contains(&expr.id()) {
                     self.emit(bridges::table_has(Reg::new(reg), t_reg, key));
                     return Ok(TypedReg {
@@ -514,22 +449,6 @@ impl<'a> IrLowerer<'a> {
                         ty: target_ty,
                     });
                 }
-                // Tier 3b-iv: the store trap. The walk recorded this
-                // read as a store's DIRECT RHS (trap_store_reads —
-                // nil_reads subtracted, so a proven-absent RHS never
-                // arrives: it types Any and the existing store typing
-                // rules refuse; the destination gate rode the
-                // evaluation, so a Table<Any> destination never arrives
-                // either — its nil RHS is expressible alm, Card 20's
-                // box-on-exit owns it). The trap rides an int key and a
-                // scalar or ptr face — the faces a homogeneous store
-                // consumes (the ptr lane is wired here where the arith
-                // trap downgrades: a nil RHS poisons a Table<Str> or
-                // row cell exactly as it poisons a scalar cell); the
-                // str-KEY store downgrades (no skey trap symbol — Q11's
-                // gate), everything else is the plain get, the honest
-                // downgrade. The fatal fires on the READ, before any
-                // store lands.
                 let out = if self.shape.trap_store_reads.contains(&expr.id())
                     && matches!(key, TableKey::Int(_))
                     && matches!(
@@ -541,13 +460,6 @@ impl<'a> IrLowerer<'a> {
                     && matches!(key, TableKey::Int(_))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
-                    // No Bool member: arithmetic on a Boolean refuses at
-                    // compile time (numeric_operand's Int/Flt gate — the
-                    // and/or strictness law's sibling), so a Bool read can
-                    // never sit in trap_reads and the arm was dead. The
-                    // store trap's gate keeps its Bool member — the store
-                    // consumes a Boolean cell, and a nil RHS landing there
-                    // is exactly the poison Card 19's trap exists for.
                     self.table_get_trap(reg, t_reg, key, &target_ty)
                 } else {
                     self.table_get(reg, t_reg, key, &target_ty)
@@ -558,11 +470,6 @@ impl<'a> IrLowerer<'a> {
                 })
             }
             Expr::Field { obj, name, .. } => {
-                // The Field consume micro-card (D1 exit criterion 3): a
-                // proven-absent dot read mints the nil value without
-                // touching the table — the same consume the bracket arm
-                // owns (the cell holds no value on any path, so no
-                // access face rides it; Reg<Any> carries Ty::Any).
                 if self.shape.nil_reads.contains(&expr.id()) {
                     self.emit(bridges::load_any_nil(Reg::new(reg)));
                     return Ok(TypedReg {
@@ -675,18 +582,6 @@ impl<'a> IrLowerer<'a> {
             } if self.shape.guarded_eq_reads.contains(&left.id())
                 || self.shape.guarded_eq_reads.contains(&right.id()) =>
             {
-                // Tier 3b: the guarded value's eq-scalar face (Card 20).
-                // The walk recorded exactly one operand — a bracket read
-                // beside a never-nil scalar-or-table sibling (nil_reads
-                // subtracted, so a proven-absent operand never arrives:
-                // its comparison folded). The diamond lowers obj, key and
-                // the sibling ONCE each before the branch (source order:
-                // obj, key, sibling, probe — a side-effecting sibling
-                // keeps its effects), probes presence, and joins Bool:
-                // present compares the plain typed load, absent bakes the
-                // nil comparison's own answer (false for ==, true for
-                // ~=). ZERO boxing — the comparison never touches a
-                // dynamic cell.
                 let (read, sibling) = if self.shape.guarded_eq_reads.contains(&left.id()) {
                     (left, right)
                 } else {
@@ -710,18 +605,6 @@ impl<'a> IrLowerer<'a> {
                 && !(self.shape.nil_reads.contains(&left.id())
                     && self.shape.nil_reads.contains(&right.id())) =>
             {
-                // Tier 3b: the two-probe comparison (Card 21). The walk
-                // recorded the eq — both operands bracket reads, and
-                // NOT both proven absent (the 13d fold's own arm owns
-                // that shape and answers it nil == nil's true). The
-                // plain path's zero-fill misses would answer the
-                // comparison (0 == 0's true where the Luas answer
-                // nil == 0's false — measured live on both lanes before
-                // the card), so both presences are probed and the
-                // tree/reduction answers from presence first. ZERO new
-                // IR variants, ZERO new runtime symbols — the tree is
-                // table_has + Branch + the plain typed get, the
-                // reduction the probe's own mint.
                 self.lower_two_probe_eq(left, right, matches!(op, BinOp::NotEqual), reg)
             }
             Expr::BinaryOp {
@@ -730,28 +613,6 @@ impl<'a> IrLowerer<'a> {
                 right,
                 ..
             } if self.any_cell_probe_eq(left, right) => {
-                // Tier 3b: the nil-tag probe face (Card 25 — Q6's
-                // ruling, nil.md §1). A PRESENT Table<Any> cell
-                // can hold the nil VALUE — `a[0] = t[2]` with t[2]
-                // proven absent stores ALM_ANY_NIL (the nil_read
-                // consume) — and the presence answer cannot see it
-                // (the Card 21 residual, measured): the bare
-                // `has == 0` mint answered `== nil` false where the
-                // Luas answer nil == nil's true. Q6 narrows A1 F2 to
-                // UNBOXED cells — the stored nil carries the NaN64 nil
-                // tag and IS testable — so the Any face's probe lowers
-                // through the guarded diamond: the presence call
-                // answers absence, and the present path inspects the
-                // loaded cell against ALM_ANY_NIL with alm_any_eq (the
-                // Card 15 symbol). ZERO new IR variants, ZERO new
-                // runtime symbols. The unboxed faces keep the bare
-                // mint below (their cells cannot hold nil — the store
-                // typing rules refuse the RHS; presence alone stays
-                // exact). The nil operand never lowers: it is the
-                // comparator the diamond bakes (absent IS nil == nil's
-                // answer; present compares against the minted nil
-                // value), and a literal carries no side effects to
-                // order.
                 let read = if matches!(**left, Expr::Nil { .. }) {
                     right
                 } else {
@@ -772,12 +633,6 @@ impl<'a> IrLowerer<'a> {
                     reg: r_any,
                     ty: r_ty,
                 } = self.lower_expr(right, None)?;
-                // Card 13d: the checker folded this comparison onto a
-                // constant — one operand is a proven-absent read and the
-                // other is a pinned scalar (or both are). Both operands
-                // are already lowered, so a side-effecting operand keeps
-                // its effects in source order; the constant then
-                // discards both regs.
                 if let Some(&v) = self.shape.eq_folds.get(&expr.id()) {
                     self.emit(bridges::load_bool(Reg::new(reg), v));
                     return Ok(TypedReg {

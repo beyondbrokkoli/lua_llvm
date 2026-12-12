@@ -131,15 +131,6 @@ macro_rules! alm_fatal {
 }
 pub(crate) use alm_fatal;
 
-// The visibility lane (ALM_DBG=1): the compiler-side twin of
-// src/debug.rs's alm_dbgln!. Its `[grow]` lines (vm.rs's span_grow)
-// are Card 26's growth receipts — the decision input exact_grow_probe
-// gated on. The `[hole]` line that rode this macro until Card 34 (a
-// dense load with key >= border && key < span_len, the in-span hole's
-// observation probe) retired with the hole itself: under the
-// contiguous-write law (runtime.md §2) every cell in `[0, len)` is
-// written, so a span hit beyond the border measures only Run-prefix
-// lag, never a hole. Zero cost off.
 macro_rules! alm_dbgln {
     ($($arg:tt)*) => {
         if dbg_enabled() {

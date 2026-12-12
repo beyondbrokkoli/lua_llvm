@@ -158,8 +158,6 @@ impl Repr for Byte {
 
 impl Repr for Any {
     fn llvm() -> &'static str {
-        // NaN64: the cell is one 64-bit word — the tagged value itself,
-        // not a 16-byte tag/payload pair.
         "i64"
     }
     fn esize() -> u32 {

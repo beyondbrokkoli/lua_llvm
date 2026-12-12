@@ -6,25 +6,13 @@
 
 void alm_async_spin_wait(int* spin_count);
 
-/* NaN64's interned BigInt pool (design §1.1) — beside str_pool.c, and
-   load-bearing there: each dlopened module statically links its own
-   alm-rt, so only libalm_async.so's state is process-wide. That is what
-   makes BigInt pointer-identity == value identity across modules and
-   async lanes, and what keeps alm_any_eq O(1) bitwise with zero derefs.
-
-   Shape mirrors the string pool: fixed bucket table + the same single
-   atomic_flag spinlock + bump chunks of int64_t so there is no
-   per-value malloc; chain nodes hold pointers into the chunks. No free
-   path — like the string pool, pointers are stable for the process
-   lifetime, which is what makes the *const i64 payload safe to deref
-   in alm_any_print and in the driver's boundary renderer. */
 
 #define BIGINT_POOL_BUCKETS 4096
 #define BIGINT_CHUNK_VALUES 1024
 
 typedef struct BigIntNode {
     struct BigIntNode* next;
-    int64_t*           slot;   /* points into a bump chunk */
+    int64_t*           slot;   
 } BigIntNode;
 
 typedef struct BigIntChunk {
@@ -38,9 +26,6 @@ static BigIntChunk* pool_chunks = NULL;
 
 static atomic_flag pool_lock = ATOMIC_FLAG_INIT;
 
-/* Content addressing: the value is the key. Any pure function of the
-   bits works; the splitmix64 finalizer spreads small deltas (i+1 vs i)
-   across the buckets. */
 static uint64_t bigint_hash(int64_t v) {
     uint64_t x = (uint64_t)v;
     x ^= x >> 33;

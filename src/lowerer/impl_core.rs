@@ -59,17 +59,6 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    // A borrower cell's content has no runtime walk (the
-    // contains_tables flag is clear, Card 6's demotion); its freer is
-    // the walk's own death free — which the capture-sever poison
-    // suppresses (the possibly-moved law: the outer name's register IS
-    // the cell after boxing). For the bindings the walk named in
-    // poisoned_cell_frees, the cell's death lane reads the slot back
-    // and frees the content instead, so the last env holding the cell
-    // retires the value exactly once. An owner cell's content rides the
-    // runtime's own walk — never touched here; a borrower cell whose
-    // death free the walk DID plan is also never touched here (the
-    // poison is the gate).
     fn free_cell_content(&mut self, cell: &Reg<Ptr>) {
         let Some((depth, name, ty)) = self.cell_contents.get(&cell.id).cloned() else {
             return;
@@ -100,8 +89,6 @@ impl<'a> IrLowerer<'a> {
                     dying_cells.push(Reg::new(cell_id));
                 }
             }
-            // the borrower cells this env's free will reclaim retire
-            // their contents first (the read-back needs the cell alive)
             for cell in &dying_cells {
                 self.free_cell_content(cell);
             }
@@ -329,14 +316,6 @@ impl<'a> IrLowerer<'a> {
         for name in names {
             let displaced = self.peek_var(name)?;
             if displaced.cell.is_some() {
-                // Card 6 (model A): an owning cell's store reclaims the
-                // displaced row at the runtime (contains_tables set) — the
-                // release stays skipped. A non-owning cell reclaims
-                // nothing, so the planned release fires here, unboxed
-                // through the cell's slot; the detached guard at the
-                // runtime makes it safe either way. `unbox_boxed` is false
-                // on the decl arm: a shadow displacement's binding survives
-                // in the archive, and its cell keeps owning the row.
                 if !unbox_boxed || displaced.cell_owns || !matches!(displaced.ty, Ty::Tbl(_)) {
                     continue;
                 }
@@ -374,10 +353,6 @@ impl<'a> IrLowerer<'a> {
         Ok(())
     }
 
-    /// Card 6 (model A): the row a non-owning cell holds — slot 0, read
-    /// raw. The cell is minted contains_tables-clear, so its own runtime
-    /// walk no-ops; every release the walk plans for the binding must
-    /// target this row instead of the cell.
     pub(super) fn unbox_cell_row(
         &mut self,
         cell: Reg<Ptr>,
@@ -406,13 +381,6 @@ impl<'a> IrLowerer<'a> {
                 );
             }
             let table = if carrier.cell.is_some() {
-                // Card 6 (model A): an owning cell's walk frees the row it
-                // holds at cell death — the binding's own frees stay
-                // skipped. A non-owning cell (contains_tables-clear) walks
-                // nothing, so the planned free fires here, unboxed through
-                // the cell's slot — unless the free's site belongs to
-                // another binding, whose own plan (or owning cell) frees
-                // the row.
                 if carrier.cell_owns || !matches!(carrier.ty, Ty::Tbl(_)) {
                     continue;
                 }
@@ -596,13 +564,6 @@ impl<'a> IrLowerer<'a> {
         owns_row: bool,
     ) -> Result<(), LowerError> {
         let reg = string_repr(&ty, reg);
-        // a same-scope shadow archives the displaced Local under its
-        // generation and takes binding_gen + 1: a capture pinned at an earlier
-        // creation resolves through the archive, so a closure defined
-        // before the shadow keeps reading its own binding — Lua's
-        // upvalue law. (The displaced value's release was planned by
-        // the walk: rebind_releases/rebind_frees fired above in the
-        // decl arm; a boxed binding survives by the cell skip.)
         let depth = self.scopes.len() - 1;
         let binding_gen = match self.scopes.last().unwrap().get(&name) {
             Some(old) => {
@@ -619,11 +580,6 @@ impl<'a> IrLowerer<'a> {
         ) && self
             .captured
             .contains(&(self.cur_walk_depth(), name.clone()));
-        // Card 6 (model A): the cell owns the row only when the binding's
-        // value is its own construction and no rebind ever touches the
-        // name — a borrower cell (a read, a call, an alias, a param, or
-        // any rebound binding) is minted contains_tables-clear, and the
-        // walk's planned frees drive the row's death explicitly.
         let owns = owns_row && matches!(ty, Ty::Tbl(_)) && !self.rebound.contains(&name);
         let (bind_reg, cell) = if boxed {
             let box_id = self.next_reg();
@@ -808,9 +764,6 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    /// the binding a capture pinned at its closure's creation: the live
-    /// slot when its generation still matches, otherwise the shadow
-    /// archive (a same-scope redeclaration displaced it)
     pub(super) fn capture_owner(
         &self,
         name: &str,
@@ -828,16 +781,6 @@ impl<'a> IrLowerer<'a> {
             .cloned()
     }
 
-    /// Card 48: a PLANNED binding's register — the walk's recorded
-    /// (depth, name, generation) names the binding; the live slot when
-    /// its generation still matches, otherwise the shadow archive. A
-    /// planned base is never resolved by a name lookup (the fallback
-    /// to read_var(name) exists nowhere): a plan speaks keys and the
-    /// key either resolves or the desync is loud. A captured cell's
-    /// VALUE loads on every read, exactly like read_var's own cell
-    /// face — the reserve and the seals want the table, never the
-    /// box (the A/B caught the box-addressed reserve on
-    /// interleave_captured_row_fill).
     pub(super) fn read_var_key(&mut self, key: &crate::shape::BindingKey) -> Local {
         let local = self
             .capture_owner(&key.name, key.depth, key.generation)

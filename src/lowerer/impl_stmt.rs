@@ -72,11 +72,6 @@ impl<'a> IrLowerer<'a> {
                     };
                     bindings.push((reg, ty, LayoutVerdict::default()));
                 }
-                // Card 42b: the inclusive-for latch stash. The desugar's
-                // bound decl is `local for$limit = lim + 1`; the add's
-                // target is the binding register and its left operand the
-                // original limit. The While arm forks on the wrapped add
-                // (lim == i64::MAX) below the analyzer.
                 if names.len() == 1 && names[0] == "for$limit" {
                     let reg = bindings[0].0;
                     let lim = self.blocks[self.current_block]
@@ -101,13 +96,6 @@ impl<'a> IrLowerer<'a> {
                     for (n, keeps) in names {
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
-                            // A decl-stmt rebind is a SHADOW displacement:
-                            // the displaced binding survives in the
-                            // generation archive for its captures, and its
-                            // cell keeps owning the row it holds (Card 11's
-                            // capture law). The unboxed lanes fire only on
-                            // the assignment arm, where the binding stays
-                            // live and the row genuinely dies.
                             continue;
                         }
                         let table = ptr_of(displaced.reg)?;
@@ -128,10 +116,6 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
                 for (i, (name, (reg, ty, layout))) in names.iter().zip(bindings).enumerate() {
-                    // Card 6 (model A): the cell owns the row only when the
-                    // binding's initializer is its own table construction —
-                    // a read, a call, an alias or a param borrows a row
-                    // another tree frees.
                     let owns = matches!(exprs.get(i), Some(Expr::TableCtor { .. }));
                     self.declare_var(name.clone(), reg, ty, layout, owns)?;
                 }
@@ -182,23 +166,6 @@ impl<'a> IrLowerer<'a> {
                             self.emit_arm_free(e)?;
                         }
                     }
-                    // Card 4b (S11.2): the cell route. The walk's
-                    // drop_reference plans the nil store's release wherever
-                    // the binding lives — the root lanes above free the
-                    // housing directly, but a captured binding stores
-                    // through its cell. An owning cell's row-face store
-                    // reclaims the displaced housing keepless: a live
-                    // borrower's row dies the released-row fatal, so the
-                    // free fact's keeps ride the store (table_set_keep —
-                    // the runtime spares them while reclaiming). A
-                    // non-owning cell reclaims nothing at the runtime, so
-                    // the planned free fires here, unboxed through the
-                    // cell's slot — the same lane Card 6 built for the
-                    // rebind; without it a call-initialized capture leaks
-                    // its housing (keepless) or strands it behind a
-                    // borrower. With no free fact (a borrower's nil store,
-                    // a captured param) nothing is owned here and the
-                    // plain store stands.
                     if let Some(cell) = local.cell
                         && matches!(local.ty, Ty::Tbl(_))
                         && self.shape.is_free(stmt)
@@ -257,11 +224,6 @@ impl<'a> IrLowerer<'a> {
                     for (n, keeps) in names {
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
-                            // Card 6 (model A): an owning cell's store
-                            // reclaims the displaced row at the runtime; a
-                            // non-owning cell reclaims nothing, so the
-                            // planned free fires here, unboxed through the
-                            // cell's slot.
                             if displaced.cell_owns || !matches!(displaced.ty, Ty::Tbl(_)) {
                                 continue;
                             }
@@ -305,16 +267,6 @@ impl<'a> IrLowerer<'a> {
                 let t_reg = ptr_of(t_any)?;
                 let key = self.lower_index_key(key)?;
 
-                // Card 44: the untracked-policy default is the SURFACE's
-                // policy, never a hardcoded Reserve. On --len=reserve
-                // every table is Reserve-policy by construction
-                // (choose_len returns Stamp outright), so Reserve here
-                // is exact. Under --len=run an unknown register's table
-                // must be treated as Run — the checked lane: the
-                // policy map is keyed by the ctor's register, so a
-                // store through any other register (a captured table's
-                // register — P19) read Reserve and let the fast arm's
-                // stamp story run where no stamp exists.
                 let fallback = if self.surface.len_mode() == LenMode::Run {
                     if self.surface.index_base() == 1 {
                         LenPolicy::RunBase1
@@ -471,16 +423,6 @@ impl<'a> IrLowerer<'a> {
                     } if plan.is_some() => Some(bound_expr),
                     _ => None,
                 };
-                // Card 42b: the wrapped-path fork. The inclusive-for's
-                // latch add (`for$limit` = lim + 1) wraps at lim ==
-                // i64::MAX and the ordinary guard dies early — at MAX the
-                // loop runs 0 times where lua5.4 runs the limit inclusive
-                // (the Luas do not agree at MAX: luajit hangs, its f64
-                // counter absorbing the step at 2^63). The fork re-derives
-                // the loop's continuation below the analyzer: %w selects
-                // once per loop between today's form and a true-guard +
-                // pre-increment `i == lim` exit form. The AST the analyzer
-                // saw is untouched by construction.
                 let fork: Option<(String, RegId, RegId)> = match condition {
                     Expr::BinaryOp {
                         op: BinOp::LessThan,
@@ -502,8 +444,6 @@ impl<'a> IrLowerer<'a> {
                 };
                 let w_reg: Option<RegId> = fork.as_ref().map(|(_, lim, fl)| {
                     let w = self.next_reg();
-                    // wrapped ⟺ lim + 1 < lim — true iff the latch add
-                    // wrapped, i.e. iff lim == i64::MAX.
                     self.cmp3(
                         bridges::less,
                         w,
@@ -519,10 +459,6 @@ impl<'a> IrLowerer<'a> {
                 let mut conv_bound_reg: Option<Reg<Int>> = None;
                 let mut reserve_bound_reg: Option<Reg<Int>> = None;
                 let mut reserve_offset_reg: Option<Reg<Int>> = None;
-                // Card 29: the guard's pre-header register — the phi's
-                // entry input, the value the exit seal's `entered` test
-                // replays (entry < bound is the loop-ran-at-least-once
-                // law).
                 let mut guard_entry_reg: Option<Reg<Int>> = None;
                 let mut header_entry = pre_header;
                 if let (Some((_guard, plan)), Some(bound_expr)) = (&plan, conv_bound) {
@@ -534,18 +470,6 @@ impl<'a> IrLowerer<'a> {
                     reserve_bound_reg = Some(b_reg);
                     guard_entry_reg = Some(int_of(self.read_var_key(&plan.guard_key).reg)?);
                     if let Some(w) = w_reg {
-                        // Card 42b: the wrapped fill's gate. The reserve
-                        // bound is the latch (lim + 1) — at lim == MAX it
-                        // wraps to MIN, and a MIN bound reads as a clean
-                        // no-op reserve (span_grow declines negative
-                        // wants) while the plan's fast stores still assume
-                        // the stamp: the P1-class write. The wrapped path
-                        // therefore dies loudly on the existing
-                        // reserve-overflow fatal before the loop runs —
-                        // which also keeps Card 29's exit-seal extent
-                        // arithmetic off the wrapped edge. Inverted
-                        // 0-iteration loops (a negative bound, %w false)
-                        // keep today's clean no-op reserve.
                         let fatal_block = self.new_block();
                         let gate_block = self.new_block();
                         self.terminate(Terminator::Branch {
@@ -558,9 +482,6 @@ impl<'a> IrLowerer<'a> {
                             if plan.pre_satisfied.contains(&base.key) {
                                 continue;
                             }
-                            // Card 48: the plan speaks keys — the
-                            // register resolves through the binding
-                            // key, never a name lookup.
                             let t_reg = ptr_of(self.read_var_key(&base.key).reg)?;
                             let big = self.next_reg();
                             self.emit(bridges::load_int(Reg::new(big), i64::MAX));
@@ -568,9 +489,6 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::load_int(Reg::new(big_off), i64::MAX));
                             self.emit_table_reserve(t_reg, Reg::new(big), Some(Reg::new(big_off)));
                         }
-                        // the callee never returns past the overflow
-                        // fatal; the dead edge into the exit keeps the CFG
-                        // total (the recorded #7-class dead phi pred)
                         self.terminate(Terminator::Jump(exit_block));
                         self.current_block = gate_block;
                         header_entry = gate_block;
@@ -585,9 +503,6 @@ impl<'a> IrLowerer<'a> {
                         if plan.pre_satisfied.contains(&base.key) {
                             continue;
                         }
-                        // Card 48: the plan speaks keys — the
-                        // register resolves through the binding
-                        // key, never a name lookup.
                         let t_reg = ptr_of(self.read_var_key(&base.key).reg)?;
                         self.emit_table_reserve(t_reg, b_reg, reserve_offset_reg);
                     }
@@ -622,8 +537,6 @@ impl<'a> IrLowerer<'a> {
                 }
 
                 let cond_reg = if let (Some((_, plan)), Some(b_reg)) = (&plan, conv_bound_reg) {
-                    // Card 48: the guard resolves through the plan's
-                    // binding key.
                     let g_reg = int_of(self.read_var_key(&plan.guard_key).reg)?;
                     let c_reg = self.next_reg();
                     self.cmp3(bridges::less, c_reg, g_reg, b_reg);
@@ -634,9 +547,6 @@ impl<'a> IrLowerer<'a> {
                     r
                 };
                 if let Some(w) = w_reg {
-                    // Card 42b: wrapped — enter unconditionally (start <=
-                    // lim always holds at lim == i64::MAX); normal — the
-                    // ordinary guard, byte-identical to today's.
                     let header_n = self.new_block();
                     self.terminate(Terminator::Branch {
                         cond: Reg::new(w),
@@ -659,7 +569,6 @@ impl<'a> IrLowerer<'a> {
                          operand was lowered",
                     );
                     for key in &plan.nested {
-                        // Card 48: nested bases speak keys too.
                         let local = self.read_var_key(key);
                         self.emit_table_reserve(ptr_of(local.reg)?, bound, reserve_offset_reg);
                     }
@@ -677,9 +586,6 @@ impl<'a> IrLowerer<'a> {
                     scope_base: self.scope_cells.len(),
                 });
                 self.current_block = body_block;
-                // Card 42b: the fork intercepts the desugar's step (the
-                // body's last statement, shape-guaranteed by the desugar) —
-                // it is re-emitted per step path after the body instead.
                 let step: Option<(&str, SourceLoc)> = match (&fork, body.last()) {
                     (
                         Some((guard, _, _)),
@@ -750,10 +656,6 @@ impl<'a> IrLowerer<'a> {
                 if let (Some((guard, lim, _)), Some(w), Some((_, step_loc))) =
                     (&fork, w_reg, step.as_ref().map(|&(g, l)| (g, l)))
                 {
-                    // Card 42b: the forked backedge. step_n is today's
-                    // step, byte-identical; step_w exits at i == lim
-                    // BEFORE the increment — what keeps the increment from
-                    // wrapping into a passing guard at lim == i64::MAX.
                     let step_n = self.new_block();
                     let step_w = self.new_block();
                     let step_w_go = self.new_block();
@@ -856,23 +758,6 @@ impl<'a> IrLowerer<'a> {
 
                 self.current_block = exit_block;
 
-                // Card 42b: the fork's exit edges join here — BEFORE any
-                // seal instruction lands in the block, because a phi must
-                // open its block. The normal guard-false edge leaves from
-                // header_n when the fork is live (today: the header); its
-                // value is the header phi (post-increment on that edge —
-                // the ordinary after-loop view). The step_w edge carries
-                // the body's own final values (the same registers the
-                // backedge pushes): the header phi would still hold the
-                // previous iteration's view there, and the guard
-                // variable's pre-step value IS the header phi (the
-                // intercepted step never rebound it). The wrapped fill's
-                // fatal edge contributes its dead pre-entry values — the
-                // callee never returns past the reserve overflow fatal;
-                // the entry only keeps the phi total. The seals below read
-                // the guard through this phi: on the reachable (normal)
-                // edge it holds the same failing value the header phi
-                // held, so Card 29's extent arithmetic is unchanged.
                 if !break_ctx.breaks.is_empty() || fork.is_some() {
                     let normal_pred = fork_header_n.unwrap_or(header_block);
                     for (i, (var, phi_reg, pre_layout)) in phis.iter().enumerate() {
@@ -901,33 +786,14 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
 
-                // Card 29: the exit seals. For every sealed (loop,
-                // base) claim the loop's final written extent is
-                // guard_final + (k + 1 - step) — the last iteration's
-                // guard value was guard_final - step, its store landed
-                // at index guard_final - step + k, and len is the
-                // highest written index + 1. The stamp is a max (a
-                // prior longer fill stays), and `entered` — the same
-                // entry < bound comparison the header made — keeps a
-                // never-run loop from stamping an extent nothing
-                // wrote. The bound+offset arithmetic already ran under
-                // the pre-header reserve, which fatals on overflow, so
-                // the extent add cannot wrap here.
                 if let (Some((_, plan)), Some(b_reg), Some(entry_reg)) =
                     (&plan, conv_bound_reg, guard_entry_reg)
                     && let Some(seals) = self.shape.seal_plans.get(&stmt.id())
                 {
-                    // Card 48: the seals speak keys — the guard's
-                    // final value and each sealed table resolve
-                    // through binding keys, never name lookups.
                     let final_reg = int_of(self.read_var_key(&plan.guard_key).reg)?;
                     for (base, sp) in seals {
                         let t_reg = ptr_of(self.read_var_key(base).reg)?;
                         let ext_reg = match sp.k + 1 - sp.step {
-                            // The zero-skip idiom (the reserve's own
-                            // key_offset.filter): step-1 base-0 fills
-                            // — the overwhelming shape — take the
-                            // guard's final value directly.
                             0 => final_reg,
                             off => {
                                 let off_reg = self.next_reg();
@@ -947,32 +813,11 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
 
-                // Card 30: the border seals — the exit-seal machinery
-                // aimed at the header's border field, for the
-                // FillProof claims under --len=run. The proof's ctor
-                // stamps Reserve law at runtime and the pre-header
-                // reserve stamps border with the reserved span — the
-                // Lua face only for the contiguous ran shape at
-                // base-1 (the base-0 reserve overstates by one: the
-                // span holds [0, bound) but the Lua border ends at
-                // bound - 1). The seal writes the law's own final
-                // value instead: border = entered ? final : 0 — a
-                // PLAIN assignment, never a max (border under Run is
-                // a contiguity law; the mint's step-1 conjunct is
-                // what justifies writing it whole). final is the len
-                // seal's extent at base-1 (the count face) and
-                // extent - 1 at base-0 (the highest contiguous key);
-                // the zero arm covers the never-ran loop — a dynamic
-                // entry can be dead under a positive reserve. The
-                // bound+offset arithmetic already ran under the
-                // reserve, which fatals on overflow, so the add
-                // cannot wrap.
                 if self.surface.len_mode() == LenMode::Run
                     && let Some(borders) = self.shape.border_seals.get(&stmt.id())
                     && let (Some((_, plan)), Some(b_reg), Some(entry_reg)) =
                         (&plan, conv_bound_reg, guard_entry_reg)
                 {
-                    // Card 48: keyed, like the len seal.
                     let final_reg = int_of(self.read_var_key(&plan.guard_key).reg)?;
                     for (base, k) in borders {
                         let t_reg = ptr_of(self.read_var_key(base).reg)?;
@@ -983,10 +828,6 @@ impl<'a> IrLowerer<'a> {
                                 0
                             };
                         let bord_reg = match off {
-                            // The len seal's zero-skip idiom: a
-                            // GuardOffset spelling whose offset
-                            // cancels takes the guard's final value
-                            // directly.
                             0 => final_reg,
                             _ => {
                                 let off_reg = self.next_reg();
@@ -1127,14 +968,6 @@ impl<'a> IrLowerer<'a> {
                     .get(&stmt.id())
                     .cloned()
                     .unwrap_or_default();
-                // Card 10 (S16): the escape keep exists only when the
-                // return carries a row. A scalar return escapes nothing,
-                // so the keep-frees fire with their own planned keeps
-                // alone (and the detached releases as they are) — ptr_of
-                // panics on a scalar repr, so the gate reads the variant
-                // instead of bridging through it. keep_temps is planned
-                // only for a Tbl/Pending return face, so its loop rides
-                // the escape keep's presence.
                 let escape = match &val_reg {
                     crate::ir::AnyReg::Ptr(r) => Some(*r),
                     _ => None,
@@ -1147,14 +980,6 @@ impl<'a> IrLowerer<'a> {
                             continue;
                         }
                         if f.detached {
-                            // Card 10 (S16): the release fires through the
-                            // unboxed row even when the carrier is a cell —
-                            // the cell's own death lane lowers after the
-                            // return's jump (unreachable on a body that ends
-                            // in a return), so trusting it leaks the row.
-                            // The paths are disjoint (the fallthrough rides
-                            // the scope-exit lane), and a release of an
-                            // un-detached row no-ops at the runtime.
                             self.emit(bridges::table_free_detached(table));
                             continue;
                         }
@@ -1184,8 +1009,6 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::table_free_except(reg, vec![keep]));
                         }
                     } else {
-                        // a scalar return escapes no temp: the return
-                        // path's construction temps free plain
                         for reg in regs.into_iter().rev() {
                             self.emit(bridges::table_free(reg));
                         }

@@ -91,7 +91,6 @@ pub fn word(flag: &Flag) -> String {
     }
 }
 
-/// the flag families the surface carries; PresetState indexes by them
 pub const FAMILY_COUNT: usize = 7;
 
 #[derive(Default)]

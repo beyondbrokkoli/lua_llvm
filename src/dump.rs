@@ -783,11 +783,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
     if !facts.reserve_plans.is_empty() {
         emitf("reserve-plans:".into());
         for (loop_id, plan) in &facts.reserve_plans {
-            // Card 45: the pre-header carries plan bases; the rendered
-            // line keeps the names only (the sites ride in the facts).
-            // Card 48: pre-sat and nested speak binding keys — the
-            // rendered line still keeps the names only (the key's own
-            // name IS the base name).
             fn key_names<'a>(v: impl Iterator<Item = &'a crate::shape::BindingKey>) -> String {
                 let vs: Vec<&str> = v.map(|k| k.name.as_ref()).collect();
                 if vs.is_empty() {
@@ -827,9 +822,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
         }
     }
 
-    // Card 46: the lane's three facts-level censuses — until now
-    // seal plans, border seals and fill proofs were invisible to
-    // --dump-shape (facts-level only; no IR moves).
     if !facts.seal_plans.is_empty() {
         emitf("seal-plans:".into());
         for (loop_id, seals) in &facts.seal_plans {

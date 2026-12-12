@@ -36,10 +36,6 @@ pub(super) fn plan_seams(program: &IrProgram) -> SeamPlan {
                 | Instr::TableGetTrap(_)
                 | Instr::TableGetTrapStore(_)
                 | Instr::TableSet { .. }
-                // Card 29: the exit seal is a table seam too — it
-                // emits header-field traffic and takes its own
-                // numbering slot like any other table instruction.
-                // Card 30: the border seal rides the same law.
                 | Instr::TableSpanSeal { .. }
                 | Instr::TableBorderSeal { .. } => {
                     numbers[block.id][ii] = Some(probe);

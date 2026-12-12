@@ -60,21 +60,10 @@ struct ReturnCtx {
 struct Local {
     reg: AnyReg,
     cell: Option<Reg<Ptr>>,
-    // Card 6 (model A, D5 ruled 12-08): whether this binding's boxed cell
-    // OWNS the row it holds — true only for a captured binding whose value
-    // is its own table construction and whose name no rebind ever touches.
-    // An owning cell's runtime walk frees the row at cell death, so the
-    // binding's own exit frees stay skipped; a non-owning cell is minted
-    // contains_tables-clear and every release the walk plans for the
-    // binding fires explicitly, unboxed through the cell's slot 0. Meaningful
-    // only when `cell` is Some and the type is a table.
     cell_owns: bool,
     capture: Option<usize>,
     ty: Ty,
     layout: LayoutVerdict,
-    // mirrors the walk's Binding.binding_gen: bumped on every same-scope
-    // redeclaration of the name in this scope; captures resolve by
-    // (name, depth, binding_gen)
     binding_gen: u64,
 }
 
@@ -123,31 +112,10 @@ pub struct IrLowerer<'a> {
     binding_cells: BindingCells,
     fn_frames: Vec<(usize, usize)>,
     captured: BTreeSet<(usize, String)>,
-    // Card 6 (model A): every name any rebind map records — a rebound
-    // binding's cell never owns, whichever nature it starts with: the
-    // rebind lanes (the unboxed displacement frees, the releases) plan
-    // the row deaths instead, and the cell's own walk must not claim
-    // anything a later store may borrow.
     rebound: BTreeSet<String>,
-    // The borrower cells' register faces: cell -> (walk depth, name,
-    // content ty). A borrower cell's content has no runtime walk (the
-    // contains_tables flag is clear, Card 6's demotion); its freer is
-    // the env-drain's read-back when the walk's own death free was
-    // poison-suppressed (the facts' poisoned_cell_frees gate).
     cell_contents: BTreeMap<RegId, (usize, String, Ty)>,
     scope_cells: Vec<BTreeSet<RegId>>,
-    // Card 42b: the inclusive-for latch. The numeric-for desugar latches
-    // the bound as `for$limit` (lim + 1) and guards on it; the lexer
-    // rejects `$`, so the name is unwritable by a program and the decl is
-    // desugar-guaranteed. The map carries the latch add's two operands
-    // (lim, lim+1) from the decl to the While arm's wrapped-path fork.
-    // Every new for replaces the entry and only a guard naming the latch
-    // reads one — no stale read is constructible.
     for_latches: BTreeMap<String, (RegId, RegId)>,
-    // same-scope shadows archive the displaced Local under its
-    // generation: a capture pinned at a closure's creation still reads
-    // the binding it saw, even after a Lua-legal redeclaration
-    // replaced the slot's live entry
     shadowed: BTreeMap<(usize, String, u64), Local>,
     cur_stmt: Option<NodeId>,
 }

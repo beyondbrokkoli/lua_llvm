@@ -126,11 +126,6 @@ impl Checker {
                 let (elem, _) = self.check_index_base(lat, obj)?;
                 let _key_ty = self.check_index_key(lat, key)?;
                 self.check_mint_bounds(obj, key)?;
-                // Card 13d: the read is proven absent — its value is the
-                // nil value on every path. It types Any (never widening
-                // the table's own site_elem — the walk already fixed
-                // that), and the lowerer mints load_any_nil instead of
-                // the table access.
                 if self.ctx.nil_reads.contains(&expr.id()) {
                     return Ok(Ty::Any);
                 }
@@ -149,20 +144,6 @@ impl Checker {
             Expr::BinaryOp {
                 op, left, right, ..
             } => {
-                // Tier 3b-i: the nil-probe comparison — the release-only
-                // nil-literal law's ONE opened position. A nil operand
-                // beside == / ~= is accepted only when the sibling read
-                // carries a presence fact: nil_reads (the fold — the
-                // read IS the nil value on every path, 13d extended) or
-                // probe_reads (the probe — Indeterminate or Present, the
-                // runtime arbitrates presence through alm_tbl_has). Both
-                // sets are empty under --nil=zero, so every position
-                // there — and the whole comparison on that lane — keeps
-                // the law's own refusal below; on the default lane only
-                // the opened positions accept (the fold and the probe):
-                // the law stays release-only, never a blanket Nil ban
-                // (D1's flip). `nil == nil`
-                // falls through too (no read sibling, no fact).
                 if matches!(op, BinOp::Equal | BinOp::NotEqual)
                     && matches!(**left, Expr::Nil { .. }) != matches!(**right, Expr::Nil { .. })
                 {
@@ -174,10 +155,6 @@ impl Checker {
                     let fold = self.ctx.nil_reads.contains(&read.id());
                     let probe = self.ctx.probe_reads.contains(&read.id());
                     if fold || probe {
-                        // The read's typing is unchanged — it stays the
-                        // elem face (or Any for the fold); the probe is
-                        // a lowering fact, not a type. The comparison
-                        // types Bool either way.
                         let _ = self.check_expr(lat, read)?;
                         if fold {
                             self.eq_folds.insert(expr.id(), matches!(op, BinOp::Equal));
@@ -250,24 +227,6 @@ impl Checker {
                         Ok(Ty::Bool)
                     }
                     BinOp::Equal | BinOp::NotEqual => {
-                        // Card 13d: a proven-absent read compares as the
-                        // nil value. A pinned scalar (Int/Flt/Bool/Str)
-                        // is never nil at runtime, so the fold is exact;
-                        // two proven-absent reads are both nil; Any
-                        // stays dynamic (alm_any_eq compares whole
-                        // cells), and Unknown/Tbl keep their existing
-                        // laws — no fold, no widening. Card 21 sharpens
-                        // the sibling gate: a READ sibling (bracket or
-                        // dot) that is not itself proven absent can BE
-                        // nil at runtime — Indeterminate or Present —
-                        // so baking the constant from its elem face was
-                        // unsound (t[j] == u[2] with u[2] proven absent
-                        // folded false where the Luas answer nil ==
-                        // nil's true — measured live since Card 17). The
-                        // fold keeps its pinned-scalar law for non-read
-                        // siblings only; the read-sibling comparisons
-                        // ride Card 21's facts (the two-probe tree and
-                        // its reduction) or the plain path.
                         let nil_l = self.ctx.nil_reads.contains(&left.id());
                         let nil_r = self.ctx.nil_reads.contains(&right.id());
                         let read_l = matches!(**left, Expr::Index { .. } | Expr::Field { .. });
@@ -286,16 +245,6 @@ impl Checker {
                             return Ok(Ty::Bool);
                         }
                         self.pin_scalar_pair(lat, &l, &r)?;
-                        // Card 21: the mixed two-probe shape — exactly
-                        // one operand is a proven-absent read. The
-                        // absent side IS the nil value (13d's law), so
-                        // the comparison is the nil-probe comparison:
-                        // every elem face compares against nil (the
-                        // probe's own law — every face and both key
-                        // lanes ride), and the cross-type law does not
-                        // apply to the nil side's Any. The comparison
-                        // types Bool; the fact is a lowering fact — the
-                        // two-probe tree's reduction owns the mint.
                         if nil_l != nil_r && self.ctx.two_probe_eqs.contains(&expr.id()) {
                             return Ok(Ty::Bool);
                         }
@@ -395,13 +344,6 @@ impl Checker {
                         self.shadow_pair()
                             .access_elems
                             .insert(obj.id(), (*elem).clone());
-                        // The Field consume micro-card (D1 exit criterion
-                        // 3): the read is proven absent — its value is
-                        // the nil value on every path. It types Any
-                        // (never widening the table's own site_elem),
-                        // mirroring the Index arm; the lowerer's Field
-                        // arm mints load_any_nil instead of the table
-                        // access, and the eq fold rides nil_reads.
                         if self.ctx.nil_reads.contains(&expr.id()) {
                             return Ok(Ty::Any);
                         }

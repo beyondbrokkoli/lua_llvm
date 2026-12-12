@@ -133,11 +133,6 @@ impl Checker {
             .push(if call_through { Some(env_face) } else { None });
         self.env_overrides.push(BTreeMap::new());
         self.begin_scope();
-        // Card 47 keyed the walk's param bindings: the fn body's
-        // scope, gen 0. The expansion's param declarations stamp the
-        // same key, so a later same-scope shadow inside this body
-        // archives the param under it (the displacement the capture
-        // stamps read).
         let param_depth = self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0);
         for (p, aty) in def.params.iter().zip(arg_tys) {
             let pty = lat.fresh();
@@ -154,13 +149,6 @@ impl Checker {
                 if def.params.contains(n) {
                     continue;
                 }
-                // the capture's type is the one its binding had at the
-                // closure's creation — capture_tys is stamped there by
-                // bind_function (creation for `local f = function() …`
-                // bindings), env_faces by create_closure (closures in
-                // expression position) — and never re-derived through
-                // the scope stack, which a Lua-legal same-scope shadow
-                // would hijack.
                 let ty = match self
                     .capture_tys
                     .get(&fn_ptr)
@@ -177,10 +165,6 @@ impl Checker {
                     "begin_scope just pushed the expansion's frame — \
                      the capture declaration cannot outlive it",
                 );
-                // Card 59: the capture's entry carries its recorded
-                // key, so a later shadow inside this body archives it
-                // under the binding the walk pinned — not under the
-                // shadow's.
                 let capture_gen = self
                     .ctx
                     .fn_capture_gens
@@ -238,15 +222,6 @@ impl Checker {
     }
 }
 
-/// The signature pin (Card 39): the first call fixes a callee's
-/// parameter types and every later call must unify with it — calls
-/// are monomorphic. Expansion clones the body keeping NodeIds, so
-/// every NodeId-keyed fact computed inside a callee is shared by all
-/// instances, and this pin is what keeps every instance ruling those
-/// facts the same way. The families riding it (and the ledger's
-/// other prop, call-arg escape) are enumerated in facts.rs's
-/// monomorphism ledger — a future relaxation is this one function,
-/// and it rekeys that ledger.
 fn enforce_monomorphic(
     lat: &mut UnknownStore,
     name: &str,

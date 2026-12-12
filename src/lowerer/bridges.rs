@@ -216,9 +216,6 @@ impl IrLowerer<'_> {
         E::any(Reg::new(target))
     }
 
-    // Tier 3a: the guarded load — the trap mint for a scalar face, the
-    // plain get for the faces arithmetic cannot consume (the honest
-    // downgrade, never a wrong trap).
     pub(super) fn table_get_trap(
         &mut self,
         target: crate::ir::RegId,
@@ -247,15 +244,6 @@ impl IrLowerer<'_> {
         E::any(Reg::new(target))
     }
 
-    // Tier 3b-iv: the store-face trap — the same guarded load with the
-    // store-face wording. The store's RHS read is a typed consumer
-    // whose zero-fill miss the store would LAND (the poison persists
-    // in the destination cell and corrupts its border), so the fatal
-    // fires on the READ, before any store. The faces are the store's:
-    // Int/Flt/Bool ride the scalar lanes, Str/Tbl ride the esize-8 ptr
-    // lane (the trap core is face-agnostic); Byte/Any keep the plain
-    // get (the honest downgrade, never a wrong trap — a nil RHS into
-    // an Any face cell is expressible alm).
     pub(super) fn table_get_trap_store(
         &mut self,
         target: crate::ir::RegId,
@@ -381,9 +369,6 @@ pub(super) enum FastProof {
         loop_id: NodeId,
         row_reserve: bool,
         key: KeyShape,
-        // Card 29: the claim's loop carries an exit seal — the arm
-        // skips the in-store span_len maintenance and the loop's exit
-        // stamps the written extent once.
         sealed: bool,
     },
 }
@@ -408,12 +393,6 @@ pub(super) fn choose_len(facts: &ShapeFacts, site: Option<usize>, surface: &Surf
         if facts.layouts.get(site) != Some(&LayoutVerdict::Dense) {
             return None;
         }
-        // Card 45: the proof is keyed by ALLOCATION SITE — two tables
-        // are the same table exactly when their sites are equal, so a
-        // proof minted for one table can never answer a lookup for
-        // another (the by-name hop this replaced answered any site
-        // whose birth name matched: P3's second table rode the first
-        // table's prefix run through the shared name `t`).
         let proof = facts.fill_proofs.get(&site)?;
         proof.prefix_run.then_some(())
     })();
@@ -432,12 +411,6 @@ pub(super) fn choose_store_lane(facts: &ShapeFacts, stmt: NodeId, target: LenPol
             }
             match elig.key {
                 KeyShape::Guard | KeyShape::GuardOffset(_) => {
-                    // Card 29: the seal rides the (loop, base) claim —
-                    // the row_reserve route keeps its in-arm
-                    // maintenance (its rows are born per iteration).
-                    // Card 48: the seal lookup is keyed — the store's
-                    // claim speaks its binding key, the seals are keyed
-                    // by the same. No name hop remains.
                     let sealed = !elig.row_reserve
                         && facts
                             .seal_plans

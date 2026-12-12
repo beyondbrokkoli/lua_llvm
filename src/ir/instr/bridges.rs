@@ -267,10 +267,6 @@ pub fn table_get_trap<E: CellRepr>(target: Reg<E>, table: Reg<Ptr>, key: TableKe
     Instruction(Instr::TableGetTrap(E::get(target, table, key)))
 }
 
-// Tier 3b-iv: the store-face trap — the same cell get, the store-face
-// fatal. The RHS read is a typed consumer whose zero-fill miss the
-// store would LAND (the poison persists in the destination), so the
-// fatal fires before any store.
 pub fn table_get_trap_store<E: CellRepr>(
     target: Reg<E>,
     table: Reg<Ptr>,
@@ -279,9 +275,6 @@ pub fn table_get_trap_store<E: CellRepr>(
     Instruction(Instr::TableGetTrapStore(E::get(target, table, key)))
 }
 
-// Tier 3b-i: the presence probe — an i64 bool (1 present, 0 absent);
-// no CellRepr generic, presence is repr-independent. The nil-probe
-// comparison consumes it against zero.
 pub fn table_has(target: Reg<Int>, table: Reg<Ptr>, key: TableKey) -> Instruction {
     Instruction(Instr::TableHas { target, table, key })
 }
@@ -345,7 +338,6 @@ pub fn table_set_fast(
     })
 }
 
-// Card 29: the loop-exit written-extent seal (see Instr::TableSpanSeal).
 pub fn table_span_seal(table: Reg<Ptr>, extent: Reg<Int>, entered: Reg<Bool>) -> Instruction {
     Instruction(Instr::TableSpanSeal {
         table,
@@ -354,7 +346,6 @@ pub fn table_span_seal(table: Reg<Ptr>, extent: Reg<Int>, entered: Reg<Bool>) ->
     })
 }
 
-// Card 30: the border seal (see Instr::TableBorderSeal).
 pub fn table_border_seal(table: Reg<Ptr>, border: Reg<Int>, entered: Reg<Bool>) -> Instruction {
     Instruction(Instr::TableBorderSeal {
         table,

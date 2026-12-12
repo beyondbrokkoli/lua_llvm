@@ -70,11 +70,6 @@ pub fn guard_key_shape(key: &Expr, guard: &str, index_base: i64) -> Option<crate
     )
 }
 
-// Card 48: the stencil with the guard face as a predicate — the lane
-// resolves the guard BINDING through the walk's recorded keys instead
-// of the name the key expression spells (a shadow's `i` in a key
-// expression no longer shapes the store). The name-based
-// `guard_key_shape` above is the walker's and the fallback's.
 pub fn guard_key_shape_by(
     key: &Expr,
     mut is_guard: impl FnMut(&Expr) -> bool,

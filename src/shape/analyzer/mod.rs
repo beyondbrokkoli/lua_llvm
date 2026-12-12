@@ -69,13 +69,6 @@ struct Binding {
     fn_ptr: Option<NodeId>,
     prov: Option<Prov>,
     scalar_node: Option<usize>,
-    // the binding's generation within its scope slot: 0 for a first
-    // declaration, +1 on every same-scope redeclaration (a shadow).
-    // Captures pin the generation they saw at definition, so a later
-    // shadow cannot re-route an existing closure's capture onto the
-    // new binding — the walk records it (fn_capture_gens) and the
-    // lowerer resolves the capture against the archived slot (the
-    // shadowed generation stays reachable until the lowering ends).
     binding_gen: u64,
 }
 
@@ -208,9 +201,6 @@ struct GhostMint {
     key: Option<GhostKey>,
 }
 
-/// Can two ghost keys name the same cell? Equal constants meet; Int and
-/// Str lanes are disjoint storage; a dynamic key (None) could be anything,
-/// so it answers true against everything.
 pub(super) fn ghost_key_eq(a: &Option<GhostKey>, b: &Option<GhostKey>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => match (x, y) {
@@ -245,23 +235,7 @@ struct OwnershipState {
     release_keeps: BTreeMap<NodeId, Vec<super::facts::Keep>>,
     rebind_releases: BTreeMap<NodeId, BTreeSet<String>>,
     rebind_release_keeps: BTreeMap<(NodeId, String), Vec<super::facts::Keep>>,
-    // Card 6 (model A): the names VALUE-rebound on the assignment arm —
-    // the demotion set. A binding whose name appears here holds, at some
-    // point in its life, a row it does not own, so its captured cell is
-    // minted contains_tables-clear. Shadow displacements (the decl arm's
-    // rebinds) are deliberately absent: the displaced binding survives in
-    // the generation archive, and its cell keeps owning the row its
-    // captures read.
     assign_rebinds: BTreeSet<String>,
-    // The capture-sever poison suppresses a captured binding's own
-    // death free (the possibly-moved law — the outer name's register
-    // IS the cell after boxing), and the cell is a borrower (the name
-    // was value-rebound, Card 6's demotion), so the cell's final
-    // content has no freer at the scope exit. The lowerer's env-drain
-    // owns it instead: it reads the cell's slot back and frees the
-    // content when the last env holding the cell dies. Keyed by the
-    // walk depth the binding died at, matching the lowerer's captured
-    // set's precision.
     poisoned_cell_frees: BTreeSet<(usize, String)>,
     arm_free_sites: BTreeMap<NodeId, Vec<super::facts::ArmFreeEntry>>,
     arm_rebind_frees: BTreeMap<NodeId, Vec<super::facts::ArmFreeEntry>>,
@@ -269,14 +243,6 @@ struct OwnershipState {
     arm_root_exit_frees: Vec<super::facts::ArmFreeEntry>,
 }
 
-// Card 47: a binding's identity — (scope depth, name, generation).
-// The walk's own scope structure already carries all three (the
-// slot's `binding_gen`; the scope index); naming it lets every
-// binding-keyed ledger answer a shadowing decl exactly — a shadow is
-// a DIFFERENT key, never a wholesale replace of the outer binding's
-// facts. The lowerer's archive already keeps this tuple anonymously
-// (`(depth, name, gen)`); this is its named birth (Card 48 widens
-// its use to the plans).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct BindingKey {
     pub depth: usize,
@@ -287,49 +253,13 @@ pub struct BindingKey {
 struct HoldsState {
     hold_edges: BTreeMap<usize, BTreeSet<usize>>,
     cyclic_stores: BTreeMap<String, (String, usize)>,
-    // Card 47: keyed by BINDING, not by name — the list belongs to
-    // the binding that was live when the assignments executed, so a
-    // shadowing decl cannot replace it (the Card 35 conviction:
-    // `num_assigns` by name let a shadow's shape pass a negative
-    // runtime guard past the nonneg gate).
     num_assigns: BTreeMap<BindingKey, Vec<NumExpr>>,
-    // Card 47: every While of the guard shape, recorded on the
-    // recorded pass with its LOOP-POINT scope stack. detect_fill_loop
-    // re-runs on the CONVERGED walk from these records — the gates
-    // read the converged per-binding facts (no plan survives a later
-    // refusal — the stale-plan class A.7(2)) while every
-    // scope-dependent resolution (the base sites, the Dense flip, the
-    // visibility filters) reads the recorded stack: the same state
-    // the mid-walk detection used to see, so a base the program later
-    // moves-from or rebinds keeps the plan its loop point earned.
     fill_loops: Vec<(NodeId, String, Vec<Scope>)>,
     nil_severed: BTreeMap<String, BTreeSet<usize>>,
     moved_severed: BTreeMap<String, BTreeSet<usize>>,
-    // The capture sever's own archive (the alm_bridge leak class): the
-    // real sites a captured binding held when sever_creation_captures
-    // poisoned it. The poison erases the shape, so a later rebind's
-    // rebind_death sees no displaced sites — this archive is the
-    // grant's trigger. A MOVE poison must never grant (the receiver
-    // owns the moved value), which is why this is separate from
-    // moved_severed.
     capture_severed: BTreeMap<String, BTreeSet<usize>>,
-    // Card 48: the walk's recorded binding resolutions. ref_keys maps
-    // every expression identifier the walk inferred to the BindingKey
-    // it resolved to at the reference (the same recorded-resolution
-    // move Card 47 made for NumExpr::Var); bind_keys maps each decl /
-    // assignment target (stmt id, name) to the binding its shape
-    // landed on. The lane's frames and the checker's mint_caps read
-    // these — no consumer re-derives scope identity, so there is one
-    // resolution authority (the walk) and every other pass speaks its
-    // answer. Records are pass-invariant (scopes are syntactic), so
-    // the fixpoint passes may also record; only the recorded pass's
-    // stmt_* scratch is read (by the interleaved checker).
     ref_keys: BTreeMap<NodeId, BindingKey>,
     bind_keys: BTreeMap<(NodeId, String), BindingKey>,
-    // The CURRENT statement's records, cleared per iteration of the
-    // recorded pass's interleave loop and handed to chk.check_stmt —
-    // the checker runs after the walk for the same statement, so the
-    // keys it needs are exactly these.
     stmt_binds: BTreeMap<String, BindingKey>,
     stmt_refs: BTreeMap<NodeId, BindingKey>,
 }
@@ -341,8 +271,6 @@ struct ReadSideState {
     row_links: BTreeMap<usize, BTreeSet<usize>>,
     user_store_sites: BTreeSet<usize>,
     boundary_fed: BTreeSet<usize>,
-    // the Absent fact's accumulators (Card 13c) — gated on --nil=minimal,
-    // see nil.rs; empty under --nil=zero (the default records — D1's flip)
     nil_written_int: BTreeMap<usize, BTreeSet<i64>>,
     nil_written_str: BTreeMap<usize, BTreeSet<String>>,
     nil_dyn_int: BTreeSet<usize>,
@@ -350,37 +278,11 @@ struct ReadSideState {
     nil_escaped: BTreeSet<usize>,
     nil_read_candidates: BTreeMap<NodeId, BTreeSet<(usize, facts::NilKey)>>,
     nil_read_poisoned: BTreeSet<NodeId>,
-    // Tier 3a: the numeric-pair consumers' bracket reads (see
-    // facts.rs trap_reads) — gated on --nil=minimal, empty on the
-    // default surface
     trap_read_candidates: BTreeSet<NodeId>,
-    // Tier 3b-iv: the store face's bracket reads — the store's direct
-    // RHS (see facts.rs trap_store_reads) — gated on --nil=minimal,
-    // empty under --nil=zero (the default records — D1's flip). The value carries the
-    // destination's RAW site set (roots/ghosts resolve at evaluation
-    // time, the nil_read_candidates discipline): the destination gate
-    // (Q10's amendment) reads the CONVERGED lattice, not the
-    // record-time face.
     trap_store_read_candidates: BTreeMap<NodeId, BTreeSet<usize>>,
-    // Tier 3b-i: the eq probe's bracket reads — the nil literal's
-    // sibling under == / ~= (see facts.rs probe_reads) — gated on
-    // --nil=minimal, empty under --nil=zero (the default records — D1's flip)
     probe_read_candidates: BTreeSet<NodeId>,
-    // Tier 3b: the guarded value's eq-scalar face — the bracket reads
-    // whose == / ~= sibling is a never-nil scalar-or-table (see
-    // facts.rs guarded_eq_reads) — gated on --nil=minimal, empty on the
-    // default surface
     guarded_eq_read_candidates: BTreeSet<NodeId>,
-    // Tier 3b: the box-on-exit face's print-side bracket reads —
-    // print's direct bracket args (see facts.rs box_exit_reads; the
-    // store side routes from trap_store_read_candidates at evaluation)
-    // — gated on --nil=minimal, empty under --nil=zero (the default records — D1's flip)
     box_read_candidates: BTreeSet<NodeId>,
-    // Tier 3b: the two-probe eq — the eq/ne comparisons whose BOTH
-    // operands are bracket reads (see facts.rs two_probe_eqs) — gated
-    // on --nil=minimal, empty under --nil=zero (the default records — D1's flip). The value carries
-    // the two operand nodes: the evaluation reads their nil_reads
-    // membership (both absent stays out — the 13d fold's own arm).
     two_probe_eq_candidates: BTreeMap<NodeId, (NodeId, NodeId)>,
 }
 
@@ -425,10 +327,6 @@ fn collect_body_sites(stmts: &[Stmt], sites: &BTreeMap<NodeId, usize>, out: &mut
 
 struct StoredBases {
     out: BTreeSet<String>,
-    // Card 10 (S16): direct alias declarations (`local u = t`) — the
-    // stored-param fact follows the chain, because a store through the
-    // alias displaces the param's cell exactly as a store through the
-    // param's own name would.
     aliases: BTreeMap<String, String>,
 }
 
@@ -504,12 +402,6 @@ fn collect_stored_bases(stmts: &[Stmt], params: &[String]) -> BTreeSet<String> {
         aliases: BTreeMap::new(),
     };
     let _ = crate::visit::walk_stmts(&mut v, stmts);
-    // Card 10 (S16): a store whose base rides an alias chain of a param
-    // displaces the param's cell exactly as a store through the param's
-    // own name would — the stored-param fact follows the chain. The
-    // chain is the syntactic view only: the walk-side recording stays
-    // flow-sensitive (a rebound alias loses the cell ghost and records
-    // nothing).
     let mut stored = v.out.clone();
     for base in &v.out {
         let mut cur = base.clone();
@@ -552,30 +444,11 @@ struct Analyzer {
     fn_params: BTreeMap<NodeId, Vec<String>>,
     fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
     fn_param_sites: BTreeSet<usize>,
-    // Card 10 (S16): the real sites a fn's param rebinds brought in
-    // from outside its body — a param never owns, so the body's
-    // scope-exit frees never fire on them (the caller's own binding
-    // death frees the record exactly once). A fresh constructor's site
-    // is the body's own (fn_body_sites) and stays owned.
     fn_rebind_borrowed_sites: BTreeMap<NodeId, BTreeSet<usize>>,
-    // Card 9 (S15): per stored param, the cell ghost whose mint the
-    // call sites feed with the argument's aliases — the ret-read
-    // fiction's twin. The callee's own reads through the param chain
-    // their borrower ghosts through this base, and the param's stores
-    // see the same base in their obj aliases, so the root keep path
-    // finds the callee's own borrowers without any call-site claim.
     param_cell_ghosts: BTreeMap<(NodeId, String), usize>,
     fn_moved_params: BTreeMap<NodeId, BTreeSet<String>>,
     fn_displace_params: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_displace_upvals: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
-    // arm-gated stores to a param / upvalue: the store MAY displace at
-    // run time (the arm may fire) but the walk cannot record it as a
-    // displacement — the Card 5 policy keeps gated stores out of the
-    // refusal so a skipping arm is never a false refusal. A
-    // may-displace key forms the call-site claim (the slot keep's
-    // input) and never reaches refuse_displaced_{arg,upval}; a dynamic
-    // may-displace key can plan no keep at all (the slot keep requires
-    // a constant key), so its run-side hazard stays under the net.
     fn_may_displace_params: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_may_displace_upvals: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_key_stores: BTreeMap<(NodeId, String, Option<i64>), BTreeSet<NodeId>>,
@@ -604,10 +477,6 @@ struct Ledger {
     conflict_reported: BTreeSet<usize>,
 }
 
-/// The deterministic Card 14 refusal pick: the minimum witness by
-/// (line, kind rank, site) over sites whose converged element still
-/// carries `Any` — a site that escalated to `Conflict` reports the
-/// `Conflict` instead.
 fn min_adopt_witness(
     witness: &BTreeMap<usize, AdoptWitness>,
     elems: &[Ty],
@@ -789,14 +658,6 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
         }
     }
 
-    // The Absent fact evaluates the moment the fixpoint converges —
-    // before the checker starts (13d's phase-order law): every type
-    // decision must see the proven-absent reads on the first try, and
-    // the repr law (store_value / OrdPair panic on mismatch) leaves no
-    // second chance. The accumulators are complete here: the recorders
-    // are flag-gated, never recording-gated, so every fixpoint pass
-    // contributed, and the recorded pass below replays the same
-    // converged events into idempotent unions.
     let nil_reads = a.evaluate_nil_reads();
     let trap_reads = a.evaluate_trap_reads(&nil_reads);
     let trap_store_reads = a.evaluate_trap_store_reads(&nil_reads);
@@ -826,14 +687,6 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
     a.ledger.diagnostics.clear();
     let (static_elems, elems_diags) = a.compute_static_elems(n);
 
-    // Card 14 (--dynamic=minimal): the zero-exception law — every
-    // implicit widening to Ty::Any at the adopt-flip refuses. Keyed on
-    // the witness map itself: adopt_lines only scans top-level
-    // surviving bindings, so block-local, fn-local, loop-local, and
-    // anonymous-ctor flips would slip past it. Sites that escalated to
-    // Conflict are excluded — the Conflict error is the report — and
-    // harder elems_diags take precedence. Firing skips the recorded
-    // pass and the checker: the refusal is the whole report.
     let mut dynamic_refused = false;
     if a.surface.dynamic_mode() == DynamicMode::Minimal
         && elems_diags.is_empty()
@@ -887,11 +740,6 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
                 );
             }
             chk.snapshot_pre(&a.walk, &a.holds.moved_severed);
-            // Card 48: the statement's recorded binding resolutions —
-            // cleared per iteration, filled by the walk's decl/assign
-            // arms and infer_expr's identifier arm, read by the
-            // checker's mint_caps faces. The walk of this statement
-            // completes before its check, so the records are whole.
             a.holds.stmt_binds.clear();
             a.holds.stmt_refs.clear();
             if let Err(err) = a.walk_stmt(rec, stmt) {
@@ -904,17 +752,8 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
             }
             chk.snapshot_post(&a.walk, &a.holds.moved_severed);
             last_post = Some(a.walk.scopes.clone());
-            // Card 48: the statement's recorded binding resolutions —
-            // keyed by (stmt id, name) and expression id over the
-            // whole subtree, so the checker's recursive check_block
-            // faces resolve nested statements from the same maps.
             let stmt_binds = a.holds.stmt_binds.clone();
             let stmt_refs = a.holds.stmt_refs.clone();
-            // Card 59: the accumulated (stmt id, name) records ride
-            // along — bind_keys is never cleared, so this is the
-            // whole recorded resolution history to date, and an
-            // expansion re-checking an earlier statement's body
-            // reads its decls' keys from it.
             let all_keys = a.holds.bind_keys.clone();
             chk.set_stmt_keys(stmt_binds, stmt_refs, all_keys);
             if checker_ran && let Err(msg) = chk.check_stmt(&mut a.lattice.unknowns, stmt) {
@@ -935,14 +774,6 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
                      beyond the chartered pin refinements: {diff}"
                 );
             }
-            // Card 47: the plan is derived from the CONVERGED walk.
-            // The recorded pass only recorded the candidate loops; the
-            // re-derivation clears the mid-walk state and re-runs the
-            // full gate set on the converged per-binding facts, so no
-            // plan survives a later refusal (the stale-plan class: a
-            // loop whose guard was provably non-negative at its first
-            // visit and not afterwards kept its reserve and its fast
-            // arm).
             a.layout.reserve_plans.clear();
             a.layout.name_dense.clear();
             let fill_loops = std::mem::take(&mut a.holds.fill_loops);
@@ -1072,37 +903,16 @@ struct Recorded {
     static_elems: Vec<crate::shape::Ty>,
     elems_diags: Vec<Diagnostic>,
     chk: checker::CheckFacts,
-    // evaluated pre-checker (the phase-order law above), carried here
-    // so into_facts emits the same set the checker consumed
     nil_reads: BTreeSet<NodeId>,
-    // Tier 3a: the trap set, evaluated beside nil_reads (the lowerer's
-    // consume; the checker is not consulted)
     trap_reads: BTreeSet<NodeId>,
-    // Tier 3b-iv: the store-trap set, evaluated beside nil_reads (the
-    // lowerer's consume; the checker is not consulted — the store
-    // trap is a lowering fact, the RHS read's typing is unchanged)
     trap_store_reads: BTreeSet<NodeId>,
-    // Tier 3b-i: the probe set, evaluated beside nil_reads — carried
-    // through the checker (the nil-literal law's one opened position
-    // keys on it) and consumed by the lowerer (the presence mint)
     probe_reads: BTreeSet<NodeId>,
-    // Tier 3b: the guarded value's two sets, evaluated beside nil_reads
-    // (the lowerer's consume; the checker is not consulted — the
-    // guarded value is a lowering fact, the read's typing is unchanged,
-    // Q15's invariant)
     guarded_eq_reads: BTreeSet<NodeId>,
     box_exit_reads: BTreeSet<NodeId>,
-    // Tier 3b: the two-probe eq set, evaluated beside nil_reads —
-    // carried through the checker (the mixed shape's acceptance keys on
-    // it) and consumed by the lowerer (the tree / its reduction)
     two_probe_eqs: BTreeSet<NodeId>,
 }
 
 impl Analyzer {
-    // the carrier chain's tenth slot: the two-probe eq rides beside the
-    // guarded value's two (each Tier-3 fact lands one argument, the
-    // probe beside the trap, the store trap beside both, the guarded
-    // value's two beside the probe, the two-probe eq beside them)
     #[allow(clippy::too_many_arguments)]
     fn into_recorded(
         self,
@@ -1225,12 +1035,6 @@ impl Recorded {
             cell_children.entry(parent).or_default().extend(kids);
         }
 
-        // Card 45: pre_satisfied is a property of the allocation site —
-        // a base is pre-satisfied when one of its real sites is an
-        // ffi.new mint's site (the mint was born with its capacity, so
-        // the plan's reserve is already answered). The by-name lookup
-        // this replaces (`mint_caps.contains(base-name)`) answered any
-        // binding that happened to carry the mint's birth name.
         let mint_sites: BTreeSet<usize> = self
             .chk
             .ffi_mints
@@ -1326,10 +1130,6 @@ impl Recorded {
     }
 }
 
-// Card 47: locate a While by its NodeId — the post-convergence
-// re-derivation re-runs detect_fill_loop on the AST's own
-// condition/body. Function bodies count: a callee's fill loop
-// records at its While arm and must be re-found here.
 fn find_while(stmts: &[Stmt], id: NodeId) -> Option<(&Expr, &[Stmt])> {
     for s in stmts {
         match s {

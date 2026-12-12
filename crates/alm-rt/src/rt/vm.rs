@@ -16,9 +16,6 @@ fn elem_layout(len: i64, esize: usize) -> Layout {
 }
 
 pub(crate) const fn span_align(_esize: usize) -> usize {
-    // NaN64: every cell is 8-wide — the esize-16 special case died with
-    // the u128 CellRepr (design §6.3.2). The parameter stays so call
-    // sites read unchanged.
     u64::ALIGN
 }
 
@@ -28,18 +25,6 @@ fn abort_alloc(bytes: usize) -> ! {
     alm_fatal!("alm: table allocation of {bytes} bytes failed")
 }
 
-// The [grow] lines are Card 26's receipt (the growth-tail probe
-// exact_grow_probe.lua named by D1 Q4 — the measured receipt in
-// growth-tail-design.md (retired off-repo 12-11), the ratified decision
-// runtime.md §4): one line per growth, the path named so
-// the realloc count is a grep — the O(N²) churn claim is counted, not
-// reasoned. ALM_DBG-gated (the Card 27 visibility lane), zero behavior
-// change when the env is off; grow_vm and graduate are reached only
-// from here, so these four sites are the growth universe.
-// Card 28 (runtime.md §4): span_grow owns `cap` — the allocated
-// capacity in elements, amortized max(want, cap*2, 8) — and no longer
-// touches `len` (the written dense extent, set_core's to maintain).
-// The lines report cap.
 pub(crate) unsafe fn span_grow(tbl: &mut AlmTable, want: i64) {
     if want < 0 || want <= tbl.cap {
         return;
@@ -212,9 +197,6 @@ pub unsafe extern "C" fn alm_tbl_free_except_n(
 pub(crate) const FREE_POISON_ESIZE: usize = 0xDEAD_F8EE_DEAD_F8EE;
 
 pub(crate) fn header_is_sane(esize: usize, len: i64, mode: u8) -> bool {
-    // NaN64: esize lives in {1, 8} — the 16 arm died with the u128 lane.
-    // Listed twice in the design's inventory on purpose (§6.3.5): it is
-    // the easy-to-miss one.
     esize != FREE_POISON_ESIZE && matches!(esize, 1 | 8) && mode <= 1 && len >= 0
 }
 
@@ -235,10 +217,6 @@ unsafe fn validate_header_before_free(t: *mut AlmTable, prev_allocs: usize) {
 
     let valid_elem_kind = raw.elem_kind <= ALM_ELEM_UNDECIDED;
     let valid_len = bytes_of(raw.len, raw.esize).is_some();
-    // Card 28: `len` is the written extent (span_len) and `cap` the
-    // allocated capacity — a reserved-but-unwritten table is sane with
-    // data live, cap > 0 and len == 0, and the written extent never
-    // exceeds the capacity on the dense path.
     let valid_span = (raw.cap == 0 && raw.data.is_null() && raw.len == 0)
         || (raw.cap > 0 && !raw.data.is_null() && raw.len <= raw.cap)
         || raw.mode == 1;
@@ -325,33 +303,6 @@ pub(crate) unsafe fn free_tbl(t: *mut AlmTable, keeps: &[*mut AlmTable]) {
         ptr::write_volatile(&mut tbl.sparse_map, ptr::null_mut());
     }
 
-    // S12 · the net's quarantine (D4 ruled: unbounded, under the
-    // oracle's own switch). The header is poisoned above (esize =
-    // FREE_POISON_ESIZE), but the Box drop at scope end hands its 64
-    // bytes back to malloc, and the next table constructor revalidates
-    // the chunk as its own header — a use of the released row then
-    // reads or writes the *new* table silently (runtime.md §6, F1's
-    // closed record: four
-    // shape families, every loud fatal in the corpus one `local z =
-    // {…}` away from a silent wrong answer). When the leak oracle is
-    // armed, the poisoned header never returns to malloc, so no future
-    // constructor can revalidate the chunk: every face checks esize
-    // before it touches anything else, and a use of a released row
-    // dies on every shape in F1. ALLOC_COUNT was decremented before
-    // validation, so the deliberate leak is invisible to the leak
-    // oracle. Cost: 80 bytes per freed table for the process life
-    // (the 64-byte header in its 80-byte glibc chunk, measured at
-    // Card 28 — runtime.md §4),
-    // oracle mode only.
-    //
-    // The oracle's switch, measured: the operating leak oracle is
-    // exit_report (alm_tenant.c), installed by install_exit_report on
-    // the first successful alm_async_exec_register — not alm_tbl_new's
-    // `id == -1` atexit(alm_leak_check), which is the
-    // registration-failed path (docs/archive/cards.md, the ledger —
-    // Card 2 named that line; the
-    // correction is measured — an exe run registers as slot 0).
-    // Armed therefore means: an exec registered on this thread at all.
     if current_exec_id() != EXEC_UNREGISTERED {
         std::mem::forget(tbl);
     }

@@ -127,10 +127,6 @@ pub(super) fn holds_reaches(holds: &HoldsState, from: usize, to: usize) -> bool 
 }
 
 impl Analyzer {
-    // Card 9 (S15): the stored param's cell, as a ghost the lattice can
-    // match. Minted once per (fn, param); the call sites extend its
-    // mint with the argument's aliases so the borrower ghosts chained
-    // through it carry the record's elem face.
     pub(super) fn param_cell_ghost(&mut self, fn_ptr: NodeId, param: &str) -> usize {
         let key = (fn_ptr, param.to_string());
         if let Some(&g) = self.param_cell_ghosts.get(&key) {
@@ -153,9 +149,6 @@ impl Analyzer {
         self.param_cell_ghosts.values().any(|&g| g == s)
     }
 
-    // Card 10 (S16): the site came into this fn through a param rebind
-    // — the caller owns its record, so this fn's scope-exit frees never
-    // fire on it. Root-level scopes see no fn and never filter.
     pub(super) fn rebind_borrowed_site(&self, site: usize) -> bool {
         self.fn_walk.last().is_some_and(|(fp, _)| {
             self.fn_rebind_borrowed_sites
@@ -164,11 +157,6 @@ impl Analyzer {
         })
     }
 
-    // Card 10 (S16): the param whose cell ghost the binding's aliases
-    // carry — the alias route's reverse lookup, restricted to the
-    // current fn's own ghosts. An alias of a stored param copies the
-    // ghost at its declaration, so a store or read through the alias is
-    // a store or read through the param's cell.
     pub(super) fn param_cell_ghost_owner(
         &self,
         fn_ptr: NodeId,
@@ -187,9 +175,6 @@ impl Analyzer {
         None
     }
 
-    // Card 10 (S16): the param whose cell ghost the obj reads or stores
-    // through — the obj's own name when it IS the param, otherwise the
-    // alias route (the obj's binding carries the ghost).
     pub(super) fn param_cell_of(&self, obj: &Expr) -> Option<(NodeId, String)> {
         if let Some((fn_ptr, name)) = self.stored_param_of(obj) {
             return Some((fn_ptr, name));
@@ -209,8 +194,6 @@ impl Analyzer {
         Some((fn_ptr, p))
     }
 
-    // Card 9 (S15): the stored param of the current fn's body walk, if
-    // the obj reads or stores through its cell.
     pub(super) fn stored_param_of(&self, obj: &Expr) -> Option<(NodeId, String)> {
         let Expr::Identifier { name, .. } = obj else {
             return None;
@@ -508,16 +491,6 @@ impl Analyzer {
                     .map(super::facts::Keep::Name)
                     .collect(),
             );
-            // The Name keep is precise: it names the borrower's actual
-            // row, so it covers the displacement whatever key the
-            // runtime hits — any other displaced row is freed keepless.
-            // The slot keep cannot cover a dynamic key (it spares
-            // whatever the runtime displaces; when that is not the
-            // borrower's row, nobody frees it — measured: one
-            // allocation leaked at exit). Record the cover so the
-            // call-site refusal yields. The param route never reaches
-            // here — its shape carries no ghost aliases inside the
-            // callee — so this yield is the upvalue route's alone.
             if key_const.is_none()
                 && let Some((fn_ptr, name)) = claimed
             {
@@ -543,9 +516,6 @@ impl Analyzer {
         if !rec.on() {
             return None;
         }
-        // Card 10 (S16): the alias route — the store rides a local whose
-        // binding carries the stored param's cell ghost, so the slot
-        // keep's envelope is the param's own.
         let mut name = name.clone();
         if !is_param {
             match self.param_cell_ghost_owner(fn_ptr, &self.resolve(&name).ok()?.1.aliases) {
@@ -577,13 +547,6 @@ impl Analyzer {
             .filter(|(f, _)| *f == fn_ptr)
             .copied()
             .collect();
-        // The slot keep requires a constant key: it spares whatever row
-        // the runtime key displaces, so a dynamic key can spare a row
-        // nobody holds (the leak) and spare the borrower's row only by
-        // luck. A dynamic-key displacement with a live borrower is
-        // covered either by the precise Name keep (planned in
-        // plan_displacement_keep, which records the yield here) or by
-        // the call-site refusal — never by this keep.
         let planned = key_val.is_some()
             && sole_store
             && sites.len() == 1
@@ -627,11 +590,6 @@ impl Analyzer {
         shape: &TableShape,
         moved_srcs: &[(usize, String)],
     ) -> Result<(), ShapeError> {
-        // Card 10 (S16): the param cell ghost is the cell fiction, not a
-        // row ownership claim — an alias of the stored param carries it
-        // and owns no row through it (the caller owns the record). The
-        // borrower ghosts chained through the cell stay subject to the
-        // law.
         let new_ghosts: Vec<usize> = shape
             .aliases
             .iter()

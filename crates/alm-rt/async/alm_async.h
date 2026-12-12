@@ -68,9 +68,6 @@ void        alm_async_exec_dump(void);
 #define ALM_ASYNC_SLOT_RUNNING 2u   /* pthread live (or finished, pre-join) */
 #define ALM_ASYNC_SLOT_DEAD    3u   /* joined, slot recyclable */
 
-/* The drain word — a reserved NaN64 cell tag (0x0005, payload 0), so it
- * can never collide with a valid encoded value. Mirrors
- * alm-abi's ALM_ASYNC_DRAIN. */
 #define ALM_ASYNC_DRAIN UINT64_C(0x0005000000000000)
 
 vmath_thread_t alm_async_thread_start(void* (*func)(void*), void* arg);

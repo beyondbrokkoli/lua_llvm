@@ -251,20 +251,6 @@ impl Checker {
             },
         );
         self.collect_nested_fn_defs(lat, body);
-        // stamp the capture types now — this statement is the
-        // closure's creation, and creation is when Lua pins an
-        // upvalue's binding. Without this, the call-time expansion
-        // re-derives the capture through the scope stack and a
-        // Lua-legal same-scope shadow hijacks the view.
-        //
-        // Card 59: when the stamp itself runs inside an EXPANSION,
-        // the live stack's timeline has already crossed shadows the
-        // walk's pinning never saw — the depth-indexed lookup lands
-        // on a frame entry a same-scope shadow displaced after the
-        // enclosing closure's creation but before its call (the
-        // nested view's hijack). The displacement archive answers
-        // for the recorded binding first; with no displacement the
-        // live resolution is the creation-time value, unchanged.
         let caps = self
             .ctx
             .fn_captures

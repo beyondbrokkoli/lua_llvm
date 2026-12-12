@@ -5,20 +5,12 @@ use crate::shape::facts::NilKey;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum NumExpr {
     Lit(i64),
-    // Card 47: a variable reference names the BINDING it resolved to
-    // at the reference — resolved through the scope stack when the
-    // shape was recorded — so a shadow can never speak for the
-    // binding it displaced.
     Var(BindingKey),
     Add(Box<NumExpr>, Box<NumExpr>),
     Mul(Box<NumExpr>, Box<NumExpr>),
     Other,
 }
 
-// Card 47: the numeric shape of an expr with its variable references
-// keyed through the live scopes. A name no scope resolves is Other
-// (the keyed reader fails it exactly where the by-name reader's
-// missing entry failed it).
 pub(super) fn num_of_keyed(expr: &Expr, scopes: &[Scope]) -> NumExpr {
     let key_of = |name: &str| -> Option<BindingKey> {
         scopes.iter().enumerate().rev().find_map(|(depth, s)| {
@@ -115,9 +107,6 @@ pub(super) fn guard_provably_nonneg_expr(
     provably_nonneg(num_assigns, &num_of_view(expr, view), &self_key, &mut path)
 }
 
-// Card 47: the binding each visible name resolved to at this point —
-// the scope view. The innermost scope wins; the reverse walk makes
-// the first hit innermost.
 pub(super) fn scope_view(scopes: &[Scope]) -> BTreeMap<String, BindingKey> {
     let mut view = BTreeMap::new();
     for (depth, scope) in scopes.iter().enumerate().rev() {
@@ -132,10 +121,6 @@ pub(super) fn scope_view(scopes: &[Scope]) -> BTreeMap<String, BindingKey> {
     view
 }
 
-// Card 47: the numeric shape of a raw expr with its variable
-// references keyed through a pre-built scope view (the loop-point
-// binding each visible name resolved to). A name the view does not
-// hold is Other.
 pub(super) fn num_of_view(expr: &Expr, view: &BTreeMap<String, BindingKey>) -> NumExpr {
     match expr {
         Expr::Integer { value: v, .. } => NumExpr::Lit(*v),
@@ -176,10 +161,6 @@ pub(super) fn guard_provably_nonneg(
     })
 }
 
-// Card 47: the ascent form-check stays name-shaped (an assignment to
-// the guard's NAME anywhere in the body must be the canonical
-// increment); the right operand's nonneg proof resolves its variable
-// references through the loop-point scope view.
 pub(super) fn guard_only_ascends(
     num_assigns: &BTreeMap<BindingKey, Vec<NumExpr>>,
     stmts: &[Stmt],
@@ -280,8 +261,6 @@ impl Analyzer {
         if module || bind.ty == FfiLib {
             for a in args {
                 let (_, asites, _) = self.infer_expr(rec, a)?;
-                // the ffi/async surfaces take tables too — an unescaped
-                // table here would prove absence past an FFI boundary
                 self.note_nil_escape(asites.iter().copied());
             }
             if module && name == "new" {
@@ -290,17 +269,6 @@ impl Analyzer {
                     self.note_nil_escape(asites.iter().copied());
                 }
                 if let Some(&site) = self.lattice.sites.get(&call_id) {
-                    // Card 13d polish (the Gemini pass, 12-07): the mint
-                    // zero-initializes its memory — C semantics — so every
-                    // cell holds a zero from birth and none is ever
-                    // absent. The Absent fact must never ride a mint site:
-                    // `local t = ffi.new("int[8]")` leaves slot 2 unwritten
-                    // and unescaped, which would prove absence over a cell
-                    // that holds 0 (print would say nil, the fold would
-                    // answer false about a zero). The mint escapes here, at
-                    // the only place the walk mints one — every other
-                    // escape surface already covers the table-shaped
-                    // allocations.
                     self.note_nil_escape([site]);
                     let ty = match self.lattice.site_elem[site].clone() {
                         Pending => Pending,
@@ -321,8 +289,6 @@ impl Analyzer {
         if bind.ty == Async {
             for a in args {
                 let (_, asites, _) = self.infer_expr(rec, a)?;
-                // the ffi/async surfaces take tables too — an unescaped
-                // table here would prove absence past an FFI boundary
                 self.note_nil_escape(asites.iter().copied());
             }
             return Ok(if name == "status" {
@@ -334,8 +300,6 @@ impl Analyzer {
         if matches!(bind.ty, Tbl(_)) {
             for a in args {
                 let (_, asites, _) = self.infer_expr(rec, a)?;
-                // the ffi/async surfaces take tables too — an unescaped
-                // table here would prove absence past an FFI boundary
                 self.note_nil_escape(asites.iter().copied());
             }
             return Ok((Pending, BTreeSet::new(), BTreeMap::new()));
@@ -464,31 +428,6 @@ impl Analyzer {
                 None => None,
             }
         };
-        // Card 13d polish (the Gemini pass, 12-07): the base must be
-        // a name. The grammar lets any postfix expression index — the
-        // parser's primary accepts a table constructor, so
-        // `({ side() })[2]` parses and carries a real site — and a
-        // non-name base lowers with effects the Absent consume would
-        // drop: the lowerer's early return mints load_any_nil without
-        // touching obj, and the constructor's entries (side()'s call)
-        // would never run. A name lowers as a register read,
-        // effect-free; every other Tbl-typed base either carries no
-        // resolvable sites (a call's return escapes them at the return,
-        // a stored table escapes at the store, a row fails the Tbl
-        // filter below) or is the constructor itself, so the exclusion
-        // costs no proof the walk could actually make.
-        // The Field consume micro-card (D1 exit criterion 3, closed —
-        // A1-nil-design.md, retired off-repo 12-11)
-        // widened the consume to dot reads — the checker's Field arm
-        // types the proven-absent read Any and the lowerer's Field arm
-        // mints load_any_nil — so the old second exclusion (only
-        // bracket reads record) is gone: a dot read records alongside
-        // a bracket read and the universe stays equal to the consume.
-        // A closure-field read never reaches here (the walk's base for
-        // a closure value is not Tbl, the early return above), and the
-        // field's name lands in the Str lane — the same lane the ctor's
-        // string entries and the `a.y = v` desugar write, so a written
-        // field never proves absent.
         if self.nil_gate()
             && matches!(obj, Expr::Identifier { .. })
             && let Some(k) = &const_key
@@ -548,12 +487,6 @@ impl Analyzer {
                 r = join_ty(&r, &self.ghost_row_elem(*s));
             }
         }
-        // Card 9 (S15): a bracket read through the param's cell yields
-        // the cell's CONTENT — the record's elem face (a row). The cell
-        // ghost's mint carries the record's own sites, so the face is
-        // their elem join; ghost_row_elem would answer one layer down
-        // (the record's inner), which is the type of a read through the
-        // ROW the cell holds, not of the row itself.
         if field.is_none()
             && let Some((fn_ptr, name)) = self.param_cell_of(obj)
         {
@@ -608,15 +541,6 @@ impl Analyzer {
             }
             _ => {}
         }
-        // Card 9 (S15): a read through a stored param mints a borrower
-        // ghost chained to the param's cell ghost — unless a call-site
-        // claim already covers (param, key): a caller-side borrower
-        // exists for the cell, the call-site machinery owns the row's
-        // release (the slot keep's hits), and a second borrower's
-        // release would free the row under it.
-        // Card 10 (S16): the gate rides param_cell_of, so the alias
-        // route (a read through an alias of the stored param) is gated
-        // exactly like the direct read.
         let claim_covers_param = if field.is_none() {
             match self.param_cell_of(obj) {
                 Some((fn_ptr, name)) => {
@@ -749,10 +673,6 @@ impl Analyzer {
                     {
                         self.reads.boundary_fed.insert(id);
                     }
-                    // the entry's table now lives inside this row — every
-                    // absence proof on it dies (Card 13c). Unconditional:
-                    // an entry can carry sites while its type is still
-                    // Pending/Unknown, and a skipped escape is a missed kill.
                     self.note_nil_escape(esites.iter().copied());
                     if matches!(t, Tbl(_)) {
                         self.reads.tbl_value_stores.insert(id);
@@ -896,12 +816,6 @@ impl Analyzer {
             Expr::Identifier { name, id, .. } => {
                 let (depth, bind) = self.resolve(name)?;
                 let _ = depth;
-                // Card 48: the walk's own resolution, recorded — the
-                // lane's frames and the checker's mint_caps read this
-                // instead of re-deriving scope identity. The record is
-                // the walk's answer at this very reference, so a
-                // shadow's store never answers for the binding it
-                // displaced.
                 if let Some(key) = self.binding_key(name) {
                     self.holds.ref_keys.insert(*id, key.clone());
                     self.holds.stmt_refs.insert(*id, key);
@@ -935,16 +849,6 @@ impl Analyzer {
                     | BinOp::LessEq
                     | BinOp::GreaterEq => {
                         self.pin_numeric_pair(rec, left, &lt, right, &rt);
-                        // Tier 3a: a bracket read under a numeric pair
-                        // is a trap candidate — the runtime arbitrates
-                        // its presence at the guarded load (the trap
-                        // fires exactly where the plain get
-                        // zero-fills, so no present cell ever traps).
-                        // Equality stays out: it is the nil-probe
-                        // row, not the trap row. Gate only: the
-                        // --nil=zero escape hatch keeps the zero-render
-                        // law untouched (the default surface records —
-                        // --nil=minimal, D1's flip).
                         if self.nil_gate() {
                             for e in [left, right] {
                                 if matches!(**e, Expr::Index { .. }) {
@@ -955,24 +859,6 @@ impl Analyzer {
                     }
                     BinOp::Equal | BinOp::NotEqual => {
                         self.pin_scalar_pair(rec, left, &lt, right, &rt);
-                        // Tier 3b-i: a bracket read beside the nil literal
-                        // is a probe candidate — the comparison needs a
-                        // PRESENCE answer from the runtime, not the cell's
-                        // value (A1 F2, the unboxed faces: no value test
-                        // for nil there; Card 25 narrows F2 — the Any
-                        // face's stored nil carries the NaN64 tag and the
-                        // lowerer's diamond inspects it, this record is
-                        // unchanged). The
-                        // evaluation subtracts nil_reads: a proven-absent
-                        // operand folds at the checker (13d extended —
-                        // absent == nil is true), so its entry would
-                        // collide with the fold ruling. Field stays out:
-                        // the str lane's key-lane check eats a dot read;
-                        // an absent dot read folds through nil_reads
-                        // alone. Gate only: the --nil=zero escape hatch
-                        // keeps the release-only nil-literal law
-                        // untouched (the default surface opens it for
-                        // the probe's union — --nil=minimal, D1's flip).
                         if self.nil_gate() {
                             for (e, other) in [(left, right), (right, left)] {
                                 if matches!(**e, Expr::Index { .. })
@@ -982,29 +868,6 @@ impl Analyzer {
                                 }
                             }
                         }
-                        // Tier 3b: the guarded value's eq-scalar face —
-                        // a bracket read beside a NON-READ scalar-or-table
-                        // under == / ~= is a guarded-eq candidate: the
-                        // comparison consumes the read's VALUE, so the
-                        // zero-fill miss would answer the comparison (0 ==
-                        // 0's true where the Luas answer nil == 0's false).
-                        // The sibling gate is the soundness law: the
-                        // diamond's absent path bakes "nil OP sibling",
-                        // which is a constant only when the sibling is
-                        // never nil at runtime — a pinned scalar or a
-                        // table value; an Any/Unknown/Pending sibling can
-                        // BE nil (nil == nil is true where the diamond
-                        // would bake false), so it keeps the plain path.
-                        // The Nil sibling is the probe's record above
-                        // (byte-identical); an Index or Field sibling is a
-                        // READ whose own zero-fill would poison the
-                        // comparison — the 2-probe tree is Card 21's own
-                        // record below (the fold's read-sibling residual
-                        // closed there). Field stays out
-                        // everywhere (the str lane). Gate only: the
-                        // --nil=zero escape hatch keeps the zero-render
-                        // law untouched (the default surface records —
-                        // --nil=minimal, D1's flip).
                         if self.nil_gate() {
                             for (e, other, other_ty) in [(left, right, &rt), (right, left, &lt)] {
                                 if matches!(**e, Expr::Index { .. })
@@ -1018,24 +881,6 @@ impl Analyzer {
                                 }
                             }
                         }
-                        // Tier 3b (Card 21): the two-probe comparison —
-                        // BOTH operands bracket reads. The comparison
-                        // consumes BOTH reads' presences (and, both
-                        // present, both values): the plain path's
-                        // zero-fill misses would answer it (0 == 0's
-                        // true where the Luas answer nil == 0's false —
-                        // measured live on both lanes before the card).
-                        // The evaluation consults nil_reads: both
-                        // operands proven absent stays out (the 13d
-                        // fold's own arm — nil == nil is true, a
-                        // constant); the both-Indeterminate tree and the
-                        // mixed reduction (exactly one absent — the
-                        // absent side IS the nil value, 13d's law) are
-                        // the card's shapes. Field stays out (the str
-                        // lane). Gate only: the --nil=zero escape hatch
-                        // keeps the zero-render law untouched (the
-                        // default surface records — --nil=minimal,
-                        // D1's flip).
                         if self.nil_gate()
                             && matches!(**left, Expr::Index { .. })
                             && matches!(**right, Expr::Index { .. })
@@ -1079,25 +924,6 @@ impl Analyzer {
                 match op {
                     UnOp::Neg => {
                         self.pin_int_use(rec, expr, &t);
-                        // Tier 3b-iv: the trap's unary face — a bracket
-                        // read under unary negation is a trap
-                        // candidate: -t[j] is arithmetic on the read,
-                        // the crash consumer class the numeric pairs
-                        // own (the runtime's NIL_ARITH wording is
-                        // already Lua-exact for -nil). The record keys
-                        // on the read's own node id — the evaluation
-                        // subtracts nil_reads (a proven-absent operand
-                        // types Any and refuses at the checker) and the
-                        // lowerer's Index arm consumes trap_reads
-                        // regardless of which consumer recorded the
-                        // node. Only the direct operand records:
-                        // -f(t[j]) is a Call, not an Index — f(nil) is
-                        // legal Lua that may return a number without
-                        // arithmetic on its arg. Field stays out
-                        // everywhere (the str lane). Gate only: the
-                        // --nil=zero escape hatch keeps the zero-render
-                        // law untouched (the default surface records —
-                        // --nil=minimal, D1's flip).
                         if self.nil_gate() && matches!(**expr, Expr::Index { .. }) {
                             self.reads.trap_read_candidates.insert(expr.id());
                         }
@@ -1142,8 +968,6 @@ impl Analyzer {
                 let Some(fn_ptr) = self.resolve_fn(name) else {
                     for a in args {
                         let (_, asites, _) = self.infer_expr(rec, a)?;
-                        // unconditional: scalar args carry no sites, and a
-                        // Pending-typed arg with sites is still an escape
                         self.note_nil_escape(asites.iter().copied());
                         self.check_uses(rec, a)?;
                     }
@@ -1166,10 +990,6 @@ impl Analyzer {
                         self.call_site_once.insert((fn_ptr, expr.id()));
                     }
                 }
-                // the claim's upvalue set: the recorded displacing
-                // upvals plus the may-displace ones (arm-gated stores).
-                // Both form claims; only the recorded set is ever
-                // refused on.
                 let mut claim_upvals: BTreeMap<String, BTreeSet<Option<i64>>> = self
                     .fn_displace_upvals
                     .get(&fn_ptr)
@@ -1230,12 +1050,6 @@ impl Analyzer {
                 }
                 for (i, a) in args.iter().enumerate() {
                     if let Expr::Identifier { name: n, .. } = a {
-                        // Card 9 (S15): the param's cell ghost borrows the
-                        // argument's aliases — the ret-read fiction's twin.
-                        // The callee's reads through the param chain their
-                        // borrower ghosts through this base, so the row's
-                        // walk type is the record's elem face and the root
-                        // keep path matches the callee's own borrowers.
                         if stored_params
                             .as_ref()
                             .is_some_and(|s| params.get(i).is_some_and(|p| s.contains(p)))
@@ -1286,11 +1100,6 @@ impl Analyzer {
                                 ))));
                             }
                         }
-                        // the claim's key set for this param: the
-                        // recorded displaced keys plus the may-displace
-                        // ones (arm-gated stores). Both form the claim
-                        // the slot keep consumes; only the recorded set
-                        // is ever refused on.
                         let displaced_keys = displaced_params
                             .as_ref()
                             .and_then(|m| params.get(i).and_then(|p| m.get(p)));
@@ -1352,7 +1161,6 @@ impl Analyzer {
                         }
                     }
                     let (_, sites, arg_lineage) = self.infer_expr(rec, a)?;
-                    // unconditional, as in the fallback loop above
                     self.note_nil_escape(sites.iter().copied());
                     if let Some(p) = params.get(i)
                         && let Some(stored) = &stored_params
@@ -1514,11 +1322,6 @@ impl Analyzer {
         Ok(())
     }
 
-    // Card 48: the walk's own resolution of a name against the LIVE
-    // scope stack — the BindingKey the lowerer's archive would name
-    // for the same binding. One authority: the lane's frames and the
-    // checker's mint_caps read this answer (the recorded ref_keys /
-    // bind_keys) instead of re-deriving scope identity.
     fn binding_key(&self, name: &str) -> Option<BindingKey> {
         self.walk
             .scopes
@@ -1534,14 +1337,6 @@ impl Analyzer {
             })
     }
 
-    // Card 47: called ONLY from the post-convergence re-derivation —
-    // the recorded pass records the candidate loops
-    // (`holds.fill_loops`) and this re-runs the full gate set on the
-    // CONVERGED per-binding facts, so a plan exists only if the gates
-    // hold at the end of the walk (no plan survives a later refusal).
-    // `guard_key`/`loop_scopes` are the loop-point resolution
-    // recorded at the While arm: the binding the guard named, and
-    // the scope stack the loop was walked against.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn detect_fill_loop(
         &mut self,
@@ -1643,20 +1438,7 @@ impl Analyzer {
         }
         let dense_bases: Vec<String> = fills.iter().chain(nested_fills.iter()).cloned().collect();
 
-        // Card 47: the resolution reads the RECORDED loop-point
-        // scopes, not the walk's end state — a base the program later
-        // moves-from (or rebinds) still holds its sites at the loop,
-        // and the plan's reserve fires before any of that.
         let depth = loop_scopes.len();
-        // Card 45: the plan speaks each base's real allocation sites —
-        // the same resolution the Dense flip reads, carried beside the
-        // name so every table-subject ledger downstream (the claims,
-        // the proofs, the sole-writer count) can key by site.
-        // Card 48: beside the sites, the base's BINDING key — the
-        // loop-point scope stack's own resolution (`view`), the same
-        // authority that named the guard's key. A base the view cannot
-        // resolve is not visible at the loop point and dies at the
-        // visibility filters below.
         let mut base_sites: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut base_keys: BTreeMap<String, BindingKey> = BTreeMap::new();
         for table_name in dense_bases {
@@ -1670,16 +1452,6 @@ impl Analyzer {
                 .flat_map(|b| b.shape.aliases.iter().copied())
                 .collect();
 
-            // Card 44 (the lead's 12-12 ruling): no local allocation,
-            // no claim. A base whose binding resolves no REAL lattice
-            // site — a parameter — is dropped from the plan: no
-            // reserve, no claim, no seal, no proof; its stores ride
-            // the checked lane on every surface, where set_core keeps
-            // every answer exact and owns every displacement. (Card
-            // 52 re-admits parameter fills under a sound regime, with
-            // the bridge's removed-arm count as its input. Verifier:
-            // an ffi.new mint resolves a real site — measured, the
-            // FFI fill family keeps its lane with no exemption.)
             let real: BTreeSet<usize> = site_ids
                 .iter()
                 .copied()
@@ -1701,8 +1473,6 @@ impl Analyzer {
         }
 
         let depth = loop_scopes.len();
-        // Card 48: the visibility filter is the loop-point view
-        // lookup itself (`base_keys`) — the same stack, keyed.
         let dense_here = |name: &str| {
             self.layout
                 .name_dense
@@ -1719,8 +1489,6 @@ impl Analyzer {
                     |bind| matches!(bind.shape.ty, Tbl(ref inner) if matches!(**inner, Tbl(_))),
                 )
         };
-        // Card 44: the nested route answers to the same law — a param
-        // base never enters the plan through it either.
         let has_real_site = |name: &str| {
             loop_scopes
                 .iter()
@@ -1732,10 +1500,6 @@ impl Analyzer {
         let pre_header: Vec<PlanBase> = fills
             .iter()
             .filter_map(|n| {
-                // Card 48: the visibility filter IS the view lookup —
-                // a base with no loop-point key is not visible at the
-                // loop point (the old `visible(n)` predicate asked the
-                // same stack by name).
                 let key = base_keys.get(n)?;
                 if !dense_here(n) {
                     return None;
@@ -1755,11 +1519,6 @@ impl Analyzer {
             nested_fills
                 .iter()
                 .filter_map(|n| {
-                    // Card 44: the nested route answers to the same
-                    // law — a param base never enters the plan through
-                    // it either (the real-site filter here is
-                    // `has_real_site`, the same predicate Card 45's
-                    // base_sites loop applied to pre_header bases).
                     let key = base_keys.get(n)?;
                     if !tbl_of_tbl(&key.name) || !has_real_site(n) {
                         return None;
