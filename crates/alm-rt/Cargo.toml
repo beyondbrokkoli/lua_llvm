@@ -1,0 +1,12 @@
+[package]
+name = "alm-rt"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "alm_rt"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+alm-abi = { path = "../alm-abi" }

@@ -1,0 +1,12 @@
+[package]
+name = "alm-driver"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "alm"
+path = "src/main.rs"
+
+[dependencies]
+alm-abi = { path = "../alm-abi" }
+alm = { path = "../.." }

@@ -1,0 +1,179 @@
+use super::super::BindingKey;
+use super::super::constraints::UnknownStore;
+use super::Checker;
+use super::type_helpers::type_name;
+use crate::ast::{Expr, NodeId};
+use crate::diag::Diagnostic;
+use crate::shape::ty::Ty;
+use crate::shape::{is_ghost, is_root};
+use std::collections::BTreeMap;
+
+impl Checker {
+    pub(super) fn check_condition(
+        &mut self,
+        lat: &mut UnknownStore,
+        condition: &Expr,
+        kw: &str,
+    ) -> Result<(), Diagnostic> {
+        let ty = self.check_expr(lat, condition)?;
+        let ty = self.pin_bool(lat, &ty)?;
+        if ty != Ty::Bool {
+            let note = self.any_provenance_note(lat, &ty, condition);
+            return Err(Diagnostic::ty(format!(
+                "'{}' condition must be a Boolean, got {}{}",
+                kw,
+                type_name(&ty),
+                note.unwrap_or_default()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_closure(
+        &mut self,
+        lat: &mut UnknownStore,
+        expr: &Expr,
+        name: &str,
+        ptr: NodeId,
+    ) -> Result<Ty, Diagnostic> {
+        if self.inline_stack.contains(&ptr) {
+            return Err(Diagnostic::ty(format!(
+                "'{name}' cannot escape its own expansion — \
+                 a closure cannot capture itself"
+            )));
+        }
+        if self.cond_depth > 0 {
+            return Err(Diagnostic::ty(format!(
+                "'{name}' cannot be created inside a conditional arm \
+                 or loop body — creations are straight-line (V1)"
+            )));
+        }
+        let caps = self.ctx.fn_captures.get(&ptr).cloned().unwrap_or_default();
+        let depths = self.ctx.fn_capture_depths.get(&ptr).cloned();
+        let gens = self.ctx.fn_capture_gens.get(&ptr).cloned();
+        let mut face: BTreeMap<String, Ty> = BTreeMap::new();
+        let mut face_err: Option<Diagnostic> = None;
+        for cap in &caps {
+            // Card 59: the displacement archive answers for the
+            // recorded binding before the live stack — a shadow
+            // between an enclosing closure's creation and its call
+            // displaced the pinned entry inside an expansion (the
+            // nested view's hijack). No displacement: today's
+            // resolution, unchanged.
+            let archived = depths.as_ref().and_then(|m| m.get(cap)).and_then(|&d| {
+                let g = gens.as_ref().and_then(|m| m.get(cap)).copied().unwrap_or(0);
+                let key = BindingKey {
+                    depth: d,
+                    name: cap.as_str().into(),
+                    generation: g,
+                };
+                self.displaced.get(&key).map(|ty| (ty.clone(), d))
+            });
+            let resolved = match archived {
+                Some((ty, _)) => Ok(ty),
+                None => match depths.as_ref().and_then(|m| m.get(cap)) {
+                    Some(&d) => self.var_type_at_depth(lat, cap, d),
+                    None => self.var_type(lat, cap),
+                },
+            };
+            match resolved {
+                Ok(ty) => {
+                    face.insert(cap.clone(), lat.resolve(&ty));
+                }
+                Err(err) => {
+                    face_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = face_err {
+            return Err(err);
+        }
+        match self.env_faces.get(&ptr) {
+            None => {
+                self.env_face_depths.insert(
+                    ptr,
+                    self.ctx
+                        .fn_capture_depths
+                        .get(&ptr)
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                self.env_face_gens.insert(
+                    ptr,
+                    self.ctx
+                        .fn_capture_gens
+                        .get(&ptr)
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                self.env_faces.insert(ptr, face);
+            }
+            Some(prev) => {
+                for (n, t) in &face {
+                    match prev.get(n) {
+                        Some(p) => {
+                            lat.unify(p, t)?;
+                        }
+                        None => {
+                            panic!(
+                                "'{name}' has no capture '{n}' at an earlier \
+                                 creation site — captures are fixed body \
+                                 text: one body, one face set, and \
+                                 env_faces is inserted before any \
+                                 Ty::Closure escapes",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.shadow_pair().creation_envs.insert(expr.id(), ptr);
+        Ok(Ty::Closure(ptr))
+    }
+
+    pub(super) fn reject_face_extraction(expr: &Expr, ty: &Ty) -> Result<(), Diagnostic> {
+        if matches!(expr, Expr::Field { .. }) && matches!(ty, Ty::Closure(_)) {
+            return Err(Diagnostic::ty(
+                "the face rides the field — a closure field cannot be \
+                 extracted into a name; call it through the record",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn closure_field_fn(&self, obj: &Expr, field: &str) -> Option<NodeId> {
+        let Expr::Identifier { name: n, .. } = obj else {
+            return None;
+        };
+        let bind = self.snap.binds.get(n)?;
+        let mut sites: Vec<usize> = bind.aliases.iter().copied().collect();
+        if let Some(severed) = self.snap.severed.get(n) {
+            sites.extend(severed.iter().copied());
+        }
+        for s in sites.iter() {
+            if !is_root(s)
+                && !is_ghost(s)
+                && let Some(ptr) = self.closure_fields.get(&(*s, field.to_string()))
+            {
+                return Some(*ptr);
+            }
+        }
+        None
+    }
+
+    pub(super) fn carries_closure(&self, expr: &Expr) -> bool {
+        if let Expr::Identifier { name: n, .. } = expr
+            && let Some(bind) = self.snap.binds.get(n)
+        {
+            let mut sites: Vec<usize> = bind.aliases.iter().copied().collect();
+            if let Some(severed) = self.snap.severed.get(n) {
+                sites.extend(severed.iter().copied());
+            }
+            return sites.iter().any(|s| {
+                !is_root(s) && !is_ghost(s) && self.closure_fields.keys().any(|(site, _)| site == s)
+            });
+        }
+        false
+    }
+}

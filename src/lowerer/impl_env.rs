@@ -1,0 +1,152 @@
+use super::*;
+
+impl<'a> IrLowerer<'a> {
+    pub(super) fn mint_env(&mut self, ptr: NodeId) -> Result<Reg<Ptr>, LowerError> {
+        let faces: BTreeMap<String, Ty> =
+            self.shape.env_faces.get(&ptr).cloned().unwrap_or_default();
+        let depths: BTreeMap<String, usize> = self
+            .shape
+            .env_face_depths
+            .get(&ptr)
+            .cloned()
+            .unwrap_or_default();
+        let gens: BTreeMap<String, u64> = self
+            .shape
+            .env_face_gens
+            .get(&ptr)
+            .cloned()
+            .unwrap_or_default();
+        let stmt = self
+            .cur_stmt
+            .ok_or_else(|| LowerError(Diagnostic::lower("an env mint outside a statement")))?;
+        let hit = self.env_memos.iter().position(|memo| {
+            memo.stmt == stmt
+                && faces
+                    .keys()
+                    .all(|n| !memo.depths.contains_key(n) || memo.depths.get(n) == depths.get(n))
+        });
+        if let Some(idx) = hit {
+            let memo = &self.env_memos[idx];
+            let reg = memo.reg;
+            let stored = memo.stored.clone();
+            self.store_env_cells(reg, faces, &depths, &gens, stored, Some(idx))?;
+            return Ok(reg);
+        }
+        let env_id = self.next_reg();
+        let env = Reg::new(env_id);
+        let flags = NewFlags {
+            sparse: true,
+            contains_tables: true,
+            len_policy: LenPolicy::Reserve,
+        };
+        self.emit(bridges::table_new(env, Ty::Str, flags));
+        self.env_regs.push(env);
+        let mut stored = BTreeSet::new();
+        for name in faces.keys() {
+            stored.insert(name.clone());
+        }
+        self.store_env_cells(env, faces, &depths, &gens, BTreeSet::new(), None)?;
+        self.env_memos.push(EnvMemo {
+            stmt,
+            reg: env,
+            stored,
+            depths,
+        });
+        Ok(env)
+    }
+
+    fn store_env_cells(
+        &mut self,
+        env: Reg<Ptr>,
+        faces: BTreeMap<String, Ty>,
+        depths: &BTreeMap<String, usize>,
+        gens: &BTreeMap<String, u64>,
+        already: BTreeSet<String>,
+        memo: Option<usize>,
+    ) -> Result<(), LowerError> {
+        for (name, ty) in faces {
+            if already.contains(&name) {
+                continue;
+            }
+            let depth = match depths.get(&name) {
+                Some(&depth) => depth,
+                None => panic!(
+                    "capture '{name}' has no recorded walk-scope depth \
+                     in the face's depth map — the checker's face and \
+                     the facts disagree on what the body captures: a \
+                     structural desync, not a program error"
+                ),
+            };
+            let binding_gen = gens.get(&name).copied().unwrap_or(0);
+            let local = self.read_var_at(&name, depth, binding_gen);
+            let key = self.next_reg();
+            self.emit(bridges::str_key_const(
+                Reg::new(key),
+                crate::abi::str_key_of_bytes(name.as_bytes()),
+            ));
+            if let Some(cell) = local.cell {
+                if let Some(holders) = self.binding_cells.get_mut(&cell.id) {
+                    holders.push(env);
+                }
+                self.table_set(
+                    env,
+                    TableKey::Str(Reg::new(key)),
+                    AnyReg::Ptr(cell),
+                    &Ty::Str,
+                )?;
+            } else {
+                let box_id = self.next_reg();
+                let box_reg = Reg::new(box_id);
+                self.emit(bridges::table_new(
+                    box_reg,
+                    ty.clone(),
+                    NewFlags {
+                        sparse: false,
+                        contains_tables: false,
+                        len_policy: LenPolicy::Reserve,
+                    },
+                ));
+                let idx = self.next_reg();
+                self.emit(bridges::load_int(Reg::new(idx), 0));
+                self.table_set(box_reg, TableKey::Int(Reg::new(idx)), local.reg, &ty)?;
+                self.binding_cells.insert(box_id, vec![env]);
+                if matches!(ty, Ty::Tbl(_)) {
+                    self.cell_contents
+                        .insert(box_id, (depth, name.clone(), ty.clone()));
+                }
+                self.table_set(
+                    env,
+                    TableKey::Str(Reg::new(key)),
+                    AnyReg::Ptr(box_reg),
+                    &Ty::Str,
+                )?;
+            }
+            if let Some(idx) = memo {
+                self.env_memos[idx].stored.insert(name.clone());
+                self.env_memos[idx].depths.insert(name, depth);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_env_ctx(&mut self, env: Reg<Ptr>, ptr: NodeId) -> Result<(), LowerError> {
+        let faces: BTreeMap<String, Ty> =
+            self.shape.env_faces.get(&ptr).cloned().unwrap_or_default();
+        for (name, ty) in faces.clone() {
+            let key = self.next_reg();
+            self.emit(bridges::str_key_const(
+                Reg::new(key),
+                crate::abi::str_key_of_bytes(name.as_bytes()),
+            ));
+            let cell_id = self.next_reg();
+            let cell = Reg::new(cell_id);
+            self.emit(bridges::table_get::<Ptr>(
+                cell,
+                env,
+                TableKey::Str(Reg::new(key)),
+            ));
+            self.declare_cell_view(name, cell, ty, LayoutVerdict::default());
+        }
+        Ok(())
+    }
+}

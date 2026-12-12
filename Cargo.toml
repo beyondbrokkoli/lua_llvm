@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/alm-abi", "crates/alm-rt", "crates/alm-driver"]
+resolver = "2"
+
+[package]
+name = "alm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+logos = "=0.16.1"
+alm-abi = { path = "crates/alm-abi" }
+
+[lib]
+name = "alm"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+debug-assertions = true
