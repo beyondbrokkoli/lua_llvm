@@ -536,6 +536,7 @@ unsafe fn set_core<C: CellRepr>(
         }
         if appended {
             unsafe { drain_parked_run::<C>(tbl) };
+            lift_border_after_drain(tbl);
         }
     }
 }
@@ -554,6 +555,17 @@ unsafe fn drain_parked_run<C: CellRepr>(tbl: &mut AlmTable) {
         unsafe { C::store_span(ptr, C::from_lane(lane)) };
         len = next;
         tbl.len = next;
+    }
+}
+
+fn lift_border_after_drain(tbl: &mut AlmTable) {
+    let target = match tbl.len_policy {
+        LenPolicy::RunBase0 => tbl.len.saturating_sub(1),
+        LenPolicy::RunBase1 => tbl.len,
+        LenPolicy::Reserve => return,
+    };
+    if tbl.border < target {
+        tbl.border = target;
     }
 }
 
