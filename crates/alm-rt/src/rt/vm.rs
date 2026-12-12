@@ -26,28 +26,36 @@ fn abort_alloc(bytes: usize) -> ! {
 }
 
 pub(crate) unsafe fn span_grow(tbl: &mut AlmTable, want: i64) {
+    if let Err(bytes) = unsafe { span_try_grow(tbl, want) } {
+        abort_alloc(bytes);
+    }
+}
+
+pub(crate) unsafe fn span_try_grow(tbl: &mut AlmTable, want: i64) -> Result<(), usize> {
     if want < 0 || want <= tbl.cap {
-        return;
+        return Ok(());
     }
     let new_cap = want.max(tbl.cap.wrapping_mul(2)).max(8);
-    let new_bytes = bytes_of(new_cap, tbl.esize).unwrap_or_else(|| abort_alloc(usize::MAX));
+    let Some(new_bytes) = bytes_of(new_cap, tbl.esize) else {
+        return Err(usize::MAX);
+    };
     if tbl.reserve != 0 {
         alm_dbgln!(
             "[grow] tbl {tbl:p} grow_vm want {want} cap {} new {new_cap}",
             tbl.cap
         );
-        unsafe { grow_vm(tbl, new_bytes) };
+        unsafe { grow_vm(tbl, new_bytes) }?;
         tbl.cap = new_cap;
-        return;
+        return Ok(());
     }
     if new_bytes >= GRADUATE_AT && vm_enabled() {
         alm_dbgln!(
             "[grow] tbl {tbl:p} graduate want {want} cap {} new {new_cap}",
             tbl.cap
         );
-        unsafe { graduate(tbl, new_bytes) };
+        unsafe { graduate(tbl, new_bytes) }?;
         tbl.cap = new_cap;
-        return;
+        return Ok(());
     }
     let new = elem_layout(new_cap, tbl.esize);
     let buf = if tbl.data.is_null() {
@@ -65,7 +73,7 @@ pub(crate) unsafe fn span_grow(tbl: &mut AlmTable, want: i64) {
         let grown = unsafe { realloc(tbl.data.cast(), old, new.size()) };
 
         if grown.is_null() {
-            abort_alloc(new.size());
+            return Err(new.size());
         }
 
         unsafe {
@@ -75,8 +83,12 @@ pub(crate) unsafe fn span_grow(tbl: &mut AlmTable, want: i64) {
         }
         grown
     };
+    if buf.is_null() {
+        return Err(new.size());
+    }
     tbl.data = buf;
     tbl.cap = new_cap;
+    Ok(())
 }
 
 const GRADUATE_AT: usize = 1 << 20;
@@ -120,7 +132,7 @@ fn vm_enabled() -> bool {
     *STATE.get_or_init(|| !std::env::var_os("ALM_VM").is_some_and(|v| v == "off" || v == "0"))
 }
 
-unsafe fn graduate(tbl: &mut AlmTable, new_bytes: usize) {
+unsafe fn graduate(tbl: &mut AlmTable, new_bytes: usize) -> Result<(), usize> {
     let reserve = reserve_for(new_bytes);
     let vm = unsafe {
         mmap(
@@ -133,12 +145,12 @@ unsafe fn graduate(tbl: &mut AlmTable, new_bytes: usize) {
         )
     };
     if is_map_failed(vm) {
-        abort_alloc(reserve);
+        return Err(reserve);
     }
     let commit = round_up_page(new_bytes);
     if unsafe { mprotect(vm, commit, PROT_READ | PROT_WRITE) } != 0 {
         unsafe { munmap(vm, reserve) };
-        abort_alloc(commit);
+        return Err(commit);
     }
     if !tbl.data.is_null() {
         unsafe {
@@ -152,22 +164,24 @@ unsafe fn graduate(tbl: &mut AlmTable, new_bytes: usize) {
     }
     tbl.data = vm.cast::<u8>();
     tbl.reserve = reserve;
+    Ok(())
 }
 
-unsafe fn grow_vm(tbl: &mut AlmTable, new_bytes: usize) {
+unsafe fn grow_vm(tbl: &mut AlmTable, new_bytes: usize) -> Result<(), usize> {
     if new_bytes > tbl.reserve {
         let new_reserve = reserve_for(new_bytes);
         let moved = unsafe { mremap(tbl.data.cast(), tbl.reserve, new_reserve, MREMAP_MAYMOVE) };
         if is_map_failed(moved) {
-            abort_alloc(new_reserve);
+            return Err(new_reserve);
         }
         tbl.data = moved.cast::<u8>();
         tbl.reserve = new_reserve;
     }
     let commit = round_up_page(new_bytes);
     if unsafe { mprotect(tbl.data.cast(), commit, PROT_READ | PROT_WRITE) } != 0 {
-        abort_alloc(commit);
+        return Err(commit);
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -287,8 +301,7 @@ pub(crate) unsafe fn free_tbl(t: *mut AlmTable, keeps: &[*mut AlmTable]) {
     }
 
     if !tbl.sparse_map.is_null() {
-        let _ =
-            unsafe { Box::from_raw(tbl.sparse_map.cast::<std::collections::HashMap<i64, u64>>()) };
+        let _ = unsafe { Box::from_raw(tbl.sparse_map.cast::<super::TableSide>()) };
     }
     if tbl.mode != TableMode::Sparse && !tbl.data.is_null() {
         if tbl.reserve != 0 {

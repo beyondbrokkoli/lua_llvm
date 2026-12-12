@@ -13,6 +13,15 @@ struct LaneFrame {
     step: Option<i64>,
     step_broken: bool,
     base_sites: BTreeMap<String, BTreeSet<usize>>,
+    planned: bool,
+    entry_ec: Option<EntryConst>,
+    bound: Option<BoundId>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum BoundId {
+    Lit(i64),
+    Key(BindingKey),
 }
 
 impl LaneFrame {
@@ -46,6 +55,14 @@ struct EntryConst {
 struct BindFact {
     entry: Option<EntryConst>,
     sites: Option<BTreeSet<usize>>,
+    copied: Option<CopyProv>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct CopyProv {
+    key: BindingKey,
+    cond: u32,
+    ec: Option<EntryConst>,
 }
 
 #[derive(Clone)]
@@ -72,6 +89,10 @@ impl ConstEnv {
         self.bindings.get(name).and_then(|f| f.sites.clone())
     }
 
+    fn declares(&self, name: &str) -> bool {
+        self.bindings.contains_key(name)
+    }
+
     fn fresh_epoch(&mut self, value: i64) -> EntryConst {
         self.tick += 1;
         EntryConst {
@@ -86,13 +107,31 @@ impl ConstEnv {
             .last_mut()
             .expect("the root block never closes")
             .insert(name.to_string(), prev);
-        self.bindings
-            .insert(name.to_string(), BindFact { entry: init, sites });
+        self.bindings.insert(
+            name.to_string(),
+            BindFact {
+                entry: init,
+                sites,
+                copied: None,
+            },
+        );
+    }
+
+    fn set_copied(&mut self, name: &str, prov: CopyProv) {
+        if let Some(f) = self.bindings.get_mut(name) {
+            f.copied = Some(prov);
+        }
     }
 
     fn assign(&mut self, name: &str, sites: Option<BTreeSet<usize>>) {
-        self.bindings
-            .insert(name.to_string(), BindFact { entry: None, sites });
+        self.bindings.insert(
+            name.to_string(),
+            BindFact {
+                entry: None,
+                sites,
+                copied: None,
+            },
+        );
     }
 
     fn set_sites(&mut self, name: &str, sites: Option<BTreeSet<usize>>) {
@@ -176,6 +215,12 @@ struct LaneSink<'a> {
     border_seals: BTreeMap<NodeId, BTreeMap<BindingKey, i64>>,
     read_sights: BTreeMap<(NodeId, String), Vec<i64>>,
     loop_starts: Vec<u64>,
+    carried: BTreeMap<NodeId, NodeId>,
+    same_bound: BTreeSet<NodeId>,
+    iv_verdict: BTreeMap<NodeId, bool>,
+    clean_loops: BTreeSet<NodeId>,
+    bound_moves: BTreeSet<NodeId>,
+    bound_pending: BTreeMap<NodeId, String>,
 }
 
 #[derive(Default)]
@@ -213,6 +258,13 @@ impl Claim {
 
 impl Analyzer {
     pub(super) fn mint_fast_lane(&mut self, stmts: &[Stmt]) {
+        let mut finder = CarrierFinder {
+            refs: &self.holds.ref_keys,
+            num_assigns: &self.holds.num_assigns,
+            clean: BTreeSet::new(),
+        };
+        let _ = crate::visit::walk_stmts(&mut finder, stmts);
+        let clean_loops = finder.clean;
         let sets: BTreeMap<NodeId, PlanSets> = self
             .layout
             .reserve_plans
@@ -266,8 +318,58 @@ impl Analyzer {
             border_seals: BTreeMap::new(),
             read_sights: BTreeMap::new(),
             loop_starts: Vec::new(),
+            carried: BTreeMap::new(),
+            same_bound: BTreeSet::new(),
+            iv_verdict: BTreeMap::new(),
+            clean_loops,
+            bound_moves: BTreeSet::new(),
+            bound_pending: BTreeMap::new(),
         };
         scan_stmts(stmts, &mut Vec::new(), &mut ConstEnv::new(), &mut sink, 0);
+        let pending = std::mem::take(&mut sink.bound_pending);
+        if !pending.is_empty() {
+            let mut site = LoopSite {
+                pending: &pending,
+                loops: Vec::new(),
+                fns: vec![None],
+                site: BTreeMap::new(),
+            };
+            let _ = crate::visit::walk_stmts(&mut site, stmts);
+            for (id, name) in &pending {
+                let still = site.site.get(id).is_some_and(|&(outer, func)| {
+                    let mut judge = BoundJudge {
+                        name,
+                        outer,
+                        func,
+                        loops: Vec::new(),
+                        own: func.is_none(),
+                        depth: 0,
+                        shadow: 0,
+                        lowers: false,
+                    };
+                    let _ = crate::visit::walk_stmts(&mut judge, stmts);
+                    !judge.lowers
+                });
+                if !still {
+                    sink.bound_moves.insert(*id);
+                }
+            }
+        }
+        let carried: Vec<(NodeId, NodeId)> = sink.carried.iter().map(|(i, c)| (*i, *c)).collect();
+        for (inner, carrier) in carried {
+            if sink.clean_loops.contains(&carrier) && sink.iv_verdict.get(&carrier) == Some(&true) {
+                continue;
+            }
+            let bases: Vec<String> = sink
+                .claims
+                .keys()
+                .filter(|(l, _)| *l == inner)
+                .map(|(_, b)| b.clone())
+                .collect();
+            for base in bases {
+                sink.poison(inner, &base);
+            }
+        }
         let sights = std::mem::take(&mut sink.read_sights);
         for ((loop_id, base), ks) in &sights {
             let store_k = sink
@@ -322,6 +424,12 @@ impl Analyzer {
         }
         for ((loop_id, base), rec) in &sink.claims {
             if rec.poisoned() {
+                continue;
+            }
+            if sink.carried.contains_key(loop_id) && !sink.same_bound.contains(loop_id) {
+                continue;
+            }
+            if sink.bound_moves.contains(loop_id) {
                 continue;
             }
             let starts_at_phys_zero = rec.entry.is_some_and(|entry| {
@@ -660,7 +768,18 @@ fn scan_stmt(
                     .unwrap_or_else(|| WriteSubject::Name(name.clone()));
                     sink.row_stored.insert(subject);
                 }
+                let copy_prov = match exprs.get(idx) {
+                    Some(e @ Expr::Identifier { .. }) => sink.ref_key(e).map(|key| CopyProv {
+                        key,
+                        cond,
+                        ec: init,
+                    }),
+                    _ => None,
+                };
                 env.declare(name, init, init_sites);
+                if let Some(prov) = copy_prov {
+                    env.set_copied(name, prov);
+                }
                 for frame in frames.iter_mut() {
                     if sink.is_guard_target(stmt.id(), name, frame) {
                         frame.guard_shadow = true;
@@ -792,6 +911,7 @@ fn scan_stmt(
             sink.loop_starts.push(env.tick);
             let mut pushed = false;
             let mut guard_key: Option<BindingKey> = None;
+            let bound = bound_of(condition, sink.keys.refs);
             if let Some(guard) = plan_guard.as_deref()
                 && let Some(sets) = sink.plans.get(&stmt.id())
             {
@@ -803,10 +923,42 @@ fn scan_stmt(
                     sets.guard.name
                 );
                 guard_key = Some(sets.guard.clone());
-                let entry_const = env
+                let entry_ec = env
                     .get(guard)
                     .filter(|c| c.epoch > outer_pushed_at)
-                    .map(|c| c.value);
+                    .or_else(|| {
+                        carried_entry(
+                            env,
+                            frames.as_slice(),
+                            sink,
+                            guard,
+                            cond,
+                            stmt.id(),
+                            bound.as_ref(),
+                        )
+                    });
+                let entry_const = entry_ec.map(|c| c.value);
+                if !enclosing.is_empty() {
+                    let outermost_pushed_at = sink.loop_starts[0];
+                    match bound.as_ref() {
+                        Some(BoundId::Lit(_)) => {}
+                        Some(BoundId::Key(k)) => {
+                            let exact_every_entry = env
+                                .get(k.name.as_ref())
+                                .is_some_and(|c| c.epoch > outermost_pushed_at);
+                            if !exact_every_entry {
+                                if env.declares(k.name.as_ref()) {
+                                    sink.bound_pending.insert(stmt.id(), k.name.to_string());
+                                } else {
+                                    sink.bound_moves.insert(stmt.id());
+                                }
+                            }
+                        }
+                        None => {
+                            sink.bound_moves.insert(stmt.id());
+                        }
+                    }
+                }
                 frames.push(LaneFrame {
                     loop_id: stmt.id(),
                     guard_key: sets.guard.clone(),
@@ -819,6 +971,31 @@ fn scan_stmt(
                     step: None,
                     step_broken: false,
                     base_sites: sets.base_sites.clone(),
+                    planned: true,
+                    entry_ec,
+                    bound,
+                });
+                pushed = true;
+            } else if let Some(g) = guard_expr(condition)
+                && let Expr::Identifier { name, .. } = g
+                && let Some(key) = sink.ref_key(g)
+            {
+                let entry_ec = env.get(name).filter(|c| c.epoch > outer_pushed_at);
+                frames.push(LaneFrame {
+                    loop_id: stmt.id(),
+                    guard_key: key,
+                    pre_header: BTreeMap::new(),
+                    nested: BTreeMap::new(),
+                    guard_assigned: false,
+                    guard_shadow: false,
+                    entry_const: entry_ec.map(|c| c.value),
+                    cond_base: cond + 1,
+                    step: None,
+                    step_broken: false,
+                    base_sites: BTreeMap::new(),
+                    planned: false,
+                    entry_ec,
+                    bound,
                 });
                 pushed = true;
             }
@@ -831,20 +1008,24 @@ fn scan_stmt(
             if pushed {
                 let frame = frames.pop().expect("pushed implies a frame");
                 let step = if frame.step_broken { None } else { frame.step };
-                sink.steps.insert(frame.loop_id, step);
-                if step != Some(1) {
-                    sink.decline_step(frame.loop_id);
-                    sink.loop_kills
-                        .entry(frame.loop_id)
-                        .or_default()
-                        .insert(Kill::StepBroken);
+                let iv_clean = step == Some(1) && !frame.guard_shadow;
+                sink.iv_verdict.insert(frame.loop_id, iv_clean);
+                if frame.planned {
+                    sink.steps.insert(frame.loop_id, step);
+                    if step != Some(1) {
+                        sink.decline_step(frame.loop_id);
+                        sink.loop_kills
+                            .entry(frame.loop_id)
+                            .or_default()
+                            .insert(Kill::StepBroken);
+                    }
+                    sink.completed.push((
+                        plan_guard.expect("pushed implies a guard"),
+                        guard_key.expect("pushed implies the plan's guard key"),
+                        stmt.id(),
+                        enclosing,
+                    ));
                 }
-                sink.completed.push((
-                    plan_guard.expect("pushed implies a guard"),
-                    guard_key.expect("pushed implies the plan's guard key"),
-                    stmt.id(),
-                    enclosing,
-                ));
             }
         }
         Stmt::Do { body, .. } => {
@@ -911,7 +1092,7 @@ fn scan_stmt(
             }
         }
         Stmt::Break { .. } => {
-            if let Some(frame) = frames.last() {
+            if let Some(frame) = frames.iter().rev().find(|f| f.planned) {
                 sink.loop_kills
                     .entry(frame.loop_id)
                     .or_default()
@@ -969,6 +1150,9 @@ fn claim_store(
         }
     }
     for frame in frames.iter().rev() {
+        if !frame.planned {
+            continue;
+        }
         if !frame.guard_live() {
             continue;
         }
@@ -1183,5 +1367,295 @@ fn subject_of(sink: &LaneSink<'_>, expr: &Expr, name: &str) -> WriteSubject {
     match sink.sites.get(&expr.id()) {
         Some(&s) => WriteSubject::Site(s),
         None => WriteSubject::Name(name.to_string()),
+    }
+}
+
+fn guard_expr(condition: &Expr) -> Option<&Expr> {
+    if let Expr::BinaryOp {
+        op: BinOp::LessThan,
+        left,
+        ..
+    } = condition
+    {
+        Some(left)
+    } else {
+        None
+    }
+}
+
+fn bound_of(condition: &Expr, refs: &BTreeMap<NodeId, BindingKey>) -> Option<BoundId> {
+    let Expr::BinaryOp {
+        op: BinOp::LessThan,
+        right,
+        ..
+    } = condition
+    else {
+        return None;
+    };
+    match &**right {
+        Expr::Integer { value, .. } => Some(BoundId::Lit(*value)),
+        e @ Expr::Identifier { .. } => refs.get(&e.id()).cloned().map(BoundId::Key),
+        _ => None,
+    }
+}
+
+fn carried_entry(
+    env: &ConstEnv,
+    frames: &[LaneFrame],
+    sink: &mut LaneSink,
+    guard: &str,
+    cond: u32,
+    loop_id: NodeId,
+    bound: Option<&BoundId>,
+) -> Option<EntryConst> {
+    let outer = frames.last()?;
+    if !sink.clean_loops.contains(&outer.loop_id) {
+        return None;
+    }
+    let prov = env.bindings.get(guard)?.copied.as_ref()?;
+    if prov.key != outer.guard_key {
+        return None;
+    }
+    if prov.cond != outer.cond_base || cond != outer.cond_base {
+        return None;
+    }
+    let ec = outer.entry_ec?;
+    if prov.ec != Some(ec) {
+        return None;
+    }
+    if !outer.guard_live() || outer.step.is_some() || outer.step_broken {
+        return None;
+    }
+    if outer.bound.is_some() && outer.bound.as_ref() == bound {
+        sink.same_bound.insert(loop_id);
+    }
+    sink.carried.insert(loop_id, outer.loop_id);
+    Some(ec)
+}
+
+struct CarrierFinder<'a> {
+    refs: &'a BTreeMap<NodeId, BindingKey>,
+    num_assigns: &'a BTreeMap<BindingKey, Vec<NumExpr>>,
+    clean: BTreeSet<NodeId>,
+}
+
+impl crate::visit::Visitor for CarrierFinder<'_> {
+    type Break = std::convert::Infallible;
+
+    fn visit_while(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        _loc: crate::ast::Loc,
+        id: NodeId,
+    ) -> Result<(), Self::Break> {
+        if is_carrier(condition, body, self.refs, self.num_assigns) {
+            self.clean.insert(id);
+        }
+        crate::visit::walk_expr(self, condition)?;
+        crate::visit::walk_stmts(self, body)
+    }
+}
+
+fn is_carrier(
+    condition: &Expr,
+    body: &[Stmt],
+    refs: &BTreeMap<NodeId, BindingKey>,
+    num_assigns: &BTreeMap<BindingKey, Vec<NumExpr>>,
+) -> bool {
+    let Some(g) = guard_expr(condition) else {
+        return false;
+    };
+    if !matches!(g, Expr::Identifier { .. }) {
+        return false;
+    }
+    let Some(key) = refs.get(&g.id()) else {
+        return false;
+    };
+    let bound = bound_of(condition, refs);
+    if bound.is_none() {
+        return false;
+    }
+    if let Some(BoundId::Key(k)) = &bound
+        && body_touches_name(body, k.name.as_ref())
+    {
+        return false;
+    }
+    if crate::ast::has_early_exit(body) || super::infer::body_has_call(body) {
+        return false;
+    }
+    super::infer::guard_provably_nonneg(num_assigns, key)
+}
+
+fn body_touches_name(stmts: &[Stmt], name: &str) -> bool {
+    struct Touch<'a>(&'a str, bool);
+    impl crate::visit::Visitor for Touch<'_> {
+        type Break = std::convert::Infallible;
+
+        fn visit_assignment(
+            &mut self,
+            n: &str,
+            expr: &Expr,
+            _loc: crate::ast::Loc,
+            _id: NodeId,
+        ) -> Result<(), Self::Break> {
+            self.1 |= n == self.0;
+            crate::visit::walk_expr(self, expr)
+        }
+
+        fn visit_local_decl(
+            &mut self,
+            names: &[String],
+            exprs: &[Expr],
+            _loc: crate::ast::Loc,
+            _id: NodeId,
+        ) -> Result<(), Self::Break> {
+            self.1 |= names.iter().any(|n| n == self.0);
+            for e in exprs {
+                crate::visit::walk_expr(self, e)?;
+            }
+            Ok(())
+        }
+    }
+    let mut v = Touch(name, false);
+    let _ = crate::visit::walk_stmts(&mut v, stmts);
+    v.1
+}
+
+fn is_nondecreasing_write(name: &str, expr: &Expr) -> bool {
+    let Expr::BinaryOp {
+        op: BinOp::Add,
+        left,
+        right,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    let is_name = |e: &Expr| matches!(e, Expr::Identifier { name: n, .. } if n == name);
+    let is_nonneg = |e: &Expr| matches!(e, Expr::Integer { value, .. } if *value >= 0);
+    (is_name(left) && is_nonneg(right)) || (is_nonneg(left) && is_name(right))
+}
+
+struct LoopSite<'a> {
+    pending: &'a BTreeMap<NodeId, String>,
+    loops: Vec<NodeId>,
+    fns: Vec<Option<NodeId>>,
+    site: BTreeMap<NodeId, (NodeId, Option<NodeId>)>,
+}
+
+impl crate::visit::Visitor for LoopSite<'_> {
+    type Break = std::convert::Infallible;
+
+    fn visit_while(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        _loc: crate::ast::Loc,
+        id: NodeId,
+    ) -> Result<(), Self::Break> {
+        if self.pending.contains_key(&id)
+            && let (Some(outer), Some(func)) = (self.loops.first(), self.fns.last())
+        {
+            self.site.insert(id, (*outer, *func));
+        }
+        crate::visit::walk_expr(self, condition)?;
+        self.loops.push(id);
+        let walked = crate::visit::walk_stmts(self, body);
+        self.loops.pop();
+        walked
+    }
+
+    fn visit_function(
+        &mut self,
+        _params: &[String],
+        body: &[Stmt],
+        id: NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved = std::mem::take(&mut self.loops);
+        self.fns.push(Some(id));
+        let walked = crate::visit::walk_stmts(self, body);
+        self.fns.pop();
+        self.loops = saved;
+        walked
+    }
+}
+
+struct BoundJudge<'a> {
+    name: &'a str,
+    outer: NodeId,
+    func: Option<NodeId>,
+    loops: Vec<NodeId>,
+    own: bool,
+    depth: usize,
+    shadow: usize,
+    lowers: bool,
+}
+
+impl crate::visit::Visitor for BoundJudge<'_> {
+    type Break = std::convert::Infallible;
+
+    fn enter_stmt(&mut self, stmt: &Stmt) -> Result<(), Self::Break> {
+        if self.lowers || !self.own || self.shadow > 0 {
+            return Ok(());
+        }
+        let judged = self.depth > 0 || self.loops.first() == Some(&self.outer);
+        if !judged {
+            return Ok(());
+        }
+        self.lowers = match stmt {
+            Stmt::LocalDecl { names, .. } => {
+                self.depth == 0 && names.iter().any(|n| n == self.name)
+            }
+            Stmt::Assignment { name, expr, .. } => {
+                *name == self.name && !is_nondecreasing_write(self.name, expr)
+            }
+            _ => false,
+        };
+        Ok(())
+    }
+
+    fn visit_while(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        _loc: crate::ast::Loc,
+        id: NodeId,
+    ) -> Result<(), Self::Break> {
+        crate::visit::walk_expr(self, condition)?;
+        self.loops.push(id);
+        let walked = crate::visit::walk_stmts(self, body);
+        self.loops.pop();
+        walked
+    }
+
+    fn visit_function(
+        &mut self,
+        params: &[String],
+        body: &[Stmt],
+        id: NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved = (
+            std::mem::take(&mut self.loops),
+            self.own,
+            self.depth,
+            self.shadow,
+        );
+        if self.own {
+            self.depth += 1;
+            if params.iter().any(|p| p == self.name) {
+                self.shadow += 1;
+            }
+        } else if Some(id) == self.func {
+            self.own = true;
+            self.depth = 0;
+            self.shadow = 0;
+        }
+        let walked = crate::visit::walk_stmts(self, body);
+        self.loops = saved.0;
+        self.own = saved.1;
+        self.depth = saved.2;
+        self.shadow = saved.3;
+        walked
     }
 }

@@ -1667,7 +1667,7 @@ impl crate::visit::Visitor for HasCall {
     }
 }
 
-fn body_has_call(stmts: &[Stmt]) -> bool {
+pub(super) fn body_has_call(stmts: &[Stmt]) -> bool {
     let mut v = HasCall(false);
     let _ = crate::visit::walk_stmts(&mut v, stmts);
     v.0

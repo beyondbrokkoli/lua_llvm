@@ -37,6 +37,29 @@ pub struct AlmTable {
     pub cap: i64,
 }
 
+#[repr(C)]
+pub(crate) struct TableSide {
+    pub map: HashMap<i64, u64>,
+    pub park: Vec<u64>,
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(
+        offset_of!(TableSide, map) == 0,
+        "TableSide.map must sit at offset 0 — the header's side pointer is the map's address"
+    );
+};
+
+impl TableSide {
+    pub(crate) fn with_map(map: HashMap<i64, u64>) -> Self {
+        TableSide {
+            map,
+            park: Vec::new(),
+        }
+    }
+}
+
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(
@@ -103,9 +126,24 @@ impl AlmTable {
 
     fn lazy_map(&mut self) -> &mut HashMap<i64, u64> {
         if self.sparse_map.is_null() {
-            self.sparse_map = Box::into_raw(Box::new(HashMap::with_capacity(1)));
+            let side = Box::new(TableSide::with_map(HashMap::with_capacity(1)));
+            self.sparse_map = Box::into_raw(side).cast::<HashMap<i64, u64>>();
         }
         unsafe { self.sparse_map.as_mut().expect("the map was just minted") }
+    }
+
+    pub(crate) fn side(&self) -> Option<&TableSide> {
+        unsafe { self.sparse_map.cast::<TableSide>().as_ref() }
+    }
+
+    pub(crate) fn side_mut(&mut self) -> &mut TableSide {
+        self.lazy_map();
+        unsafe {
+            self.sparse_map
+                .cast::<TableSide>()
+                .as_mut()
+                .expect("the side was just minted")
+        }
     }
 }
 

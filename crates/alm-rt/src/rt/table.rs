@@ -38,7 +38,7 @@ pub unsafe extern "C" fn alm_tbl_new(esize: usize, flags: u8) -> *mut AlmTable {
         len_policy,
         detached: 0,
         sparse_map: if is_sparse {
-            Box::into_raw(Box::new(HashMap::new()))
+            Box::into_raw(Box::new(TableSide::with_map(HashMap::new()))).cast::<HashMap<i64, u64>>()
         } else {
             std::ptr::null_mut()
         },
@@ -147,6 +147,9 @@ pub unsafe extern "C" fn alm_tbl_has(t: *const AlmTable, key: i64) -> i64 {
         return tbl.sparse_entries().is_some_and(|m| m.contains_key(&key)) as i64;
     }
     if key >= 0 && key < tbl.len {
+        return 1;
+    }
+    if park_bit_set(tbl.sparse_map.cast::<TableSide>(), key) {
         return 1;
     }
     tbl.dense_overflow().is_some_and(|m| m.contains_key(&key)) as i64
@@ -502,6 +505,13 @@ unsafe fn set_core<C: CellRepr>(
         if index >= 0 {
             stamp_border(tbl, index);
         }
+        if tbl.mode == TableMode::Dense
+            && ownership == CellOwnership::BorrowedHandle
+            && park_is_resident(tbl, index)
+            && unsafe { park_in_span::<C>(tbl, index, cell) }
+        {
+            return;
+        }
         let map = if tbl.mode == TableMode::Sparse {
             tbl.sparse_entries_mut()
         } else {
@@ -527,12 +537,21 @@ unsafe fn set_core<C: CellRepr>(
         unsafe { reclaim_displaced_child::<C>(tbl, old, cell, keeps) };
     }
     unsafe { C::store_span(ptr, cell) };
-    if tbl.dense_overflow().is_some() {
-        let parked = tbl.dense_overflow_mut().remove(&index);
-        if ownership == CellOwnership::OwnedRow
-            && let Some(parked) = parked
-        {
-            unsafe { reclaim_displaced_child::<C>(tbl, C::from_lane(parked), cell, keeps) };
+    if tbl.side().is_some() {
+        if tbl.side().is_some_and(|side| !side.park.is_empty()) {
+            let side = tbl.side_mut();
+            let w = (index as u64 >> 6) as usize;
+            if w < side.park.len() {
+                side.park[w] &= !(1u64 << ((index & 63) as u32));
+            }
+        }
+        if tbl.side().is_some_and(|side| !side.map.is_empty()) {
+            let parked = tbl.dense_overflow_mut().remove(&index);
+            if ownership == CellOwnership::OwnedRow
+                && let Some(parked) = parked
+            {
+                unsafe { reclaim_displaced_child::<C>(tbl, C::from_lane(parked), cell, keeps) };
+            }
         }
         if appended {
             unsafe { drain_parked_run::<C>(tbl) };
@@ -543,19 +562,91 @@ unsafe fn set_core<C: CellRepr>(
 
 unsafe fn drain_parked_run<C: CellRepr>(tbl: &mut AlmTable) {
     debug_assert!(matches!(tbl.mode, TableMode::Dense));
-    if tbl.sparse_map.is_null() {
+    let side: *mut TableSide = tbl.sparse_map.cast();
+    if side.is_null() {
         return;
     }
+    let park: *mut Vec<u64> = unsafe { std::ptr::addr_of_mut!((*side).park) };
     let mut len = tbl.len;
-    while let Some(next) = len.checked_add(1)
-        && let Some(lane) = (unsafe { (*tbl.sparse_map).remove(&len) })
-    {
+    loop {
+        if unsafe { !(*park).is_empty() } {
+            let (bits, words) = unsafe { ((*park).as_mut_ptr(), (*park).len()) };
+            loop {
+                let w = (len as u64 >> 6) as usize;
+                if w >= words {
+                    break;
+                }
+                let offset = (len & 63) as u32;
+                let run = (unsafe { bits.add(w).read() } >> offset).trailing_ones();
+                if run == 0 {
+                    break;
+                }
+                let next = len + i64::from(run);
+                unsafe { span_grow(tbl, next) };
+                let run_mask = if run == 64 {
+                    !0u64
+                } else {
+                    ((1u64 << run) - 1) << offset
+                };
+                unsafe { bits.add(w).write(bits.add(w).read() & !run_mask) };
+                len = next;
+                tbl.len = next;
+            }
+        }
+        let Some(next) = len.checked_add(1) else {
+            break;
+        };
+        let Some(lane) = (unsafe { (*side).map.remove(&len) }) else {
+            break;
+        };
         unsafe { span_grow(tbl, next) };
         let ptr = unsafe { tbl.data.add(len as usize * C::ESIZE) };
         unsafe { C::store_span(ptr, C::from_lane(lane)) };
         len = next;
         tbl.len = next;
     }
+}
+
+const SPAN_PARK_FLOOR: i64 = 1024;
+
+#[inline]
+fn park_is_resident(tbl: &AlmTable, index: i64) -> bool {
+    index >= 0
+        && index
+            .checked_add(1)
+            .is_some_and(|want| want <= tbl.cap.saturating_mul(2).max(SPAN_PARK_FLOOR))
+}
+
+#[inline]
+fn park_bit_set(side: *mut TableSide, index: i64) -> bool {
+    if side.is_null() {
+        return false;
+    }
+    let park: *mut Vec<u64> = unsafe { std::ptr::addr_of_mut!((*side).park) };
+    let w = (index as u64 >> 6) as usize;
+    unsafe { w < (*park).len() && ((*park).as_ptr().add(w).read() >> (index & 63)) & 1 != 0 }
+}
+
+unsafe fn park_in_span<C: CellRepr>(tbl: &mut AlmTable, index: i64, cell: C) -> bool {
+    let Some(want) = index.checked_add(1) else {
+        return false;
+    };
+    if unsafe { span_try_grow(tbl, want).is_err() } {
+        return false;
+    }
+    let data = tbl.data;
+    let side = tbl.side_mut();
+    let w = (index as u64 >> 6) as usize;
+    if w >= side.park.len() {
+        let words = (w + 1).max(side.park.len().saturating_mul(2)).max(8);
+        side.park.resize(words, 0);
+    }
+    if !side.map.is_empty() {
+        side.map.remove(&index);
+    }
+    side.park[w] |= 1u64 << ((index & 63) as u32);
+    unsafe { C::store_span(data.add(index as usize * C::ESIZE), cell) };
+    true
 }
 
 fn lift_border_after_drain(tbl: &mut AlmTable) {
@@ -702,6 +793,10 @@ pub(crate) unsafe fn get_core<C: CellRepr>(t: *mut AlmTable, index: i64) -> C {
         let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
         return unsafe { C::load_span(ptr) };
     }
+    if park_bit_set(tbl.sparse_map.cast::<TableSide>(), index) {
+        let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
+        return unsafe { C::load_span(ptr) };
+    }
     if let Some(&lane) = tbl.dense_overflow().and_then(|m| m.get(&index)) {
         return C::from_lane(lane);
     }
@@ -727,6 +822,10 @@ pub(crate) unsafe fn get_trap_core<C: CellRepr>(
     }
 
     if index >= 0 && index < tbl.len {
+        let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
+        return unsafe { C::load_span(ptr) };
+    }
+    if park_bit_set(tbl.sparse_map.cast::<TableSide>(), index) {
         let ptr = unsafe { tbl.data.add(index as usize * C::ESIZE) };
         return unsafe { C::load_span(ptr) };
     }
