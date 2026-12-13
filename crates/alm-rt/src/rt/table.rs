@@ -115,11 +115,32 @@ fn stamp_border(tbl: &mut AlmTable, index: i64) {
     }
 }
 
+// The quarantine keeps a freed header readable and marks exactly one
+// field: esize. A face that answers from any other field must read the
+// mark first, or a released row answers as a live one. The cell and
+// register faces take the mark through esize_dispatch! and
+// esize_register_lane!; the three header-only faces take it here.
+macro_rules! refuse_released_row {
+    ($t:expr, $what:literal) => {
+        if unsafe { (*$t).esize } == FREE_POISON_ESIZE {
+            alm_fatal!(
+                concat!(
+                    "alm fatal: ",
+                    $what,
+                    " on a released row {:p} — its owner freed it before this use"
+                ),
+                $t
+            );
+        }
+    };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn alm_tbl_border_set(tbl: *mut AlmTable, n: i64) {
     if tbl.is_null() {
         return;
     }
+    refuse_released_row!(tbl, "border stamp");
     let t = unsafe { &mut *tbl };
     if n > t.border {
         t.border = n;
@@ -131,6 +152,7 @@ pub unsafe extern "C" fn alm_tbl_len(t: *const AlmTable) -> i64 {
     if t.is_null() {
         return 0;
     }
+    refuse_released_row!(t, "length read");
     unsafe { (*t).border }
 }
 
@@ -139,6 +161,7 @@ pub unsafe extern "C" fn alm_tbl_has(t: *const AlmTable, key: i64) -> i64 {
     if t.is_null() {
         return 0;
     }
+    refuse_released_row!(t, "presence test");
     let tbl = unsafe { &*t };
     if is_str_key(key) {
         return tbl.string_keys().is_some_and(|m| m.contains_key(&key)) as i64;
