@@ -1041,11 +1041,31 @@ impl Recorded {
             .keys()
             .filter_map(|id| self.lattice.sites.get(id).copied())
             .collect();
+        let captured_keys: BTreeSet<BindingKey> = self
+            .chk
+            .fn_capture_depths
+            .iter()
+            .flat_map(|(fn_ptr, depths)| {
+                let gens = self.chk.fn_capture_gens.get(fn_ptr);
+                depths.iter().map(move |(name, &depth)| BindingKey {
+                    depth,
+                    name: name.as_str().into(),
+                    generation: gens.and_then(|g| g.get(name).copied()).unwrap_or(0),
+                })
+            })
+            .collect();
         for plan in self.layout.reserve_plans.values_mut() {
+            // Only uncaptured pure ffi.new mints may skip pre-header alm_tbl_reserve:
+            // mixed bindings need reserve/layout checks, and captured upvalues can be
+            // freed via a closure alias before the loop runs (header_is_sane firewall).
             plan.pre_satisfied = plan
                 .pre_header
                 .iter()
-                .filter(|pb| pb.sites.iter().any(|s| mint_sites.contains(s)))
+                .filter(|pb| {
+                    !pb.sites.is_empty()
+                        && pb.sites.iter().all(|s| mint_sites.contains(s))
+                        && !captured_keys.contains(&pb.key)
+                })
                 .map(|pb| pb.key.clone())
                 .collect();
         }

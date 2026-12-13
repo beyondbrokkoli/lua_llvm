@@ -1445,22 +1445,20 @@ impl Analyzer {
             if let Some(key) = view.get(&table_name) {
                 base_keys.insert(table_name.clone(), key.clone());
             }
+            // Require every alias of the active binding to be a local real site
+            // (no ghosts or roots): a mixed real+ghost binding can hold a Growing
+            // or released borrowed row at runtime and must stay on the checked lane.
             let site_ids: BTreeSet<usize> = loop_scopes
                 .iter()
                 .rev()
-                .filter_map(|s| s.get(&table_name))
-                .flat_map(|b| b.shape.aliases.iter().copied())
-                .collect();
+                .find_map(|s| s.get(&table_name))
+                .map(|b| b.shape.aliases.clone())
+                .unwrap_or_default();
 
-            let real: BTreeSet<usize> = site_ids
-                .iter()
-                .copied()
-                .filter(|s| !is_root(s) && !is_ghost(s))
-                .collect();
-            if real.is_empty() {
+            if site_ids.is_empty() || !site_ids.iter().all(|s| !is_root(s) && !is_ghost(s)) {
                 continue;
             }
-            for &site in &real {
+            for &site in &site_ids {
                 if self.layout.verdicts[site] == LayoutVerdict::Growing {
                     self.layout.verdicts[site] = LayoutVerdict::Dense;
                 }
@@ -1469,7 +1467,7 @@ impl Analyzer {
             self.layout
                 .name_dense
                 .insert((table_name.clone(), depth), true);
-            base_sites.insert(table_name, real);
+            base_sites.insert(table_name, site_ids);
         }
 
         let depth = loop_scopes.len();
@@ -1489,13 +1487,15 @@ impl Analyzer {
                     |bind| matches!(bind.shape.ty, Tbl(ref inner) if matches!(**inner, Tbl(_))),
                 )
         };
-        let has_real_site = |name: &str| {
+        let all_real_sites = |name: &str| {
             loop_scopes
                 .iter()
                 .rev()
-                .filter_map(|s| s.get(name))
-                .flat_map(|b| b.shape.aliases.iter().copied())
-                .any(|s| !is_root(&s) && !is_ghost(&s))
+                .find_map(|s| s.get(name))
+                .is_some_and(|b| {
+                    !b.shape.aliases.is_empty()
+                        && b.shape.aliases.iter().all(|s| !is_root(s) && !is_ghost(s))
+                })
         };
         let pre_header: Vec<PlanBase> = fills
             .iter()
@@ -1520,7 +1520,7 @@ impl Analyzer {
                 .iter()
                 .filter_map(|n| {
                     let key = base_keys.get(n)?;
-                    if !tbl_of_tbl(&key.name) || !has_real_site(n) {
+                    if !tbl_of_tbl(&key.name) || !all_real_sites(n) {
                         return None;
                     }
                     Some(key.clone())
