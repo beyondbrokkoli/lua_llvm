@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+#[cfg(not(miri))]
 use std::ptr;
 use std::sync::atomic::Ordering;
 
