@@ -103,6 +103,7 @@ struct WalkState {
     scopes: Vec<Scope>,
     changed: bool,
     arm_depth: usize,
+    boundary_fix: Option<Ty>,
 }
 #[derive(Clone, Copy)]
 struct Recording {
@@ -499,6 +500,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
             scopes: vec![boundary_root_scope()],
             changed: false,
             arm_depth: 0,
+            boundary_fix: None,
         },
         ledger: Ledger {
             diagnostics: Vec::new(),
@@ -643,6 +645,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
         crate::alm_dbgln!("[fixpoint] pass {dbg_pass}");
         omni::begin_pass(dbg_pass, "fixpoint");
         a.walk.changed = false;
+        a.walk.boundary_fix = None;
         a.walk.scopes = vec![boundary_root_scope()];
         a.fn_def_sites.clear();
         a.fn_captures.clear();

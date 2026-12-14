@@ -653,6 +653,16 @@ impl Analyzer {
                 self.note_nil_store(&obj_sites, key, &kty);
                 self.note_nil_escape(vsites.iter().copied());
 
+                let boundary_store = match value {
+                    Expr::Index { obj, .. } => match obj.as_ref() {
+                        Expr::Identifier { name, .. } => self
+                            .resolve(name)
+                            .map(|(_, bind)| bind.aliases.contains(&BOUNDARY_ROOT))
+                            .unwrap_or(false),
+                        _ => false,
+                    },
+                    _ => false,
+                };
                 if matches!(vt, Pending)
                     && vsites.iter().all(|s| is_root(s) || is_ghost(s))
                     && self.walk.scopes.len() == 1
@@ -908,6 +918,29 @@ impl Analyzer {
                     {
                         self.note_adopt_if_flipping(rec, s, &expected_ty, line);
                         self.decide(rec, s, &expected_ty);
+                    }
+                    if boundary_store && self.walk.scopes.len() == 1 {
+                        for s in proj_bases
+                            .iter()
+                            .copied()
+                            .filter(|x| !cyclic_sites.contains(x))
+                        {
+                            let cur = self.lattice.site_elem[s].clone();
+                            if !pinned_scalar(&cur) {
+                                continue;
+                            }
+                            let fixed = self.walk.boundary_fix.clone();
+                            match fixed {
+                                None => self.walk.boundary_fix = Some(cur),
+                                Some(prev) if prev == cur => {}
+                                Some(prev) => {
+                                    if let Some(l) = line {
+                                        self.note_adopt(s, l, AdoptKind::Mix(cur.clone(), prev));
+                                    }
+                                    self.decide(rec, s, &Any);
+                                }
+                            }
+                        }
                     }
                 }
 
