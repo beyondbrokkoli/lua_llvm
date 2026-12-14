@@ -641,7 +641,7 @@ impl Analyzer {
 
                 let (vt, vsites, vlineage) = self.infer_expr(rec, value)?;
 
-                if self.nil_gate() && matches!(*value, Expr::Index { .. }) {
+                if matches!(*value, Expr::Index { .. }) {
                     self.reads
                         .trap_store_read_candidates
                         .entry(value.id())
@@ -1117,7 +1117,7 @@ impl Analyzer {
             Stmt::Print { exprs, .. } => {
                 for e in exprs {
                     self.infer_expr(rec, e)?;
-                    if self.nil_gate() && matches!(*e, Expr::Index { .. }) {
+                    if matches!(*e, Expr::Index { .. }) {
                         self.reads.box_read_candidates.insert(e.id());
                     }
                     self.check_uses(rec, e)?;

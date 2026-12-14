@@ -60,7 +60,6 @@ pub enum DivMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NilMode {
-    Zero,
     #[default]
     Minimal,
 }
@@ -141,12 +140,18 @@ impl Flag {
             }
         } else if let Some(raw) = word.strip_prefix("--nil=") {
             match raw {
-                "zero" => Ok(Flag::NilMode(NilMode::Zero)),
+                // the dummy branch: the zero-total surface is retired
+                // (Card 62) — the arm stays so a future profile grows
+                // into the axis instead of re-plumbing it
+                "zero" => Err("alm compiler error: --nil=zero is retired (Card 62) — the \
+                     zero-total surface is deprecated, not maintained; absent \
+                     reads render nil on every surface (--nil=minimal)"
+                    .to_string()),
                 "minimal" => Ok(Flag::NilMode(NilMode::Minimal)),
                 _ => Err(format!(
-                    "alm compiler error: --nil must be 'zero' or 'minimal', got '{raw}' \
-                     (minimal is the standing default — nil for reads the compiler proves \
-                     absent; zero renders absent reads as 0 — the explicit zero-render opt-in)"
+                    "alm compiler error: --nil must be 'minimal', got '{raw}' \
+                     (minimal is the standing default — nil for reads the compiler \
+                     proves absent; the zero value retired — Card 62)"
                 )),
             }
         } else if let Some(raw) = word.strip_prefix("--dynamic=") {

@@ -2,7 +2,7 @@ use crate::surface::{Flag, FloatRender, Surface};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-Usage: alm [--compat=alm|lua5.4|luajit] [--len=reserve|run] [--index-base=0|1] [--for-limit=exclusive|inclusive] [--div=const|runtime] [--floor-div=allow|refuse] [--nil=zero|minimal] [--dynamic=any|minimal] [--module-root=DIR] [--exe|--lib] [-o <path>] [mode] <file.lua> [args...]
+Usage: alm [--compat=alm|lua5.4|luajit] [--len=reserve|run] [--index-base=0|1] [--for-limit=exclusive|inclusive] [--div=const|runtime] [--floor-div=allow|refuse] [--nil=minimal] [--dynamic=any|minimal] [--module-root=DIR] [--exe|--lib] [-o <path>] [mode] <file.lua> [args...]
 
 Modes:
   (none)          check the whole compile: the front end, the require
@@ -44,19 +44,18 @@ key never written and the table never escaped) as the nil value: it
 prints nil like the Luas, its scalar comparisons fold onto constants
 (a side-effecting operand still evaluates, in source order), and
 arithmetic, ordering, and widening stores on it refuse at compile
-time. --nil=zero is the explicit escape hatch: it answers a read of
-a never-written key with the element's zero — absence is a
-well-defined zero.
+time. --nil=zero is retired (Card 62): the zero-total surface is
+deprecated, not maintained — the value parses only to name its
+refusal; absent reads render nil on every surface.
 A read the walk cannot prove absent lowers the runtime presence
 call: under --nil=minimal an absent answer renders the nil value
-(nil, exactly the Luas — table-has, then the typed load or ALM_ANY_NIL)
-and under --nil=zero the element's zero. The static proof needs a
+(nil, exactly the Luas — table-has, then the typed load or
+ALM_ANY_NIL). The static proof needs a
 pure base: a name read like t[2], or a dot read of a valued record —
 both fold and refuse like any proven-absent read; an inline
 constructor base rides the runtime presence call, and an ffi.new
 mint never proves absence (its memory is zero-filled, never absent).
-The compat presets imply --nil=minimal; an explicit --nil=zero beside
-one refuses.
+The compat presets imply --nil=minimal.
 
 --dynamic sets the adopt-flip law. --dynamic=any (the default) lets a
 table's cells widen to the dynamic Any value when a store or a

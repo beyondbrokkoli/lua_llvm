@@ -428,8 +428,7 @@ impl Analyzer {
                 None => None,
             }
         };
-        if self.nil_gate()
-            && matches!(obj, Expr::Identifier { .. })
+        if matches!(obj, Expr::Identifier { .. })
             && let Some(k) = &const_key
         {
             self.note_nil_read(expr.id(), &sites, k);
@@ -849,40 +848,33 @@ impl Analyzer {
                     | BinOp::LessEq
                     | BinOp::GreaterEq => {
                         self.pin_numeric_pair(rec, left, &lt, right, &rt);
-                        if self.nil_gate() {
-                            for e in [left, right] {
-                                if matches!(**e, Expr::Index { .. }) {
-                                    self.reads.trap_read_candidates.insert(e.id());
-                                }
+                        for e in [left, right] {
+                            if matches!(**e, Expr::Index { .. }) {
+                                self.reads.trap_read_candidates.insert(e.id());
                             }
                         }
                     }
                     BinOp::Equal | BinOp::NotEqual => {
                         self.pin_scalar_pair(rec, left, &lt, right, &rt);
-                        if self.nil_gate() {
-                            for (e, other) in [(left, right), (right, left)] {
-                                if matches!(**e, Expr::Index { .. })
-                                    && matches!(**other, Expr::Nil { .. })
-                                {
-                                    self.reads.probe_read_candidates.insert(e.id());
-                                }
+                        for (e, other) in [(left, right), (right, left)] {
+                            if matches!(**e, Expr::Index { .. })
+                                && matches!(**other, Expr::Nil { .. })
+                            {
+                                self.reads.probe_read_candidates.insert(e.id());
                             }
                         }
-                        if self.nil_gate() {
-                            for (e, other, other_ty) in [(left, right, &rt), (right, left, &lt)] {
-                                if matches!(**e, Expr::Index { .. })
-                                    && !matches!(
-                                        **other,
-                                        Expr::Nil { .. } | Expr::Index { .. } | Expr::Field { .. }
-                                    )
-                                    && matches!(other_ty, Int | Flt | Bool | Str | Tbl(_))
-                                {
-                                    self.reads.guarded_eq_read_candidates.insert(e.id());
-                                }
+                        for (e, other, other_ty) in [(left, right, &rt), (right, left, &lt)] {
+                            if matches!(**e, Expr::Index { .. })
+                                && !matches!(
+                                    **other,
+                                    Expr::Nil { .. } | Expr::Index { .. } | Expr::Field { .. }
+                                )
+                                && matches!(other_ty, Int | Flt | Bool | Str | Tbl(_))
+                            {
+                                self.reads.guarded_eq_read_candidates.insert(e.id());
                             }
                         }
-                        if self.nil_gate()
-                            && matches!(**left, Expr::Index { .. })
+                        if matches!(**left, Expr::Index { .. })
                             && matches!(**right, Expr::Index { .. })
                         {
                             self.reads
@@ -924,7 +916,7 @@ impl Analyzer {
                 match op {
                     UnOp::Neg => {
                         self.pin_int_use(rec, expr, &t);
-                        if self.nil_gate() && matches!(**expr, Expr::Index { .. }) {
+                        if matches!(**expr, Expr::Index { .. }) {
                             self.reads.trap_read_candidates.insert(expr.id());
                         }
                         if let Some(k) = self.computed_neg_scalar(rec, expr, &t) {

@@ -84,7 +84,6 @@ pub fn word(flag: &Flag) -> String {
         Flag::FloorDiv(false) => "--floor-div=allow".to_string(),
         Flag::DivMode(DivMode::Const) => "--div=const".to_string(),
         Flag::DivMode(DivMode::Runtime) => "--div=runtime".to_string(),
-        Flag::NilMode(NilMode::Zero) => "--nil=zero".to_string(),
         Flag::NilMode(NilMode::Minimal) => "--nil=minimal".to_string(),
         Flag::DynamicMode(DynamicMode::Any) => "--dynamic=any".to_string(),
         Flag::DynamicMode(DynamicMode::Minimal) => "--dynamic=minimal".to_string(),

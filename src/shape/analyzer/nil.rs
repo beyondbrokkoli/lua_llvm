@@ -4,14 +4,9 @@ use crate::ast::{Expr, NodeId};
 use crate::shape::core::{is_ghost, is_root};
 use crate::shape::helpers::const_key_value;
 use crate::shape::ty::Ty;
-use crate::surface::NilMode;
 use std::collections::BTreeSet;
 
 impl Analyzer {
-    pub(super) fn nil_gate(&self) -> bool {
-        self.surface.nil_mode() == NilMode::Minimal
-    }
-
     fn nil_real_site(&self, s: usize) -> Option<usize> {
         if is_root(&s) {
             None
@@ -30,9 +25,6 @@ impl Analyzer {
     }
 
     pub(super) fn note_nil_write(&mut self, site: usize, key: &NilKey) {
-        if !self.nil_gate() {
-            return;
-        }
         match key {
             NilKey::Int(slot) => {
                 self.reads
@@ -52,9 +44,6 @@ impl Analyzer {
     }
 
     pub(super) fn note_nil_dyn(&mut self, site: usize, kty: &Ty) {
-        if !self.nil_gate() {
-            return;
-        }
         match kty {
             Ty::Str => {
                 self.reads.nil_dyn_str.insert(site);
@@ -70,9 +59,6 @@ impl Analyzer {
     }
 
     pub(super) fn note_nil_store(&mut self, sites: &BTreeSet<usize>, key: &Expr, kty: &Ty) {
-        if !self.nil_gate() {
-            return;
-        }
         let real: Vec<usize> = sites
             .iter()
             .copied()
@@ -103,9 +89,6 @@ impl Analyzer {
     }
 
     pub(super) fn note_nil_escape(&mut self, sites: impl IntoIterator<Item = usize>) {
-        if !self.nil_gate() {
-            return;
-        }
         for s in sites {
             if let Some(site) = self.nil_real_site(s) {
                 self.reads.nil_escaped.insert(site);
@@ -114,9 +97,6 @@ impl Analyzer {
     }
 
     pub(super) fn note_nil_read(&mut self, node: NodeId, sites: &BTreeSet<usize>, key: &GhostKey) {
-        if !self.nil_gate() {
-            return;
-        }
         if sites.is_empty() {
             self.reads.nil_read_poisoned.insert(node);
             return;
