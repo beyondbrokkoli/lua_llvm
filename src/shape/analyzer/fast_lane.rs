@@ -239,8 +239,20 @@ impl Claim {
         self.state == ClaimState::Poisoned
     }
 
+    // The len seal's kill gate (Cards 29/33/51): LenObserved kills
+    // honestly (#t inside the loop consults the extent being stamped);
+    // FieldRead is the SPARE (Card 51, ruled 12-14) — a string-key read
+    // of the claimed base consults only the string map
+    // (get_skey_core; alm_tbl_has's str path) and never reads dense
+    // len, span_len, or border, so the stale extent is unobservable
+    // through it. The spare covers the trapping skey twin too
+    // (Card 50): the skey trap fires on a string-map miss without
+    // inspecting the dense extent. Any future change coupling
+    // string-key lookups to dense len invalidates this spare.
     fn sealable(&self) -> bool {
-        !self.kills.iter().any(|k| *k != Kill::LenObserved)
+        !self.kills
+            .iter()
+            .any(|k| !matches!(k, Kill::LenObserved | Kill::FieldRead))
     }
 
     fn border_proof(&self) -> Option<i64> {
