@@ -66,7 +66,7 @@ impl DebugMeta {
              !{DI_I64_TY} = !DIBasicType(name: \"i64\", size: 64, encoding: DW_ATE_signed)\n\
              !{DI_F64_TY} = !DIBasicType(name: \"f64\", size: 64, encoding: DW_ATE_float)\n\
              !{DI_BOOL_TY} = !DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)\n\
-             !{DI_ANY_TY} = !DIBasicType(name: \"any\", size: 128, encoding: DW_ATE_unsigned)\n"
+             !{DI_ANY_TY} = !DIBasicType(name: \"any\", size: 64, encoding: DW_ATE_unsigned)\n"
         ));
         defs.push_str(&format!(
             "!{DI_FLAGS} = !{{i32 2, !\"Dwarf Version\", i32 4}}\n\

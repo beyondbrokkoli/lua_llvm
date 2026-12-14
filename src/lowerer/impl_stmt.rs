@@ -753,7 +753,7 @@ impl<'a> IrLowerer<'a> {
                     let local = self.read_var(var)?;
                     let layout = pre_layout.join(local.layout);
                     let repr = repr_of(&local.ty);
-                    self.update_var(var, repr.reg(*phi_reg), local.ty.clone(), layout)?;
+                    self.repoint_var(var, repr.reg(*phi_reg), local.ty.clone(), layout)?;
                 }
 
                 self.current_block = exit_block;

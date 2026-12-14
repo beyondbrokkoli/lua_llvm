@@ -651,6 +651,27 @@ impl<'a> IrLowerer<'a> {
         ty: Ty,
         layout: LayoutVerdict,
     ) -> Result<(), LowerError> {
+        self.update_var_inner(name, reg, ty, layout, true)
+    }
+
+    pub(super) fn repoint_var(
+        &mut self,
+        name: &str,
+        reg: AnyReg,
+        ty: Ty,
+        layout: LayoutVerdict,
+    ) -> Result<(), LowerError> {
+        self.update_var_inner(name, reg, ty, layout, false)
+    }
+
+    fn update_var_inner(
+        &mut self,
+        name: &str,
+        reg: AnyReg,
+        ty: Ty,
+        layout: LayoutVerdict,
+        emit_dbg: bool,
+    ) -> Result<(), LowerError> {
         let reg = string_repr(&ty, reg);
         let target = self
             .scopes
@@ -661,7 +682,7 @@ impl<'a> IrLowerer<'a> {
             .get(name)
             .and_then(|l| l.capture)
             .unwrap_or(target);
-        self.update_var_at(name, depth, reg, ty, layout)
+        self.update_var_at(name, depth, reg, ty, layout, emit_dbg)
     }
 
     fn update_var_at(
@@ -671,6 +692,7 @@ impl<'a> IrLowerer<'a> {
         reg: AnyReg,
         ty: Ty,
         layout: LayoutVerdict,
+        emit_dbg: bool,
     ) -> Result<(), LowerError> {
         let Some(scope) = self.scopes.get_mut(depth) else {
             return Ok(());
@@ -691,14 +713,16 @@ impl<'a> IrLowerer<'a> {
             return Ok(());
         }
         if let Some(owner) = redirect {
-            return self.update_var_at(name, owner, reg, ty, layout);
+            return self.update_var_at(name, owner, reg, ty, layout, emit_dbg);
         }
         let reg = string_repr(&ty, reg);
         let local = self.scopes[depth].get_mut(name).expect("checked above");
         local.reg = reg;
         local.ty = ty;
         local.layout = layout;
-        self.push_dbg_bind(name, reg, None);
+        if emit_dbg {
+            self.push_dbg_bind(name, reg, None);
+        }
         Ok(())
     }
 
