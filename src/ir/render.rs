@@ -289,15 +289,28 @@ fn write_instr(
             target,
             elem,
             flags,
+            elem_kind,
         } => {
-            let _ = writeln!(
-                out,
-                "  %v{} = table-new elem {} esize {} flags 0x{:02X}",
-                target.id,
-                ty_name(elem),
-                elem_size(elem),
-                flags
-            );
+            if *elem_kind == crate::abi::elem_kind_code(elem) {
+                let _ = writeln!(
+                    out,
+                    "  %v{} = table-new elem {} esize {} flags 0x{:02X}",
+                    target.id,
+                    ty_name(elem),
+                    elem_size(elem),
+                    flags
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  %v{} = table-new elem {} esize {} flags 0x{:02X} kind {}",
+                    target.id,
+                    ty_name(elem),
+                    elem_size(elem),
+                    flags,
+                    elem_kind
+                );
+            }
         }
         Instr::TableGetTrap(g) => {
             let (target, table, key, elem) = match g {

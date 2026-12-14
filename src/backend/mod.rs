@@ -239,6 +239,7 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
                     target,
                     elem,
                     flags,
+                    elem_kind,
                 } => {
                     decls.need(SymId::TblNew);
                     needs_hdr_md = true;
@@ -247,7 +248,7 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
                         "  %v{} = call ptr @alm_tbl_new(i64 {}, i8 {})\n",
                         target.id,
                         abi::elem_size(elem),
-                        flags | (abi::elem_kind_code(elem) << 1)
+                        flags | (elem_kind << 1)
                     ));
                 }
                 Instr::TableGet(g) => {

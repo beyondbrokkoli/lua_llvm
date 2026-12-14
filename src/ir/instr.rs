@@ -95,6 +95,7 @@ pub enum Instr {
         target: Reg<Ptr>,
         elem: Ty,
         flags: u8,
+        elem_kind: u8,
     },
     TableBorderSet {
         target: Reg<Ptr>,

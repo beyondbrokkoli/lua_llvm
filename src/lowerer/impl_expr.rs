@@ -347,12 +347,18 @@ impl<'a> IrLowerer<'a> {
                 };
 
                 let tbl = Reg::<Ptr>::new(reg);
-                let new_elem = if has_closure_fields {
+                let record_mint = has_closure_fields && matches!(elem, Ty::Any);
+                let new_elem = if has_closure_fields && !record_mint {
                     Ty::Str
                 } else {
                     elem.clone()
                 };
-                self.emit(bridges::table_new(tbl, new_elem, flags));
+                let new_tbl = if record_mint {
+                    bridges::table_new_record(tbl, new_elem, flags)
+                } else {
+                    bridges::table_new(tbl, new_elem, flags)
+                };
+                self.emit(new_tbl);
                 if let Some(site) = ctor_site {
                     self.handles.site_regs.insert(site, (tbl, self.ctrl_depth));
                 }

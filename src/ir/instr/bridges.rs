@@ -242,6 +242,15 @@ pub fn phi_push(instr: &mut Instruction, target: RegId, block: BlockId, reg: Any
 }
 
 pub fn table_new(target: Reg<Ptr>, elem: Ty, flags: NewFlags) -> Instruction {
+    let kind = crate::abi::elem_kind_code(&elem);
+    table_new_with_kind(target, elem, flags, kind)
+}
+
+pub fn table_new_record(target: Reg<Ptr>, elem: Ty, flags: NewFlags) -> Instruction {
+    table_new_with_kind(target, elem, flags, crate::abi::ALM_ELEM_RECORD)
+}
+
+fn table_new_with_kind(target: Reg<Ptr>, elem: Ty, flags: NewFlags, elem_kind: u8) -> Instruction {
     let mut byte = ((flags.contains_tables as u8) << 7) | (flags.sparse as u8);
     byte |= match flags.len_policy {
         LenPolicy::Reserve => 0,
@@ -252,6 +261,7 @@ pub fn table_new(target: Reg<Ptr>, elem: Ty, flags: NewFlags) -> Instruction {
         target,
         elem,
         flags: byte,
+        elem_kind,
     })
 }
 

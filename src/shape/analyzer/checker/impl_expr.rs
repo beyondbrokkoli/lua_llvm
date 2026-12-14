@@ -112,7 +112,7 @@ impl Checker {
                     self.closure_elem_deferrals
                         .push((elem.clone(), self.cur_stmt_line));
                     match lat.resolve(&elem) {
-                        Ty::Int | Ty::Flt | Ty::Str | Ty::Unknown(_) | Ty::Pending => {}
+                        Ty::Int | Ty::Flt | Ty::Str | Ty::Any | Ty::Unknown(_) | Ty::Pending => {}
                         other => {
                             return Err(Diagnostic::ty(format!(
                                 "a closure record's non-closure fields are 8-byte \

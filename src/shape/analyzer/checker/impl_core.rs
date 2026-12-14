@@ -436,7 +436,7 @@ impl Checker {
     fn replay_closure_elem_deferrals(&mut self, lat: &mut UnknownStore) {
         for (elem, line) in std::mem::take(&mut self.closure_elem_deferrals) {
             match lat.resolve(&elem) {
-                Ty::Int | Ty::Flt | Ty::Str | Ty::Unknown(_) | Ty::Pending => {}
+                Ty::Int | Ty::Flt | Ty::Str | Ty::Any | Ty::Unknown(_) | Ty::Pending => {}
                 other => {
                     self.diagnostics.push(
                         Diagnostic::ty(format!(

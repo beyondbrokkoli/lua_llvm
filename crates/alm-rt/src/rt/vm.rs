@@ -229,7 +229,7 @@ unsafe fn validate_header_before_free(t: *mut AlmTable, prev_allocs: usize) {
         );
     }
 
-    let valid_elem_kind = raw.elem_kind <= ALM_ELEM_UNDECIDED;
+    let valid_elem_kind = raw.elem_kind <= ALM_ELEM_RECORD;
     let valid_len = bytes_of(raw.len, raw.esize).is_some();
     let valid_span = (raw.cap == 0 && raw.data.is_null() && raw.len == 0)
         || (raw.cap > 0 && !raw.data.is_null() && raw.len <= raw.cap)
