@@ -250,7 +250,8 @@ impl Claim {
     // inspecting the dense extent. Any future change coupling
     // string-key lookups to dense len invalidates this spare.
     fn sealable(&self) -> bool {
-        !self.kills
+        !self
+            .kills
             .iter()
             .any(|k| !matches!(k, Kill::LenObserved | Kill::FieldRead))
     }
