@@ -365,6 +365,11 @@ impl Analyzer {
                     self.holds.moved_severed.remove(name);
                     self.check_row_ownership(name, depth, &set, &moved_srcs)?;
                     let prov = self.prov_for_bind(exprs.get(idx), &set);
+                    // Card 60: the declaration's init expr pins the
+                    // binding's key const (a literal, or a copy of
+                    // another binding's const) — derived before the
+                    // slot borrow
+                    let key_const = exprs.get(idx).and_then(|e| self.key_const_of(e));
                     let twin = set.clone();
                     let slot = self
                         .walk
@@ -375,6 +380,7 @@ impl Analyzer {
                         .expect("the pre-bind guarantees the target's slot");
                     slot.shape = set;
                     slot.prov = prov;
+                    slot.key_const = key_const;
                     written.insert(name.clone(), twin);
                 }
                 for (d, src) in &moved_srcs {
@@ -565,6 +571,8 @@ impl Analyzer {
                         lineage: BTreeMap::new(),
                     };
                     slot.prov = None;
+                    // Card 60: the value is a function — no key const
+                    slot.key_const = None;
                     return Ok(());
                 }
                 let target = self.walk.scopes.iter().rposition(|s| s.contains_key(name));
@@ -578,9 +586,14 @@ impl Analyzer {
                     self.own.assign_rebinds.insert(name.clone());
                     self.check_row_ownership(name, depth, &bind, &moved_srcs)?;
                     let prov = self.prov_for_bind(Some(expr), &bind);
+                    // Card 60: the assigned expr re-derives the key
+                    // const — a literal pins it, anything else frees it
+                    // (derived before the slot borrow)
+                    let key_const = self.key_const_of(expr);
                     let slot = self.walk.scopes[depth].get_mut(name).expect("just checked");
                     slot.shape = bind;
                     slot.prov = prov;
+                    slot.key_const = key_const;
                     if let Some((fn_ptr, params)) = self.fn_walk.last()
                         && params.iter().any(|p| p == name)
                         && matches!(slot.shape.ty, Tbl(_))
@@ -1073,6 +1086,23 @@ impl Analyzer {
                 self.walk.arm_depth -= 1;
                 let else_exit = self.walk.scopes.clone();
                 merge_table_scopes(&mut self.walk.scopes, &then_exit, &else_exit);
+                // Card 60: a binding's key const survives the join only
+                // when both arms agree on it — disagreeing arms make the
+                // key a runtime value. The live binding carries the else
+                // arm's const (the merge joined shapes, not consts).
+                for depth in 0..self.walk.scopes.len() {
+                    let Some(then_scope) = then_exit.get(depth) else {
+                        continue;
+                    };
+                    for (name, bind) in self.walk.scopes[depth].iter_mut() {
+                        let agree = then_scope
+                            .get(name)
+                            .is_some_and(|b| b.key_const == bind.key_const);
+                        if !agree {
+                            bind.key_const = None;
+                        }
+                    }
+                }
                 for depth in 0..self.walk.scopes.len() {
                     let names: Vec<String> = self.walk.scopes[depth].keys().cloned().collect();
                     for name in names {
@@ -1288,6 +1318,24 @@ impl Analyzer {
         Ok(self.resolve(name)?.1.aliases)
     }
 
+    // Card 60: the compile-time key value an expression carries — a
+    // string or integer literal, or a copy of another binding's const.
+    // Integers adjust by the surface's index base, the way
+    // const_key_value does for index keys. None is the wildcard.
+    pub(super) fn key_const_of(&self, expr: &Expr) -> Option<GhostKey> {
+        match expr {
+            Expr::String { value, .. } => Some(GhostKey::Str(value.clone())),
+            Expr::Integer { value, .. } => {
+                Some(GhostKey::Int(value.checked_sub(self.surface.index_base())?))
+            }
+            Expr::Identifier { name, .. } => self
+                .walk
+                .binding_at(name)
+                .and_then(|(_, b)| b.key_const.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn prov_for_bind(&self, expr: Option<&Expr>, shape: &TableShape) -> Option<Prov> {
         let has_ghost = shape.aliases.iter().any(is_ghost);
         let has_site = shape.aliases.iter().any(|x| !is_root(x) && !is_ghost(x));
@@ -1357,9 +1405,13 @@ fn merge_table_scopes(into: &mut [Scope], a: &[Scope], b: &[Scope]) {
         for (name, val) in into_slot.iter_mut() {
             if let Some(x) = a_slot.get(name) {
                 val.shape.join(&x.shape);
+                // Card 60: the const joins with each source — it
+                // survives only when every source agrees on it
+                join_key_const(&mut val.key_const, &x.key_const);
             }
             if let Some(x) = b_slot.get(name) {
                 val.shape.join(&x.shape);
+                join_key_const(&mut val.key_const, &x.key_const);
             }
         }
     }

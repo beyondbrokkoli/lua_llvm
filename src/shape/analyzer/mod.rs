@@ -70,6 +70,12 @@ struct Binding {
     prov: Option<Prov>,
     scalar_node: Option<usize>,
     binding_gen: u64,
+    // Card 60: the binding's compile-time key value — a string or
+    // integer literal (or a copy of another binding's const). None is
+    // the wildcard: the key is a runtime value the walk cannot pin.
+    // Re-derived at every binding write; joined to None when joined
+    // sources disagree (join_key_const).
+    key_const: Option<GhostKey>,
 }
 
 impl Binding {
@@ -80,6 +86,7 @@ impl Binding {
             prov: None,
             scalar_node: None,
             binding_gen: 0,
+            key_const: None,
         }
     }
 
@@ -90,6 +97,7 @@ impl Binding {
             prov: None,
             scalar_node: None,
             binding_gen: 0,
+            key_const: None,
         }
     }
 }
@@ -210,6 +218,16 @@ pub(super) fn ghost_key_eq(a: &Option<GhostKey>, b: &Option<GhostKey>) -> bool {
             (GhostKey::Int(_), GhostKey::Str(_)) | (GhostKey::Str(_), GhostKey::Int(_)) => false,
         },
         _ => true,
+    }
+}
+
+// Card 60: two consts join to their common value, anything else to the
+// wildcard — a const survives a join only when every joined source
+// agrees on it. Monotone toward None (the fixpoint's termination
+// argument is unchanged).
+pub(super) fn join_key_const(cur: &mut Option<GhostKey>, other: &Option<GhostKey>) {
+    if cur.as_ref() != other.as_ref() {
+        *cur = None;
     }
 }
 

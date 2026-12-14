@@ -428,6 +428,20 @@ impl Analyzer {
                 None => None,
             }
         };
+        // Card 60: the ghost's identity key — the syntactic const key,
+        // or the binding's compile-time key value when the key is a
+        // variable the walk pinned. Two reads of one base with
+        // different resolved keys are different rows; the keyless
+        // wildcard stays for keys the walk cannot pin. The resolution
+        // feeds the mint only — note_nil_read and the slot-claim /
+        // call-borrow machinery keep the syntactic const_key.
+        let mint_key = const_key.clone().or_else(|| match key {
+            Some((Expr::Identifier { name, .. }, _)) => self
+                .walk
+                .binding_at(name)
+                .and_then(|(_, b)| b.key_const.clone()),
+            _ => None,
+        });
         if matches!(obj, Expr::Identifier { .. })
             && let Some(k) = &const_key
         {
@@ -578,7 +592,7 @@ impl Analyzer {
                 ghost,
                 GhostMint {
                     bases,
-                    key: const_key.clone(),
+                    key: mint_key,
                 },
             );
             if let Some(GhostKey::Int(k)) = const_key {

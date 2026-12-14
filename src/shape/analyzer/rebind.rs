@@ -38,6 +38,8 @@ impl Analyzer {
             lineage: BTreeMap::new(),
         };
         slot.prov = None;
+        // Card 60: the moved-away name carries no key const
+        slot.key_const = None;
     }
 
     pub(super) fn arm_defers(&self, name: &str, depth: usize, arm: &TableShape) -> bool {
@@ -305,6 +307,8 @@ impl Analyzer {
                     lineage: BTreeMap::new(),
                 };
                 slot.prov = None;
+                // Card 60: the nil-rebound name carries no key const
+                slot.key_const = None;
                 return Ok(());
             }
             let origins_housed = bind.lineage.keys().any(|o| {
@@ -377,6 +381,8 @@ impl Analyzer {
             lineage: BTreeMap::new(),
         };
         slot.prov = None;
+        // Card 60: the nil-rebound name carries no key const
+        slot.key_const = None;
         Ok(())
     }
 
