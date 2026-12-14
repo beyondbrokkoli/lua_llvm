@@ -279,13 +279,15 @@ macro_rules! null_table_reads_zero {
 }
 
 macro_rules! esize_dispatch {
-    ($t:expr, $lane:ident ($($args:expr),* $(,)?), $surface:literal) => {
+    ($t:expr, $lane:ident ($($args:expr),* $(,)?), $op:literal, $surface:literal) => {
         match unsafe { (&*$t).esize } {
             1 => unsafe { $lane::<u8>($($args),*) },
             8 => unsafe { $lane::<u64>($($args),*) },
-            FREE_POISON_ESIZE => alm_fatal!(
-                "alm fatal: store through a released row — its housing was already overwritten"
-            ),
+            FREE_POISON_ESIZE => alm_fatal!(concat!(
+                "alm fatal: ",
+                $op,
+                " through a released row — its housing was already overwritten"
+            )),
             other => alm_fatal!(
                 concat!("alm runtime error: AlmTable esize {} ", $surface),
                 other
@@ -295,7 +297,7 @@ macro_rules! esize_dispatch {
 }
 
 macro_rules! esize_register_lane {
-    ($t:expr, $body:expr) => {
+    ($t:expr, $op:literal, $body:expr) => {
         match unsafe { (&*$t).esize } {
             8 => {
                 if unsafe { (&*$t).elem_kind } != ALM_ARG_ANY as u8 {
@@ -307,9 +309,38 @@ macro_rules! esize_register_lane {
                 }
                 $body
             }
-            FREE_POISON_ESIZE => alm_fatal!(
-                "alm fatal: store through a released row — its housing was already overwritten"
+            FREE_POISON_ESIZE => alm_fatal!(concat!(
+                "alm fatal: ",
+                $op,
+                " through a released row — its housing was already overwritten"
+            )),
+            other => alm_fatal!(
+                "alm runtime error: AlmTable esize {} has no register cell face",
+                other
             ),
+        }
+    };
+}
+
+macro_rules! esize_skey_register_lane {
+    ($t:expr, $op:literal, $body:expr) => {
+        match unsafe { (&*$t).esize } {
+            8 => {
+                let kind = unsafe { (&*$t).elem_kind };
+                if kind != ALM_ARG_ANY as u8 && kind != ALM_ELEM_RECORD {
+                    alm_fatal!(
+                        "alm runtime error: AlmTable elem_kind {} has no skey register cell face — \
+                         the _any_skey register ABI demands an any or record row",
+                        kind
+                    );
+                }
+                $body
+            }
+            FREE_POISON_ESIZE => alm_fatal!(concat!(
+                "alm fatal: ",
+                $op,
+                " through a released row — its housing was already overwritten"
+            )),
             other => alm_fatal!(
                 "alm runtime error: AlmTable esize {} has no register cell face",
                 other
@@ -324,6 +355,8 @@ macro_rules! define_table_abi {
         ptr_loads:  [ $( $(#[$l_meta:meta])* $l_fn:ident => $l_core:ident ($($l_extra:expr),*) ),* $(,)? ],
         reg_stores: [ $( $(#[$rs_meta:meta])* $rs_fn:ident => $rs_core:ident ($($rs_extra:expr),*) ),* $(,)? ],
         reg_loads:  [ $( $(#[$rl_meta:meta])* $rl_fn:ident => $rl_core:ident ),* $(,)? ],
+        skey_reg_stores: [ $( $(#[$ks_meta:meta])* $ks_fn:ident => $ks_core:ident ($($ks_extra:expr),*) ),* $(,)? ],
+        skey_reg_loads:  [ $( $(#[$kl_meta:meta])* $kl_fn:ident => $kl_core:ident ),* $(,)? ],
     ) => {
         $(
             $(#[$s_meta])*
@@ -333,7 +366,7 @@ macro_rules! define_table_abi {
                 unsafe fn lane<C: CellRepr>(t: *mut AlmTable, key: i64, val: *const u8) {
                     unsafe { $s_core::<C>(t, key, C::load_slot(val) $(, $s_extra)*, &[]) }
                 }
-                esize_dispatch!(t, lane(t, key, val), "has no cell repr");
+                esize_dispatch!(t, lane(t, key, val), "store", "has no cell repr");
             }
         )*
         $(
@@ -356,7 +389,7 @@ macro_rules! define_table_abi {
                     );
                     unsafe { C::store_dst(cell, dst) };
                 }
-                esize_dispatch!(t, lane(t, key, dst, esize), "has no cell repr");
+                esize_dispatch!(t, lane(t, key, dst, esize), "load", "has no cell repr");
             }
         )*
         $(
@@ -366,6 +399,7 @@ macro_rules! define_table_abi {
                 refuse_null_table!(t);
                 esize_register_lane!(
                     t,
+                    "store",
                     unsafe { $rs_core::<u64>(t, key, val as u64 $(, $rs_extra)*, &[]) }
                 );
             }
@@ -377,7 +411,29 @@ macro_rules! define_table_abi {
                 if t.is_null() {
                     return 0;
                 }
-                esize_register_lane!(t, unsafe { $rl_core::<u64>(t, key) as i64 })
+                esize_register_lane!(t, "load", unsafe { $rl_core::<u64>(t, key) as i64 })
+            }
+        )*
+        $(
+            $(#[$ks_meta])*
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $ks_fn(t: *mut AlmTable, key: i64, val: i64) {
+                refuse_null_table!(t);
+                esize_skey_register_lane!(
+                    t,
+                    "store",
+                    unsafe { $ks_core::<u64>(t, key, val as u64 $(, $ks_extra)*, &[]) }
+                );
+            }
+        )*
+        $(
+            $(#[$kl_meta])*
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $kl_fn(t: *mut AlmTable, key: i64) -> i64 {
+                if t.is_null() {
+                    return 0;
+                }
+                esize_skey_register_lane!(t, "load", unsafe { $kl_core::<u64>(t, key) as i64 })
             }
         )*
     };
@@ -404,10 +460,14 @@ define_table_abi! {
     ],
     reg_stores: [
         alm_tbl_set_any => set_core(CellOwnership::BorrowedHandle),
-        alm_tbl_set_any_skey => set_skey_core(CellOwnership::BorrowedHandle),
     ],
     reg_loads: [
         alm_tbl_get_any => get_core,
+    ],
+    skey_reg_stores: [
+        alm_tbl_set_any_skey => set_skey_core(CellOwnership::BorrowedHandle),
+    ],
+    skey_reg_loads: [
         alm_tbl_get_any_skey => get_skey_core,
     ],
 }
@@ -441,7 +501,12 @@ pub unsafe extern "C" fn alm_tbl_set_row_keep(
         ) {
             unsafe { set_skey_core::<C>(t, key, C::load_slot(val), CellOwnership::OwnedRow, keeps) }
         }
-        esize_dispatch!(t, skey_lane(t, key, val, keeps), "has no cell repr");
+        esize_dispatch!(
+            t,
+            skey_lane(t, key, val, keeps),
+            "store",
+            "has no cell repr"
+        );
     } else {
         unsafe fn lane<C: CellRepr>(
             t: *mut AlmTable,
@@ -451,7 +516,7 @@ pub unsafe extern "C" fn alm_tbl_set_row_keep(
         ) {
             unsafe { set_core::<C>(t, key, C::load_slot(val), CellOwnership::OwnedRow, keeps) }
         }
-        esize_dispatch!(t, lane(t, key, val, keeps), "has no cell repr");
+        esize_dispatch!(t, lane(t, key, val, keeps), "store", "has no cell repr");
     }
 }
 

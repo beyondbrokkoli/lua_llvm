@@ -24,6 +24,7 @@ impl AlmElem {
 pub const ALM_ARG_NONE: i32 = -1;
 pub const ALM_ELEM_TABLE: u8 = 5;
 pub const ALM_ELEM_UNDECIDED: u8 = 6;
+pub const ALM_ELEM_RECORD: u8 = 7;
 
 #[macro_export]
 macro_rules! define_alm_kinds {
