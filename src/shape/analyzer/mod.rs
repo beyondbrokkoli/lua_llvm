@@ -1113,6 +1113,7 @@ impl Recorded {
             box_exit_reads,
             two_probe_eqs,
             eq_folds: self.chk.eq_folds,
+            boundary_reads: self.chk.boundary_reads,
             cell_children,
             fn_scope_keys: self.fn_scope_keys,
             join_tags: self.join_tags,

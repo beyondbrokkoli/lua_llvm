@@ -125,7 +125,14 @@ impl Checker {
                 Ok(Ty::Tbl(Box::new(elem)))
             }
             Expr::Index { obj, key, .. } => {
+                let saved_seed_read = self.seed_read;
+                self.seed_read = false;
                 let (elem, _) = self.check_index_base(lat, obj)?;
+                let obj_is_boundary = self.seed_read;
+                self.seed_read = self.seed_read || saved_seed_read;
+                if obj_is_boundary {
+                    self.boundary_reads.insert(expr.id());
+                }
                 let _key_ty = self.check_index_key(lat, key)?;
                 self.check_mint_bounds(obj, key)?;
                 if self.ctx.nil_reads.contains(&expr.id()) {

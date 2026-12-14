@@ -268,6 +268,7 @@ pub struct ShapeFacts {
     pub probe_reads: BTreeSet<NodeId>,
     pub guarded_eq_reads: BTreeSet<NodeId>,
     pub box_exit_reads: BTreeSet<NodeId>,
+    pub boundary_reads: BTreeSet<NodeId>,
     pub two_probe_eqs: BTreeSet<NodeId>,
     // instead of a comparison. KEYING NOTE (the Gemini pass, 12-07, the
     pub eq_folds: BTreeMap<NodeId, bool>,

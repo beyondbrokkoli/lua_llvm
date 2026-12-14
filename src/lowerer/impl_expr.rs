@@ -438,6 +438,12 @@ impl<'a> IrLowerer<'a> {
                         ty: Ty::Any,
                     });
                 }
+                if self.shape.boundary_reads.contains(&expr.id()) {
+                    let face = self.elem_face_of(obj)?;
+                    if matches!(face, Ty::Any) {
+                        return self.lower_guarded_read(expr, GuardedConsumer::BoxAny, reg);
+                    }
+                }
                 if self.shape.box_exit_reads.contains(&expr.id()) {
                     let face = self.elem_face_of(obj)?;
                     if pinned_scalar(&face) || matches!(face, Ty::Any) {
