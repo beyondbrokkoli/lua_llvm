@@ -35,6 +35,7 @@ impl Checker {
             expansion_params: Vec::new(),
             seed_read: false,
             len_deferrals: Vec::new(),
+            closure_elem_deferrals: Vec::new(),
             cur_stmt: None,
             cur_stmt_line: None,
             loop_depth: 0,
@@ -369,6 +370,7 @@ impl Checker {
 
     pub(crate) fn finish(&mut self, lat: &mut UnknownStore) {
         self.finalize_boundary_elem(lat);
+        self.replay_closure_elem_deferrals(lat);
         self.resolve_recorded_facts(lat);
         self.replay_len_deferrals(lat);
     }
@@ -422,6 +424,24 @@ impl Checker {
                     self.diagnostics.push(
                         Diagnostic::ty(format!(
                             "'#' requires a Table, String, or Any operand, got {}",
+                            type_name(&other)
+                        ))
+                        .with_site(line),
+                    );
+                }
+            }
+        }
+    }
+
+    fn replay_closure_elem_deferrals(&mut self, lat: &mut UnknownStore) {
+        for (elem, line) in std::mem::take(&mut self.closure_elem_deferrals) {
+            match lat.resolve(&elem) {
+                Ty::Int | Ty::Flt | Ty::Str | Ty::Unknown(_) | Ty::Pending => {}
+                other => {
+                    self.diagnostics.push(
+                        Diagnostic::ty(format!(
+                            "a closure record's non-closure fields are 8-byte \
+                             scalars (Int/Flt/Str) — its element type is {}",
                             type_name(&other)
                         ))
                         .with_site(line),

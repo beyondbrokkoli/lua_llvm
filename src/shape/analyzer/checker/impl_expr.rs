@@ -109,6 +109,8 @@ impl Checker {
                     .get(&expr.id())
                     .is_some_and(|s| self.closure_fields.keys().any(|(cs, _)| cs == s));
                 if has_closure_field {
+                    self.closure_elem_deferrals
+                        .push((elem.clone(), self.cur_stmt_line));
                     match lat.resolve(&elem) {
                         Ty::Int | Ty::Flt | Ty::Str | Ty::Unknown(_) | Ty::Pending => {}
                         other => {

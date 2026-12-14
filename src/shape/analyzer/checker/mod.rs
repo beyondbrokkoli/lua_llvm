@@ -149,6 +149,7 @@ pub(super) struct Checker {
     expansion_break_bases: Vec<usize>,
     seed_read: bool,
     len_deferrals: Vec<(Ty, Option<usize>)>,
+    closure_elem_deferrals: Vec<(Ty, Option<usize>)>,
     cur_stmt: Option<NodeId>,
     cur_stmt_line: Option<usize>,
     loop_depth: usize,
