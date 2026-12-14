@@ -885,16 +885,14 @@ fn scan_stmt(
                     }
                 }
             }
-            if is_ctor {
-                if let Some(k) = sink.ref_key(obj) {
-                    for frame in frames.iter().rev() {
-                        if frame.nested.contains_key(&k) {
-                            sink.ctor
-                                .entry(frame.loop_id)
-                                .or_default()
-                                .insert(stmt.id());
-                            break;
-                        }
+            if is_ctor && let Some(k) = sink.ref_key(obj) {
+                for frame in frames.iter().rev() {
+                    if frame.nested.contains_key(&k) {
+                        sink.ctor
+                            .entry(frame.loop_id)
+                            .or_default()
+                            .insert(stmt.id());
+                        break;
                     }
                 }
             }
