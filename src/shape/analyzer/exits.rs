@@ -511,8 +511,8 @@ impl Analyzer {
                     self.plan_arm_temp_frees_in_expr(a);
                 }
             }
-            Expr::Field { .. }
-            | Expr::Function { .. }
+            Expr::Field { obj, .. } => self.plan_arm_temp_frees_in_expr(obj),
+            Expr::Function { .. }
             | Expr::Integer { .. }
             | Expr::Float { .. }
             | Expr::Boolean { .. }
