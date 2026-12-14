@@ -32,6 +32,8 @@ runtime_symbols! {
     TblGet => "alm_tbl_get" => "declare void @alm_tbl_get(ptr, i64, ptr, i64)",
     TblGetTrap => "alm_tbl_get_trap" => "declare void @alm_tbl_get_trap(ptr, i64, ptr, i64)",
     TblGetTrapStore => "alm_tbl_get_trap_store" => "declare void @alm_tbl_get_trap_store(ptr, i64, ptr, i64)",
+    TblGetTrapSkey => "alm_tbl_get_trap_skey" => "declare void @alm_tbl_get_trap_skey(ptr, i64, ptr, i64)",
+    TblGetTrapStoreSkey => "alm_tbl_get_trap_store_skey" => "declare void @alm_tbl_get_trap_store_skey(ptr, i64, ptr, i64)",
     TblSet => "alm_tbl_set" => "declare void @alm_tbl_set(ptr, i64, ptr)",
     TblSetRow => "alm_tbl_set_row" => "declare void @alm_tbl_set_row(ptr, i64, ptr)",
     TblGetAny => "alm_tbl_get_any" => "declare i64 @alm_tbl_get_any(ptr, i64)",

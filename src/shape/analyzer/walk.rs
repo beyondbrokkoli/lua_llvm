@@ -654,7 +654,10 @@ impl Analyzer {
 
                 let (vt, vsites, vlineage) = self.infer_expr(rec, value)?;
 
-                if matches!(*value, Expr::Index { .. }) {
+                // Card 50: a Field read feeding a typed store joins the
+                // trap-store candidates beside the Index read — the
+                // store-worded skey trap fires on the string-map miss.
+                if matches!(*value, Expr::Index { .. } | Expr::Field { .. }) {
                     self.reads
                         .trap_store_read_candidates
                         .entry(value.id())

@@ -462,14 +462,12 @@ impl<'a> IrLowerer<'a> {
                     });
                 }
                 let out = if self.shape.trap_store_reads.contains(&expr.id())
-                    && matches!(key, TableKey::Int(_))
                     && matches!(
                         target_ty,
                         Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Tbl(_)
                     ) {
                     self.table_get_trap_store(reg, t_reg, key, &target_ty)
                 } else if self.shape.trap_reads.contains(&expr.id())
-                    && matches!(key, TableKey::Int(_))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
                     self.table_get_trap(reg, t_reg, key, &target_ty)
@@ -502,7 +500,25 @@ impl<'a> IrLowerer<'a> {
                 ));
                 let target_ty = self.elem_face_of(obj)?;
                 let t_reg = ptr_of(t_any)?;
-                let out = self.table_get(get_reg, t_reg, TableKey::Str(Reg::new(k)), &target_ty);
+                // Card 50: the dot read joins the trap faces — the key
+                // is the literal name's Str key, so the skey trap twins
+                // fire on the string-map miss (a hit returns the value).
+                // The absent const-key reads never reach here: the
+                // nil_reads fold above keeps F1–F5's compile-time faces.
+                let key = TableKey::Str(Reg::new(k));
+                let out = if self.shape.trap_store_reads.contains(&expr.id())
+                    && matches!(
+                        target_ty,
+                        Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Tbl(_)
+                    ) {
+                    self.table_get_trap_store(get_reg, t_reg, key, &target_ty)
+                } else if self.shape.trap_reads.contains(&expr.id())
+                    && matches!(target_ty, Ty::Int | Ty::Flt)
+                {
+                    self.table_get_trap(get_reg, t_reg, key, &target_ty)
+                } else {
+                    self.table_get(get_reg, t_reg, key, &target_ty)
+                };
                 Ok(TypedReg {
                     reg: out,
                     ty: target_ty,

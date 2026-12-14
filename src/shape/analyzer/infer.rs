@@ -863,7 +863,14 @@ impl Analyzer {
                     | BinOp::GreaterEq => {
                         self.pin_numeric_pair(rec, left, &lt, right, &rt);
                         for e in [left, right] {
-                            if matches!(**e, Expr::Index { .. }) {
+                            // Card 50: Field reads join the trap
+                            // candidates — an Indeterminate string-key
+                            // read consumed by arithmetic dies the
+                            // Lua-worded trap instead of silently
+                            // rendering the zero lane (the absent
+                            // const-key reads stay out: the nil_reads
+                            // filter keeps F1–F5's compile-time faces).
+                            if matches!(**e, Expr::Index { .. } | Expr::Field { .. }) {
                                 self.reads.trap_read_candidates.insert(e.id());
                             }
                         }
@@ -930,7 +937,10 @@ impl Analyzer {
                 match op {
                     UnOp::Neg => {
                         self.pin_int_use(rec, expr, &t);
-                        if matches!(**expr, Expr::Index { .. }) {
+                        // Card 50: the Field read joins the neg
+                        // consumer's trap candidates (the arith twin
+                        // above).
+                        if matches!(**expr, Expr::Index { .. } | Expr::Field { .. }) {
                             self.reads.trap_read_candidates.insert(expr.id());
                         }
                         if let Some(k) = self.computed_neg_scalar(rec, expr, &t) {

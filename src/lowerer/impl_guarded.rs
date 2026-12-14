@@ -12,8 +12,10 @@ impl<'a> IrLowerer<'a> {
     ) -> Result<(Reg<Ptr>, TableKey, Ty), LowerError> {
         let Expr::Index { obj, key, .. } = read else {
             panic!(
-                "the guarded value lowers a bracket read — the walk \
-                 records Expr::Index only (Field stays out, the str lane)"
+                "the guarded value lowers a bracket read — this path's \
+                 read set records Expr::Index only (the trap recorders \
+                 admit Field reads since Card 50, but they lower through \
+                 the trap faces, never this path)"
             );
         };
         let t_any = self.lower_expr(obj, None)?.reg;

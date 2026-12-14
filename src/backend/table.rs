@@ -288,16 +288,14 @@ pub(super) fn emit_table_get_trap<E: Repr>(
     seam: usize,
     decls: &mut Used,
 ) {
-    emit_table_get_trap_sym(
-        SymId::TblGetTrap,
-        target,
-        table,
-        index,
-        allocas,
-        code,
-        seam,
-        decls,
-    )
+    // Card 50: the key lane picks the trap face — a Str key rides the
+    // skey trap (the string-map miss fires the fatal; a hit returns the
+    // value), an Int key rides the dense OOB trap.
+    let sym = match index {
+        TableKey::Str(_) => SymId::TblGetTrapSkey,
+        TableKey::Int(_) => SymId::TblGetTrap,
+    };
+    emit_table_get_trap_sym(sym, target, table, index, allocas, code, seam, decls)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,16 +308,13 @@ pub(super) fn emit_table_get_trap_store<E: Repr>(
     seam: usize,
     decls: &mut Used,
 ) {
-    emit_table_get_trap_sym(
-        SymId::TblGetTrapStore,
-        target,
-        table,
-        index,
-        allocas,
-        code,
-        seam,
-        decls,
-    )
+    // Card 50: the store-worded skey trap twin, keyed like the arith
+    // twin above.
+    let sym = match index {
+        TableKey::Str(_) => SymId::TblGetTrapStoreSkey,
+        TableKey::Int(_) => SymId::TblGetTrapStore,
+    };
+    emit_table_get_trap_sym(sym, target, table, index, allocas, code, seam, decls)
 }
 
 #[allow(clippy::too_many_arguments)]

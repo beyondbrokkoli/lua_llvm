@@ -457,6 +457,8 @@ define_table_abi! {
         alm_tbl_get_skey => get_skey_core(),
         alm_tbl_get_trap => get_trap_core(NIL_ARITH),
         alm_tbl_get_trap_store => get_trap_core(NIL_STORE),
+        alm_tbl_get_trap_skey => get_skey_trap_core(NIL_ARITH),
+        alm_tbl_get_trap_store_skey => get_skey_trap_core(NIL_STORE),
     ],
     reg_stores: [
         alm_tbl_set_any => set_core(CellOwnership::BorrowedHandle),
@@ -930,4 +932,17 @@ unsafe fn get_skey_core<C: CellRepr>(t: *mut AlmTable, key: i64) -> C {
         return C::from_lane(lane);
     }
     C::from_lane(0)
+}
+
+/// The skey trap twin (Card 50): the plain skey read's miss swapped for
+/// the fatal. The trap fires on a STRING-MAP MISS only — it never
+/// inspects the dense extent (len, span_len, border), which is what
+/// makes it safe under Card 51's Field-read spare.
+unsafe fn get_skey_trap_core<C: CellRepr>(t: *mut AlmTable, key: i64, nil_msg: &'static str) -> C {
+    debug_assert!(is_str_key(key), "skey trap read outside the reserved range");
+    let tbl = unsafe { &mut *t };
+    if let Some(&lane) = tbl.string_keys().and_then(|m| m.get(&key)) {
+        return C::from_lane(lane);
+    }
+    alm_fatal!("{}", nil_msg)
 }
