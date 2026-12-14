@@ -26,7 +26,7 @@ fn cell_tag_name(tag: u64) -> &'static str {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alm_any_print(v: u64) {
+pub extern "C" fn alm_any_print(v: u64, mode: u8) {
     match v >> 48 {
         ALM_CELL_INT => print!("{}", any_as_int_inline(v)),
         ALM_CELL_NIL => print!("nil"),
@@ -42,7 +42,12 @@ pub extern "C" fn alm_any_print(v: u64) {
             let p = ptr::with_exposed_provenance::<i64>((v & ALM_CELL_PAYLOAD) as usize);
             print!("{}", unsafe { *p });
         }
-        t if t >= NAN64_FLOAT_MIN => print!("{}", any_as_float_unchecked(v)),
+        t if t >= NAN64_FLOAT_MIN => {
+            print!(
+                "{}",
+                super::print_guard::render_float(any_as_float_unchecked(v), mode)
+            )
+        }
         _ => print!("{v:#x}?"),
     }
 }

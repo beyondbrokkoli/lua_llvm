@@ -864,7 +864,12 @@ impl<'a> IrLowerer<'a> {
                     let TypedReg { reg: r, ty } = self.lower_expr(e, None)?;
                     operands.push((r.id(), ty));
                 }
-                self.emit(bridges::print(operands));
+                let float_mode = match self.surface.float_render() {
+                    crate::surface::FloatRender::Default => 0,
+                    crate::surface::FloatRender::Lua54 => 1,
+                    crate::surface::FloatRender::Luajit => 2,
+                };
+                self.emit(bridges::print(operands, float_mode));
                 self.emit_stmt_temp_frees(stmt)?;
             }
             Stmt::Expr { expr, .. } => {

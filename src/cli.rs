@@ -1,4 +1,4 @@
-use crate::surface::{Flag, Surface};
+use crate::surface::{Flag, FloatRender, Surface};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
@@ -216,6 +216,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
         if let Some(raw) = arg.strip_prefix("--compat=") {
             let preset = crate::presets::Preset::parse(raw)?;
             preset_state.add_preset(preset)?;
+            surface.float_render = match preset {
+                crate::presets::Preset::Alm => FloatRender::Default,
+                crate::presets::Preset::Lua54 => FloatRender::Lua54,
+                crate::presets::Preset::Luajit => FloatRender::Luajit,
+            };
             for flag in preset.flags() {
                 flag.apply(&mut surface);
             }

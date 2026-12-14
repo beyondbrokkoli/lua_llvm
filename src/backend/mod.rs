@@ -560,7 +560,10 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
                 Instr::Phi(PhiRegs::Bool { target, args }) => emit_phi(target, args, &mut code),
                 Instr::Phi(PhiRegs::Ptr { target, args }) => emit_phi(target, args, &mut code),
                 Instr::Phi(PhiRegs::Any { target, args }) => emit_phi(target, args, &mut code),
-                Instr::Print { operands } => {
+                Instr::Print {
+                    operands,
+                    float_mode,
+                } => {
                     for (i, (r, ty)) in operands.iter().enumerate() {
                         if i > 0 {
                             code.push_str("  call void @alm_print_sep()\n");
@@ -571,8 +574,8 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
                                 code.push_str(&format!("  call void @alm_print_int(i64 %v{})\n", r))
                             }
                             Ty::Flt => code.push_str(&format!(
-                                "  call void @alm_print_float(double %v{})\n",
-                                r
+                                "  call void @alm_print_float(double %v{}, i8 {})\n",
+                                r, float_mode
                             )),
                             Ty::Bool => {
                                 code.push_str(&format!("  call void @alm_print_bool(i1 %v{})\n", r))
@@ -582,8 +585,8 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
                             Ty::Any => {
                                 decls.need(SymId::AnyPrint);
                                 code.push_str(&format!(
-                                    "  call void @alm_any_print(i64 %v{})\n",
-                                    r
+                                    "  call void @alm_any_print(i64 %v{}, i8 {})\n",
+                                    r, float_mode
                                 ));
                             }
                             Ty::Tbl(_) => {

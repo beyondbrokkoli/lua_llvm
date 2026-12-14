@@ -1,5 +1,39 @@
+use std::ffi::c_char;
+
 use super::any::cstr_bytes;
 use super::*;
+
+unsafe extern "C" {
+    fn snprintf(buf: *mut c_char, len: usize, fmt: *const c_char, ...) -> i32;
+}
+
+const FMT_14G: &[u8] = b"%.14g\0";
+
+pub(crate) fn render_float(val: f64, mode: u8) -> String {
+    let mut val = val;
+    if mode == 2 && val.is_nan() {
+        val = f64::from_bits(val.to_bits() & !(1u64 << 63));
+    }
+    let mut buf = [0u8; 40];
+    let n = unsafe {
+        snprintf(
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+            FMT_14G.as_ptr().cast::<c_char>(),
+            val,
+        )
+    };
+    let n = if n < 0 { 0 } else { n as usize };
+    let mut out = buf[..n.min(buf.len())].to_vec();
+    if mode == 1
+        && !out
+            .iter()
+            .any(|&b| matches!(b, b'.' | b'e' | b'E' | b'n' | b'N'))
+    {
+        out.extend_from_slice(b".0");
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn alm_div_zero_guard(rhs: i64) {
@@ -14,8 +48,8 @@ pub extern "C" fn alm_print_int(val: i64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn alm_print_float(val: f64) {
-    print!("{val}");
+pub extern "C" fn alm_print_float(val: f64, mode: u8) {
+    print!("{}", render_float(val, mode));
 }
 
 #[unsafe(no_mangle)]

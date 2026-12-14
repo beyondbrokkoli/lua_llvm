@@ -614,7 +614,10 @@ fn write_instr(
             }
             out.push_str(&line);
         }
-        Instr::Print { operands } => {
+        Instr::Print {
+            operands,
+            float_mode,
+        } => {
             assert!(
                 !operands.is_empty(),
                 "a print with no operands — the checker refuses it"
@@ -625,6 +628,9 @@ fn write_instr(
                     out.push_str(", ");
                 }
                 let _ = write!(out, "%v{}:{}", reg, ty_name(ty));
+            }
+            if *float_mode != 0 {
+                let _ = write!(out, " mode {}", float_mode);
             }
             out.push('\n');
         }

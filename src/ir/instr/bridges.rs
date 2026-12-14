@@ -436,6 +436,9 @@ pub fn ffi_call(lib: Reg<Ptr>, sym: String, arg: Reg<Ptr>) -> Instruction {
     Instruction(Instr::FfiCall { lib, sym, arg })
 }
 
-pub fn print(operands: Vec<(RegId, Ty)>) -> Instruction {
-    Instruction(Instr::Print { operands })
+pub fn print(operands: Vec<(RegId, Ty)>, float_mode: u8) -> Instruction {
+    Instruction(Instr::Print {
+        operands,
+        float_mode,
+    })
 }

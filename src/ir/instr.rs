@@ -231,6 +231,7 @@ pub enum Instr {
 
     Print {
         operands: Vec<(RegId, Ty)>,
+        float_mode: u8,
     },
 }
 

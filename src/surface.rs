@@ -7,6 +7,7 @@ pub struct Surface {
     pub(crate) div_mode: DivMode,
     pub(crate) nil_mode: NilMode,
     pub(crate) dynamic_mode: DynamicMode,
+    pub(crate) float_render: FloatRender,
 }
 
 impl Surface {
@@ -37,6 +38,10 @@ impl Surface {
     pub fn dynamic_mode(&self) -> DynamicMode {
         self.dynamic_mode
     }
+
+    pub fn float_render(&self) -> FloatRender {
+        self.float_render
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -65,6 +70,14 @@ pub enum DynamicMode {
     #[default]
     Any,
     Minimal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FloatRender {
+    #[default]
+    Default,
+    Lua54,
+    Luajit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
