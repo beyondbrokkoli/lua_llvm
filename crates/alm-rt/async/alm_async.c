@@ -34,12 +34,19 @@ static void* async_thread_fn(void* argp) {
             int32_t kind = x_kind();
             uint64_t esize = (kind == 2) ? 1u : 8u;
             uint32_t in_kind = L(co->in_kind);
-            if (kind != 4 && in_kind == 4) {
+            // Card 61's ruling (12-14, option (a)): EVERY kind mismatch
+            // refuses — the raw copy path is in_kind == kind alone. A
+            // kind-3 (Str) boundary refuses every spawn too: it has no
+            // forwarding branch yet, and silently zero-filling its
+            // params was the pre-ruling behavior. The old tagged-spawn
+            // guard (in_kind == 4 into a scalar boundary) is this same
+            // refusal now naming both kinds.
+            if (kind != 4 && (kind == 3 || in_kind != (uint32_t)kind)) {
                 fprintf(stderr,
-                        "alm fatal: async.resume refuses a tagged spawn — the spawn table "
-                        "holds any cells (elem kind 4) but the module's boundary is kind %d; "
-                        "a boxed cell cannot enter a scalar row\n",
-                        kind);
+                        "alm fatal: async.resume refuses a cross-kind spawn — the spawn "
+                        "table holds kind %u cells but the module's boundary is kind %d; "
+                        "a scalar boundary takes only its own kind's words\n",
+                        in_kind, kind);
                 abort();
             }
             args = x_new(esize, (uint8_t)((kind & 0x07) << 1));
