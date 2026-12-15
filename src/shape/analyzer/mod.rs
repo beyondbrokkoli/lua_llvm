@@ -303,6 +303,7 @@ struct ReadSideState {
     guarded_eq_read_candidates: BTreeSet<NodeId>,
     box_read_candidates: BTreeSet<NodeId>,
     two_probe_eq_candidates: BTreeMap<NodeId, (NodeId, NodeId)>,
+    for_control_reads: BTreeSet<NodeId>,
 }
 
 struct LayoutFactsState {
@@ -605,6 +606,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
             guarded_eq_read_candidates: BTreeSet::new(),
             box_read_candidates: BTreeSet::new(),
             two_probe_eq_candidates: BTreeMap::new(),
+            for_control_reads: BTreeSet::new(),
         },
         layout: LayoutFactsState {
             name_dense: BTreeMap::new(),
@@ -1133,6 +1135,7 @@ impl Recorded {
             guarded_eq_reads,
             box_exit_reads,
             two_probe_eqs,
+            for_control_reads: std::mem::take(&mut self.reads.for_control_reads),
             eq_folds: self.chk.eq_folds,
             boundary_reads: self.chk.boundary_reads,
             cell_children,

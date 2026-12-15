@@ -467,7 +467,19 @@ impl<'a> IrLowerer<'a> {
                         Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Tbl(_)
                     ) {
                     self.table_get_trap_store(reg, t_reg, key, &target_ty)
-                } else if self.shape.trap_reads.contains(&expr.id())
+                } else if (self.shape.trap_reads.contains(&expr.id())
+                    // Card 79: the for stencil's numeric control reads
+                    // (the desugared for's init and limit latches) —
+                    // the walk records the boundary-row reads only
+                    // (boundary_obj's BOUNDARY_ROOT alias check); the
+                    // elem is unresolved at the checker, so the numeric
+                    // refusals the local twins die at compile never
+                    // reach the boundary spelling. The control read
+                    // lowers as the trap (die on absent) instead of the
+                    // plain read that silently rendered Int(0) and ran
+                    // zero iterations where the Luas die "bad 'for'
+                    // limit/initial value (number expected)".
+                    || self.shape.for_control_reads.contains(&expr.id()))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
                     self.table_get_trap(reg, t_reg, key, &target_ty)
@@ -512,7 +524,12 @@ impl<'a> IrLowerer<'a> {
                         Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Tbl(_)
                     ) {
                     self.table_get_trap_store(get_reg, t_reg, key, &target_ty)
-                } else if self.shape.trap_reads.contains(&expr.id())
+                } else if (self.shape.trap_reads.contains(&expr.id())
+                    // Card 79: the Field spelling of the for stencil's
+                    // control reads joins the same trap face (the
+                    // audit's `for i = 1, arg.n` is live on the plain
+                    // read).
+                    || self.shape.for_control_reads.contains(&expr.id()))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
                     self.table_get_trap(get_reg, t_reg, key, &target_ty)

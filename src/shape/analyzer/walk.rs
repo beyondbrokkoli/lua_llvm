@@ -182,9 +182,51 @@ impl Analyzer {
         }
     }
 
+    // Card 79: the boundary predicate at the walk — the obj resolves
+    // to the binding carrying the BOUNDARY_ROOT alias (the boundary
+    // root's seed binding, mod.rs's boundary_root_scope). The
+    // checker's boundary_reads family is the SEED-read latch (the
+    // elem's first unresolved view — view_type's seed_read), not a
+    // per-read boundary predicate, so the filter lives here.
+    fn boundary_obj(&self, obj: &Expr) -> bool {
+        let Expr::Identifier { name, .. } = obj else {
+            return false;
+        };
+        self.walk
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name))
+            .is_some_and(|b| b.shape.aliases.contains(&BOUNDARY_ROOT))
+    }
+
+    // Card 79: the desugared for's numeric control reads — the init
+    // decl's and the for$limit latch's bare bracket/field reads on
+    // the boundary row. The elem is unresolved at the checker, so the
+    // numeric refusals the local twins die at compile never reach the
+    // boundary spelling; the control read lowers as the trap (die on
+    // absent) instead of the plain read that silently rendered
+    // Int(0) and ran zero iterations where the Luas die "bad 'for'
+    // limit/initial value (number expected)".
+    fn note_for_control_read(&mut self, expr: &Expr) {
+        let read_obj = match expr {
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => obj,
+            _ => return,
+        };
+        if self.boundary_obj(read_obj) {
+            self.reads.for_control_reads.insert(expr.id());
+        }
+    }
+
     fn walk_stmt_inner(&mut self, rec: Gate, stmt: &Stmt) -> Result<(), ShapeError> {
         match stmt {
             Stmt::LocalDecl { names, exprs, .. } => {
+                // Card 79: the desugared for's limit latch — a bare
+                // bracket/field read as the latch's initializer is the
+                // for's numeric control read.
+                if names.len() == 1 && names[0] == "for$limit" && exprs.len() == 1 {
+                    self.note_for_control_read(&exprs[0]);
+                }
                 let mut sets = Vec::with_capacity(names.len());
                 let mut moved_srcs: Vec<(usize, String)> = Vec::new();
                 let olds: Vec<Option<TableShape>> = names
@@ -1142,10 +1184,35 @@ impl Analyzer {
                 }
             }
 
-            Stmt::Do { body, .. } => self.with_scope(|an| {
-                an.walk_stmts(rec, body);
-                an.decide_scope_exit(rec, (stmt.id(), 0))
-            })?,
+            Stmt::Do { body, .. } => {
+                // Card 79: the desugared for — [local var = start,
+                // local for$limit = limit, while var < for$limit], the
+                // desugar's exact emission (analysis.rs's census
+                // validates the shape). The init decl's bare bracket
+                // read is the for's initial-value control read — the
+                // same boundary-filtered trap face as the limit.
+                if let [
+                    Stmt::LocalDecl {
+                        names: inames,
+                        exprs: iexprs,
+                        ..
+                    },
+                    Stmt::LocalDecl { names: lnames, .. },
+                    Stmt::While { .. },
+                ] = body.as_slice()
+                    && inames.len() == 1
+                    && inames[0] != "for$limit"
+                    && iexprs.len() == 1
+                    && lnames.len() == 1
+                    && lnames[0] == "for$limit"
+                {
+                    self.note_for_control_read(&iexprs[0]);
+                }
+                self.with_scope(|an| {
+                    an.walk_stmts(rec, body);
+                    an.decide_scope_exit(rec, (stmt.id(), 0))
+                })?
+            }
 
             Stmt::Print { exprs, .. } => {
                 for e in exprs {

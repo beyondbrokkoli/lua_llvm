@@ -233,6 +233,15 @@ pub struct ShapeFacts {
     pub reserve_plans: BTreeMap<NodeId, ReservePlan>,
     pub seal_plans: BTreeMap<NodeId, BTreeMap<BindingKey, SealPlan>>,
     pub border_seals: BTreeMap<NodeId, BTreeMap<BindingKey, i64>>,
+    // Card 79: the desugared for's numeric control reads (the init
+    // decl's and the for$limit latch's bare bracket reads). The
+    // boundary filter rides the checker's boundary_reads family at
+    // the lowering — a boundary slot's unresolved elem slips past the
+    // numeric refusals the local twins die at compile ("'<' requires
+    // numeric operands"), so the control read lowers as the trap
+    // (die on absent) instead of the plain read that silently
+    // rendered Int(0) and ran zero iterations.
+    pub for_control_reads: BTreeSet<NodeId>,
     // Card 78: the loops whose exit seals withhold on the run lanes —
     // a closure body whose bound is not a literal. The border map is
     // already minted without them (it has no reserve-lane consumer);
