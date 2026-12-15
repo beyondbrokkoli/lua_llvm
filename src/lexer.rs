@@ -14,6 +14,25 @@ pub fn rejected_match_text(slice: &str, off: usize) -> String {
     }
 }
 
+// Card 76: the dot-needs-digits numerals normalize before from_str —
+// `.5` -> `0.5`, `5.` -> `5.0`, `1.e3` -> `1.0e3` (Rust's f64 grammar
+// wants a digit on at least one side of every dot). The slice always
+// carries exactly one dot: the regexes anchor it.
+fn dot_numeral_float(slice: &str) -> Option<f64> {
+    let dot = slice.find('.')?;
+    let after = &slice[dot + 1..];
+    let mut s = String::with_capacity(slice.len() + 2);
+    if dot == 0 {
+        s.push('0');
+    }
+    s.push_str(&slice[..=dot]);
+    if after.is_empty() || after.starts_with('e') || after.starts_with('E') {
+        s.push('0');
+    }
+    s.push_str(after);
+    s.parse().ok()
+}
+
 #[derive(Logos, Debug, PartialEq, Clone)]
 #[logos(skip(r"[ \t\n\r\f\v]+"))]
 #[logos(skip(r"(?s)--\[\[.*?\]\]"))]
@@ -117,6 +136,14 @@ pub enum Token<'a> {
     // [eE][+-]?digits tail into ONE Float literal (the S7 residual:
     // `1e18` used to split into Integer(1) + Identifier("e18")).
     #[regex(r"[0-9]+(\.[0-9]+)?[eE][+-]?[0-9]+", |lex| lex.slice().parse().ok())]
+    // Card 76: the dot-needs-digits forms — a leading dot (`.5`,
+    // `.5e-1`) and a trailing dot (`5.`, `1.e3`) lex as ONE Float
+    // literal. `\.[0-9]+` can never match where the next char is
+    // another dot, so `..` stays concat and spaced `1 ..5` is
+    // untouched; `1..5` now munches as two adjacent Float literals —
+    // the parser's syntax error, Lua's 'malformed number' class.
+    #[regex(r"\.[0-9]+([eE][+-]?[0-9]+)?", |lex| dot_numeral_float(lex.slice()))]
+    #[regex(r"[0-9]+\.([eE][+-]?[0-9]+)?", |lex| dot_numeral_float(lex.slice()))]
     Float(f64),
 
     #[regex(r#""[^"]*""#, |lex| {
