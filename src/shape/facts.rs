@@ -233,6 +233,14 @@ pub struct ShapeFacts {
     pub reserve_plans: BTreeMap<NodeId, ReservePlan>,
     pub seal_plans: BTreeMap<NodeId, BTreeMap<BindingKey, SealPlan>>,
     pub border_seals: BTreeMap<NodeId, BTreeMap<BindingKey, i64>>,
+    // Card 78: the loops whose exit seals withhold on the run lanes —
+    // a closure body whose bound is not a literal. The border map is
+    // already minted without them (it has no reserve-lane consumer);
+    // the span seal still mints (the reserve lane's stamp face and
+    // the span parks are untouched) and the LOWERER declines its
+    // emission under LenMode::Run for these loops — the drain answers
+    // the extent honestly instead of a call-variant stamp.
+    pub seal_withheld: BTreeSet<NodeId>,
     pub fill_proofs: BTreeMap<usize, FillProof>,
     pub site_names: BTreeMap<usize, String>,
     pub stored_ctor_parents: BTreeSet<usize>,

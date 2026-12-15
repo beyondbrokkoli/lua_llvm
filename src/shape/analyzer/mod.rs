@@ -311,6 +311,7 @@ struct LayoutFactsState {
     reserve_plans: BTreeMap<NodeId, super::facts::ReservePlan>,
     seal_plans: BTreeMap<NodeId, BTreeMap<BindingKey, super::facts::SealPlan>>,
     border_seals: BTreeMap<NodeId, BTreeMap<BindingKey, i64>>,
+    seal_withheld: BTreeSet<NodeId>,
     fill_proofs: BTreeMap<usize, super::facts::FillProof>,
     verdicts: Vec<LayoutVerdict>,
 }
@@ -612,6 +613,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
             reserve_plans: BTreeMap::new(),
             seal_plans: BTreeMap::new(),
             border_seals: BTreeMap::new(),
+            seal_withheld: BTreeSet::new(),
             verdicts: vec![LayoutVerdict::Growing; n],
         },
         ctor_lines: ctx.ctor_lines.clone(),
@@ -1112,6 +1114,7 @@ impl Recorded {
             reserve_plans: self.layout.reserve_plans,
             seal_plans: self.layout.seal_plans,
             border_seals: self.layout.border_seals,
+            seal_withheld: self.layout.seal_withheld,
             fill_proofs: std::mem::take(&mut self.layout.fill_proofs),
             site_names: self.chk.site_names,
             stored_ctor_parents: self.own.stored_ctor_parents,

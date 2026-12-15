@@ -789,6 +789,15 @@ impl<'a> IrLowerer<'a> {
                 if let (Some((_, plan)), Some(b_reg), Some(entry_reg)) =
                     (&plan, conv_bound_reg, guard_entry_reg)
                     && let Some(seals) = self.shape.seal_plans.get(&stmt.id())
+                    // Card 78: the withheld loops (a closure body with
+                    // a non-literal bound) mint no span stamp on the
+                    // run lanes — the stamp rides the call-variant
+                    // guard value and would regress the extent across
+                    // calls. The reserve lane keeps its stamps (the
+                    // catalogued reserve-stamp face and the span
+                    // parks are untouched).
+                    && !(self.surface.len_mode() == LenMode::Run
+                        && self.shape.seal_withheld.contains(&stmt.id()))
                 {
                     let final_reg = int_of(self.read_var_key(&plan.guard_key).reg)?;
                     for (base, sp) in seals {

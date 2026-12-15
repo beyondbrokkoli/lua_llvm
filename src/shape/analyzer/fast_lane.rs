@@ -221,6 +221,17 @@ struct LaneSink<'a> {
     clean_loops: BTreeSet<NodeId>,
     bound_moves: BTreeSet<NodeId>,
     bound_pending: BTreeMap<NodeId, String>,
+    // Card 78: the re-entry gate. `fn_depth` counts enclosing function
+    // bodies (the root chunk is 0); `seal_withheld` records the loops
+    // whose exit seals must not mint — a closure body whose bound is
+    // not a literal. The exit seals (the span stamp and the border
+    // stamp) write the guard variable's runtime value; a call-variant
+    // guard regresses the extent across calls (the D-A defect: two
+    // calls of one factory closure, the second with a smaller bound,
+    // re-stamped `#` DOWN). Top-level loops run once; a literal bound
+    // cannot differ between calls; both keep their seals.
+    fn_depth: u32,
+    seal_withheld: BTreeSet<NodeId>,
 }
 
 #[derive(Default)]
@@ -337,6 +348,8 @@ impl Analyzer {
             clean_loops,
             bound_moves: BTreeSet::new(),
             bound_pending: BTreeMap::new(),
+            fn_depth: 0,
+            seal_withheld: BTreeSet::new(),
         };
         scan_stmts(stmts, &mut Vec::new(), &mut ConstEnv::new(), &mut sink, 0);
         let pending = std::mem::take(&mut sink.bound_pending);
@@ -486,16 +499,23 @@ impl Analyzer {
                     sink.fill_proofs
                         .insert(*s, crate::shape::FillProof { prefix_run: true });
                 }
-                sink.border_seals.entry(*loop_id).or_default().insert(
-                    rec.base_key
-                        .clone()
-                        .expect("a proof-carrying claim minted — its base key is recorded"),
-                    border_k,
-                );
+                // Card 78: the withheld loops keep the fill proofs
+                // (store-side coverage only grows across re-entry) but
+                // mint no border stamp — the stamp is the regressing
+                // face.
+                if !sink.seal_withheld.contains(loop_id) {
+                    sink.border_seals.entry(*loop_id).or_default().insert(
+                        rec.base_key
+                            .clone()
+                            .expect("a proof-carrying claim minted — its base key is recorded"),
+                        border_k,
+                    );
+                }
             }
         }
         self.layout.fill_proofs = sink.fill_proofs;
         self.layout.border_seals = sink.border_seals;
+        self.layout.seal_withheld = sink.seal_withheld;
         for (loop_id, max_k) in key_offsets {
             if let Some(plan) = self.layout.reserve_plans.get_mut(&loop_id) {
                 plan.key_offset = max_k;
@@ -934,6 +954,14 @@ fn scan_stmt(
                     sets.guard.name
                 );
                 guard_key = Some(sets.guard.clone());
+                // Card 78: a planned loop inside a function body whose
+                // bound is not a literal — the guard's value is
+                // call-variant, so the exit seals' stamps (the guard
+                // value + a constant) regress the extent across calls.
+                // Both stamps withhold; the drain answers honestly.
+                if sink.fn_depth > 0 && !matches!(bound, Some(BoundId::Lit(_))) {
+                    sink.seal_withheld.insert(stmt.id());
+                }
                 let entry_ec = env
                     .get(guard)
                     .filter(|c| c.epoch > outer_pushed_at)
@@ -1270,12 +1298,14 @@ fn scan_expr(expr: &Expr, sink: &mut LaneSink, frames: &[LaneFrame], cond: u32) 
             let saved_loops = std::mem::take(&mut sink.active_loops);
             let saved_starts = std::mem::take(&mut sink.loop_starts);
             sink.loop_depth = 0;
+            sink.fn_depth += 1;
             let mut fresh = Vec::new();
             let mut env = ConstEnv::new();
             for p in params {
                 env.declare(p, None, None);
             }
             scan_stmts(body, &mut fresh, &mut env, sink, cond);
+            sink.fn_depth -= 1;
             sink.loop_depth = saved_depth;
             sink.active_loops = saved_loops;
             sink.loop_starts = saved_starts;
