@@ -113,6 +113,10 @@ pub enum Token<'a> {
     Integer(i64),
 
     #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().parse().ok())]
+    // Card 75: the exponent form — an int or frac mantissa rides one
+    // [eE][+-]?digits tail into ONE Float literal (the S7 residual:
+    // `1e18` used to split into Integer(1) + Identifier("e18")).
+    #[regex(r"[0-9]+(\.[0-9]+)?[eE][+-]?[0-9]+", |lex| lex.slice().parse().ok())]
     Float(f64),
 
     #[regex(r#""[^"]*""#, |lex| {
