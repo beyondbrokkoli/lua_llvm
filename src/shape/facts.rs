@@ -4,6 +4,9 @@
 // parse and module desugar, then its nested requires, then its splice
 // glue); comparing ids for program order is forbidden — program order is
 // the CFG's, not the counter's. (The minter: `Mint` in `src/ast.rs`.)
+//
+// the ownership pass's facts are typed-index keyed (`own.rs`); no new
+// bare-usize fact family may be added to `ShapeFacts`.
 use super::core::LayoutVerdict;
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
@@ -165,7 +168,7 @@ pub enum BuiltinVerb {
     ToNumber,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum KeyLane {
     Int,
     Str,
@@ -178,10 +181,25 @@ pub enum NilKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InstanceId(pub u32);
+pub struct InstanceId(u32);
 
 impl InstanceId {
     pub const ROOT: InstanceId = InstanceId(0);
+
+    /// The instance's raw number — for census and debug messages.
+    /// Reading is legal anywhere; construction is `mint_next`'s alone
+    /// (and this module's `ROOT`), so no module outside this one can
+    /// forge an `InstanceId` from a bare integer.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Mints the next instance from the checker walk's counter —
+    /// fails loud on overflow. The first mint is 1; `ROOT` is 0.
+    pub(crate) fn mint_next(counter: &mut u32) -> InstanceId {
+        *counter = counter.checked_add(1).expect("InstanceId overflow");
+        InstanceId(*counter)
+    }
 }
 
 #[derive(Clone, Debug)]

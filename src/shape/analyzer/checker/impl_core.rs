@@ -365,8 +365,7 @@ impl Checker {
     }
 
     pub(super) fn mint_instance(&mut self) -> InstanceId {
-        self.instance_next += 1;
-        InstanceId(self.instance_next)
+        InstanceId::mint_next(&mut self.instance_next)
     }
 
     pub(crate) fn finish(&mut self, lat: &mut UnknownStore) {

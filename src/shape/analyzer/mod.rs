@@ -28,6 +28,7 @@ mod infer;
 mod lattice;
 mod nil;
 mod omni;
+pub mod own;
 mod pins;
 mod rebind;
 mod rows;
@@ -262,7 +263,7 @@ struct OwnershipState {
     arm_root_exit_frees: Vec<super::facts::ArmFreeEntry>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct BindingKey {
     pub depth: usize,
     pub name: Arc<str>,

@@ -937,11 +937,11 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
             let head = match (rec.call, rec.fn_node) {
                 (Some(call), Some(f)) => format!(
                     "  instance #{} call @line {} fn @line {}",
-                    id.0,
+                    id.raw(),
                     line_of(call),
                     line_of(f),
                 ),
-                _ => format!("  instance #{} (root extent)", id.0),
+                _ => format!("  instance #{} (root extent)", id.raw()),
             };
             let tail = rec
                 .ret
@@ -952,7 +952,7 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
             for (call, kids) in &rec.children {
                 let list = kids
                     .iter()
-                    .map(|k| format!("#{}", k.0))
+                    .map(|k| format!("#{}", k.raw()))
                     .collect::<Vec<_>>()
                     .join(" ");
                 emitf(format!("    child call @line {} -> {list}", line_of(*call)));
@@ -1031,7 +1031,7 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
             emitf(format!(
                 "  stmt @line {} #{} {name} {}",
                 line_of(*stmt),
-                inst.0,
+                inst.raw(),
                 render_ty(&resolve_ty(facts, ty), &line_of),
             ));
         }
