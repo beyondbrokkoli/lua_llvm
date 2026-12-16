@@ -19,6 +19,12 @@ Modes:
   --dump-shape    walk and print the shape facts: one site per line with
                   its element type and layout verdict, plus the
                   ownership, ghost, fn-face, and checker fact families.
+  --dump-own      run the ownership builder (Card O1) and print its
+                  typed verdicts: per instance, the capture
+                  classifications, the summary's param and upvalue
+                  effects, the exit states and points-to — every key
+                  source-anchored (@line, bind(name, depth, gen),
+                  ctor@line), never a raw id.
   --dump-ir       lower and print the IR program: one instruction per
                   line as `<family> <operands>`, registers raw as `%vN`
                   and blocks as `bN`. The dump prints what an
@@ -81,15 +87,17 @@ pub enum DumpKind {
     Tokens,
     Ast,
     Shape,
+    Own,
     Ir,
     Llvm,
 }
 
 impl DumpKind {
-    pub const ALL: [DumpKind; 5] = [
+    pub const ALL: [DumpKind; 6] = [
         DumpKind::Tokens,
         DumpKind::Ast,
         DumpKind::Shape,
+        DumpKind::Own,
         DumpKind::Ir,
         DumpKind::Llvm,
     ];
@@ -99,6 +107,7 @@ impl DumpKind {
             DumpKind::Tokens => "--dump-tokens",
             DumpKind::Ast => "--dump-ast",
             DumpKind::Shape => "--dump-shape",
+            DumpKind::Own => "--dump-own",
             DumpKind::Ir => "--dump-ir",
             DumpKind::Llvm => "--dump-llvm",
         }

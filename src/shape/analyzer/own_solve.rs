@@ -1,0 +1,1447 @@
+// Card O1: the ownership solver — the abstract domain, the statement
+// transfer functions, and the two passes (the forward dataflow over
+// `rpo()`, the backward borrower liveness) that Gemini's ruling
+// (Q-2/Q-3/Q-6) placed on top of N3's arenas and N4's CFG.
+//
+// The domain is the ruled Hybrid v1.5: `PointState = Bottom |
+// Reachable(EnvState)` — the phantom `ArmExit`s a diverted arm leaves
+// behind stay `Bottom` and never contribute to a join — with a finite
+// enum lattice per cell (`OwnState` × points-to) and per slot
+// (`SlotVal`). Every join is monotone toward the top; every transfer
+// is a monotone function of its input state; the per-instance
+// fixpoint therefore converges to the unique least fixpoint
+// regardless of visit order (Knaster–Tarski), and the visit order
+// itself is deterministic (`rpo()` — the CFG's own program order; no
+// `NodeId` is ever compared for order, the determinism law's line).
+//
+// Scope discipline mirrors `own_cfg`: the solver walks ONLY the
+// instance's own body statements — a nested `Expr::Function` is
+// another instance's territory (treated as a creation site: the
+// captured cells' snapshot is what crosses the instance boundary).
+//
+// The evaluator threads one mutable `EnvState` through Lua's
+// evaluation order inside a statement (Q-3a: statement-level
+// `Before → After` points, expression transfer inside the transfer —
+// left-to-right values before bindings, `And`/`Or` fork-and-join on
+// cloned states, bottom-up call arguments). Allocations are
+// compilation-global (`AllocId` wraps the site index), so a caller's
+// slot knowledge flows into a callee's entry and a callee's summary
+// flows back — the p5/f1 corridor.
+//
+// The solver never interns and never panics on an evidence miss: the
+// driver pre-interns the body's binding cells and pre-joins the
+// per-instance evidence into one view, and every lookup miss degrades
+// to a conservative no-op (a scalar value, an unknown callee, an
+// untracked allocation) — O1's verdicts are dead transport, and the
+// lowerer's decisions stay the legacy machinery's until O2 lights the
+// reconcile.
+
+use super::BindingKey;
+use super::own::{AllocId, CellId, CellKey, OwnArena, PointId, PointKey, SlotLane};
+use super::own_cfg::OwnCfg;
+use crate::ast::{BinOp, CtorKey, Expr, NodeId, Stmt, UnOp};
+use crate::shape::facts::InstanceId;
+use crate::shape::helpers::const_key_value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// the domain
+// ---------------------------------------------------------------------------
+
+/// The per-point lattice: `Bottom` (unreachable — a diverted arm's
+/// phantom exit) or a reachable environment state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointState {
+    Bottom,
+    Reachable(EnvState),
+}
+
+/// One reachable program point's abstract environment: the tracked
+/// cells, the tracked slots, and the allocations the OUTSIDE world
+/// (a caller's live borrowers, a creator's) already borrows — the
+/// fact a callee needs to tell a fresh row from a borrowed one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvState {
+    pub cells: BTreeMap<CellId, CellVal>,
+    pub slots: BTreeMap<(AllocId, SlotLane), SlotVal>,
+    pub externally_borrowed: BTreeSet<AllocId>,
+}
+
+/// A cell's abstract value: the ownership state plus the rows the
+/// cell's value points to. (The transport's `CellClass` is derived at
+/// the capture boundary from the snapshot's own state — the class
+/// never steers a transfer in v1.5, so it is not a lattice dimension
+/// here.)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CellVal {
+    pub own: OwnState,
+    pub allocs: BTreeSet<AllocId>,
+}
+
+/// A slot's abstract content: the rows housed at `(alloc, lane)` and
+/// the points that stored through the slot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SlotVal {
+    pub allocs: BTreeSet<AllocId>,
+    pub displaced_by: BTreeSet<PointId>,
+}
+
+/// The ownership state of a cell or an expression value. The ruled
+/// v1.5 lattice: `Uninit` at the bottom, the middle states
+/// incomparable, `MaybeMoved` the top — so `Owned ⊔ Borrowed(_)`,
+/// `Owned ⊔ Moved` and every other distinct-pair join land on
+/// `MaybeMoved`, while two borrows join their sources.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OwnState {
+    #[default]
+    Uninit,
+    Owned,
+    Borrowed(BTreeSet<BorrowSource>),
+    Moved,
+    MaybeMoved,
+}
+
+impl OwnState {
+    /// The lattice's bottom — a cell with no value yet.
+    pub fn uninit() -> OwnState {
+        OwnState::Uninit
+    }
+
+    /// The lattice's join — monotone, associative, commutative.
+    pub fn join(a: &OwnState, b: &OwnState) -> OwnState {
+        match (a, b) {
+            (OwnState::Uninit, x) => x.clone(),
+            (x, OwnState::Uninit) => x.clone(),
+            (OwnState::MaybeMoved, _) | (_, OwnState::MaybeMoved) => OwnState::MaybeMoved,
+            (OwnState::Moved, _) | (_, OwnState::Moved) => OwnState::MaybeMoved,
+            (OwnState::Owned, OwnState::Owned) => OwnState::Owned,
+            (OwnState::Borrowed(s1), OwnState::Borrowed(s2)) => {
+                let mut joined = s1.clone();
+                joined.extend(s2.iter().cloned());
+                OwnState::Borrowed(joined)
+            }
+            // Distinct incomparable middles: the top.
+            (OwnState::Owned, OwnState::Borrowed(_)) | (OwnState::Borrowed(_), OwnState::Owned) => {
+                OwnState::MaybeMoved
+            }
+        }
+    }
+
+    /// Is a read through this state a use-after-move? (The O2 card's
+    /// refusal trigger; recorded here as the state's own question.)
+    pub fn is_use_after_move(&self) -> bool {
+        matches!(self, OwnState::Moved | OwnState::MaybeMoved)
+    }
+}
+
+/// Why a borrow holds: which slot, which creator's upvalue, which
+/// parameter boundary.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BorrowSource {
+    Slot {
+        alloc: AllocId,
+        lane: SlotLane,
+    },
+    Upval {
+        creator: InstanceId,
+        key: BindingKey,
+    },
+    Param(usize),
+}
+
+/// An expression's abstract value inside one statement's transfer:
+/// ephemeral by design (Q-3a) — only a binding makes it a cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExprVal {
+    pub own: OwnState,
+    pub allocs: BTreeSet<AllocId>,
+    pub source_cell: Option<CellId>,
+}
+
+impl ExprVal {
+    pub fn scalar() -> ExprVal {
+        ExprVal {
+            own: OwnState::Uninit,
+            allocs: BTreeSet::new(),
+            source_cell: None,
+        }
+    }
+
+    fn join(a: &ExprVal, b: &ExprVal) -> ExprVal {
+        let mut allocs = a.allocs.clone();
+        allocs.extend(b.allocs.iter().copied());
+        ExprVal {
+            own: OwnState::join(&a.own, &b.own),
+            allocs,
+            source_cell: if a.source_cell == b.source_cell {
+                a.source_cell
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// The seed a closure instance's entry carries for one captured
+/// cell: the creator-side cell's value at the creation point, the
+/// slots of the rows it points to, and the allocations the
+/// creator's other cells already borrow.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpvalSeed {
+    pub val: CellVal,
+    pub slots: BTreeMap<(AllocId, SlotLane), SlotVal>,
+    pub borrowed: BTreeSet<AllocId>,
+}
+
+impl UpvalSeed {
+    /// The monotone join — a re-solve grows seeds, never shrinks them.
+    pub fn join(&mut self, other: &UpvalSeed) {
+        self.val.own = OwnState::join(&self.val.own, &other.val.own);
+        self.val.allocs.extend(other.val.allocs.iter().copied());
+        for (k, v) in &other.slots {
+            let slot = self.slots.entry(k.clone()).or_default();
+            slot.allocs.extend(v.allocs.iter().copied());
+            slot.displaced_by.extend(v.displaced_by.iter().copied());
+        }
+        self.borrowed.extend(other.borrowed.iter().copied());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// joins
+// ---------------------------------------------------------------------------
+
+impl CellVal {
+    fn join(&mut self, other: &CellVal) {
+        self.own = OwnState::join(&self.own, &other.own);
+        self.allocs.extend(other.allocs.iter().copied());
+    }
+}
+
+impl SlotVal {
+    fn join(&mut self, other: &SlotVal) {
+        self.allocs.extend(other.allocs.iter().copied());
+        self.displaced_by.extend(other.displaced_by.iter().copied());
+    }
+}
+
+impl EnvState {
+    /// The environment join: per-key union for both maps, `∪` for the
+    /// borrowed set. A key missing on one side takes the other side's
+    /// value (the binding does not exist on that path — its facts
+    /// cannot be contradicted there).
+    pub fn join(&mut self, other: &EnvState) {
+        for (id, v) in &other.cells {
+            let cell = self.cells.entry(*id).or_default();
+            cell.join(v);
+        }
+        for (k, v) in &other.slots {
+            let slot = self.slots.entry(k.clone()).or_default();
+            slot.join(v);
+        }
+        self.externally_borrowed
+            .extend(other.externally_borrowed.iter().copied());
+    }
+
+    pub fn joined(a: &EnvState, b: &EnvState) -> EnvState {
+        let mut out = a.clone();
+        out.join(b);
+        out
+    }
+}
+
+impl PointState {
+    /// The per-point join: `Bottom ⊔ x = x` — an unreachable
+    /// predecessor contributes nothing (Finding 2's phantom exits).
+    pub fn join(a: &PointState, b: &PointState) -> PointState {
+        match (a, b) {
+            (PointState::Bottom, x) => x.clone(),
+            (x, PointState::Bottom) => x.clone(),
+            (PointState::Reachable(x), PointState::Reachable(y)) => {
+                PointState::Reachable(EnvState::joined(x, y))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the effects the solve derives
+// ---------------------------------------------------------------------------
+
+/// The summary's per-parameter effect: the rows the body moved out of
+/// the parameter and the stores through it that displaced content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParamEffect {
+    pub moved: BTreeSet<MovedEffect>,
+    pub displaced: BTreeSet<DisplaceSite>,
+}
+
+impl ParamEffect {
+    /// The monotone join across re-solves.
+    pub fn join(&mut self, other: &ParamEffect) {
+        self.moved.extend(other.moved.iter().cloned());
+        self.displaced.extend(other.displaced.iter().cloned());
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.moved.is_empty() && self.displaced.is_empty()
+    }
+}
+
+/// Where a moved row went: into which parameter's allocation, at
+/// which lane.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MovedEffect {
+    pub into_param: Option<usize>,
+    pub into_lane: Option<SlotLane>,
+}
+
+/// One store's displacement record: the store, its lane, what it
+/// displaced, what replaced it, and the flags the conditional
+/// rulings read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DisplaceSite {
+    pub stmt: NodeId,
+    pub lane: SlotLane,
+    pub displaced_allocs: BTreeSet<AllocId>,
+    pub stored_allocs: BTreeSet<AllocId>,
+    pub strong: bool,
+    pub includes_fresh_unborrowed: bool,
+    pub is_conditional: bool,
+}
+
+/// What a callee returns, as the caller reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RetEffect {
+    #[default]
+    NonTable,
+    Fresh(BTreeSet<AllocId>),
+    AliasOfParam(usize),
+    AliasOfUpval(BindingKey),
+    BorrowOfParamSlot {
+        param: usize,
+        lane: SlotLane,
+    },
+    Unknown,
+}
+
+impl RetEffect {
+    /// The join over a body's returns (and over re-solves).
+    pub fn join(a: &RetEffect, b: &RetEffect) -> RetEffect {
+        use RetEffect::*;
+        match (a, b) {
+            (NonTable, x) => x.clone(),
+            (x, NonTable) => x.clone(),
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Fresh(a), Fresh(b)) => {
+                let mut set = a.clone();
+                set.extend(b.iter().copied());
+                Fresh(set)
+            }
+            (AliasOfParam(p), AliasOfParam(q)) if p == q => AliasOfParam(*p),
+            (AliasOfUpval(k), AliasOfUpval(m)) if k == m => AliasOfUpval(k.clone()),
+            (BorrowOfParamSlot { param: p, lane: l }, BorrowOfParamSlot { param: q, lane: m })
+                if p == q && l == m =>
+            {
+                BorrowOfParamSlot {
+                    param: *p,
+                    lane: l.clone(),
+                }
+            }
+            _ => Unknown,
+        }
+    }
+}
+
+/// One instance's summary: what a caller needs to apply the callee's
+/// effects at the call site.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstanceSummary {
+    pub param_effects: Vec<ParamEffect>,
+    pub upval_effects: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+    pub ret: RetEffect,
+}
+
+impl InstanceSummary {
+    /// The monotone join across re-solves.
+    pub fn join(&mut self, other: &InstanceSummary) {
+        for (i, effect) in other.param_effects.iter().enumerate() {
+            if let Some(mine) = self.param_effects.get_mut(i) {
+                mine.join(effect);
+            } else {
+                self.param_effects.push(effect.clone());
+            }
+        }
+        for (key, sites) in &other.upval_effects {
+            self.upval_effects
+                .entry(key.clone())
+                .or_default()
+                .extend(sites.iter().cloned());
+        }
+        self.ret = RetEffect::join(&self.ret, &other.ret);
+    }
+}
+
+/// What the caller must know to apply one call: the joined effects
+/// over the call's callee instances, plus the resolved allocations
+/// the return value points to (the driver resolves them from the
+/// seeds it holds).
+#[derive(Debug, Clone)]
+pub struct CallEffects {
+    pub param_effects: Vec<ParamEffect>,
+    pub ret: RetEffect,
+    pub ret_allocs: BTreeSet<AllocId>,
+    /// Upvalue cells the callee displaced. The solver applies the
+    /// keys it owns itself; the rest ride back to the driver, which
+    /// routes them into the creator's next solve.
+    pub upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+}
+
+/// The driver's oracle: solving one call demand-driven. Implemented
+/// by `own_build` (it owns the universe, the pending entries and the
+/// round loop; its mutable state is `RefCell`d so the whole solve
+/// shares one borrow); the solver only knows the interface.
+pub trait CalleeOracle {
+    /// The call's joined effects. `args` are the evaluated argument
+    /// values in order; `state` is the caller's state at the call
+    /// (the oracle reads the slots the args' allocations carry so the
+    /// callee's entry sees the caller's housing).
+    fn effects_for(&self, call_id: NodeId, args: &[ExprVal], state: &EnvState) -> CallEffects;
+}
+
+/// One instance's solve. Everything is borrowed or precomputed — the
+/// solve itself never interns (the fixpoint-hygiene line: ids and
+/// edges are frozen at construction) and never panics on an evidence
+/// miss.
+pub struct Solver<'a> {
+    pub instance: InstanceId,
+    pub fn_node: Option<NodeId>,
+    pub body_depth: usize,
+    pub cfg: &'a OwnCfg,
+    pub arena: &'a OwnArena,
+    pub stmts: BTreeMap<NodeId, &'a Stmt>,
+    pub param_keys: Vec<BindingKey>,
+    pub param_cells: BTreeMap<CellId, usize>,
+    pub owned_keys: BTreeSet<BindingKey>,
+    pub creation_captures: &'a BTreeMap<NodeId, BTreeMap<String, BindingKey>>,
+    pub summary_allocs: BTreeSet<AllocId>,
+    pub local_allocs: BTreeSet<AllocId>,
+    pub conditional: BTreeSet<NodeId>,
+    pub ref_keys: &'a BTreeMap<NodeId, BindingKey>,
+    pub bind_keys: &'a BTreeMap<(NodeId, String), BindingKey>,
+    pub sites: &'a BTreeMap<NodeId, usize>,
+    pub origins: &'a BTreeMap<NodeId, NodeId>,
+    pub ctor_lines: &'a [usize],
+    pub index_key_lanes: &'a BTreeMap<NodeId, crate::shape::facts::KeyLane>,
+    pub index_base: i64,
+}
+
+/// The solve's mutable accumulators — the effects that outlive one
+/// statement's transfer. Every field absorbs a re-derivation
+/// monotonically (sets re-insert idempotently; the ret joins), so
+/// one accumulator survives the whole fixpoint.
+#[derive(Debug)]
+struct Acc {
+    ret: RetEffect,
+    param_effects: BTreeMap<usize, ParamEffect>,
+    upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+    foreign_upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+    snapshots: BTreeMap<NodeId, BTreeMap<BindingKey, UpvalSeed>>,
+}
+
+impl Default for Acc {
+    fn default() -> Self {
+        Acc {
+            ret: RetEffect::NonTable,
+            param_effects: BTreeMap::new(),
+            upval_displaced: BTreeMap::new(),
+            foreign_upval_displaced: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+        }
+    }
+}
+
+/// One store's operands, bundled so the transfer reads as the
+/// statement's shape: the statement and its point, the evaluated
+/// base, the resolved lane, the evaluated value.
+struct StoreInput<'v> {
+    stmt: NodeId,
+    point: PointId,
+    obj_val: &'v ExprVal,
+    lane: SlotLane,
+    val: &'v ExprVal,
+}
+
+/// The per-instance solve output: everything the driver needs to
+/// assemble `OwnFacts`, route summaries, and (from O2 on) reconcile
+/// the legacy sweep.
+#[derive(Debug, Default)]
+pub struct SolveOutput {
+    /// The joined state at the instance's exit (`None` — the exit is
+    /// unreachable: every path loops forever).
+    pub exit_state: Option<EnvState>,
+    /// The summary the instance's body joins into.
+    pub summary: InstanceSummary,
+    /// Upvalue cells the body displaced whose keys this instance does
+    /// not own (the driver routes them to the creator's next solve).
+    pub foreign_upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+    /// The creation snapshots: per `Expr::Function` node, the
+    /// creator-side cell value + slots + external borrows per
+    /// captured key.
+    pub snapshots: BTreeMap<NodeId, BTreeMap<BindingKey, UpvalSeed>>,
+    /// Per binding key: the joined own state at the exit.
+    pub exit_states: BTreeMap<BindingKey, OwnState>,
+    /// Per binding key: the joined points-to at the exit.
+    pub exit_allocs: BTreeMap<BindingKey, BTreeSet<AllocId>>,
+    /// Pass B's borrower liveness per reachable point.
+    pub live: BTreeMap<PointId, BTreeSet<CellId>>,
+}
+
+impl<'a> Solver<'a> {
+    /// The forward fixpoint over `rpo()`, then the backward borrower
+    /// liveness, then the outcome assembly.
+    pub fn solve(&self, entry: &EnvState, oracle: &dyn CalleeOracle) -> SolveOutput {
+        let rpo: Vec<PointId> = self.cfg.rpo().to_vec();
+        let reachable: BTreeSet<usize> = rpo.iter().map(|p| p.raw() as usize).collect();
+        let entry_point = self.cfg.entry();
+        let exit_point = self.cfg.exit();
+
+        let mut out_state: Vec<PointState> = vec![PointState::Bottom; self.arena.point_count()];
+        out_state[entry_point.raw() as usize] = PointState::Reachable(entry.clone());
+
+        // --- Pass A: the forward dataflow (a worklist over rpo) ---
+        // One accumulator survives the whole fixpoint: every
+        // re-derivation joins monotonically (sets re-insert
+        // idempotently, the ret joins), so the converged effects are
+        // the fixpoint's own.
+        let mut acc = Acc::default();
+        let mut queued: BTreeSet<PointId> = rpo.iter().copied().collect();
+        while let Some(&point) = queued.iter().next() {
+            queued.remove(&point);
+            // The in-state: the join over the reachable predecessors'
+            // out-states; the entry's in-state is the seed itself (no
+            // edge ever targets the entry).
+            let in_state = if point == entry_point {
+                PointState::Reachable(entry.clone())
+            } else {
+                let mut joined = PointState::Bottom;
+                for pred in self.cfg.predecessors(point) {
+                    let pred_out = &out_state[pred.raw() as usize];
+                    joined = PointState::join(&joined, pred_out);
+                }
+                joined
+            };
+            let out = self.transfer(point, in_state, &mut acc, oracle);
+            if out_state[point.raw() as usize] != out {
+                out_state[point.raw() as usize] = out;
+                for succ in self.cfg.successors(point) {
+                    if reachable.contains(&(succ.raw() as usize)) {
+                        queued.insert(succ);
+                    }
+                }
+            }
+        }
+
+        // --- Pass B: the backward borrower liveness ---
+        let live = self.backward_liveness(&rpo);
+
+        // --- the outcome ---
+        self.assemble(exit_point, &out_state, live, acc)
+    }
+
+    /// One point's transfer. Identity for every point but the
+    /// statement heads: the statement work happens at
+    /// `Before(stmt)` (the linear statements' whole effect; the
+    /// branch/loop conditions on their way to `CondExit`).
+    fn transfer(
+        &self,
+        point: PointId,
+        in_state: PointState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) -> PointState {
+        let PointState::Reachable(mut state) = in_state else {
+            return PointState::Bottom;
+        };
+        if let PointKey::Before(id) = self.arena.point_key(point)
+            && let Some(stmt) = self.stmts.get(id)
+        {
+            match stmt {
+                // The branch/loop conditions ride the head's
+                // transfer; the dispatch itself is the `CondExit`
+                // identity.
+                Stmt::While { condition, .. } | Stmt::If { condition, .. } => {
+                    self.eval_expr(condition, &mut state, acc, oracle);
+                }
+                other => self.apply_stmt(other, point, &mut state, acc, oracle),
+            }
+        }
+        PointState::Reachable(state)
+    }
+
+    /// One statement's transfer, in Lua's evaluation order.
+    fn apply_stmt(
+        &self,
+        stmt: &Stmt,
+        point: PointId,
+        state: &mut EnvState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) {
+        match stmt {
+            Stmt::LocalDecl {
+                names, exprs, id, ..
+            } => {
+                // The values evaluate left-to-right BEFORE the
+                // bindings (Q-3a; the desugared tuple's order already
+                // rides the `Do` chain).
+                let mut vals = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    vals.push(self.eval_expr(e, state, acc, oracle));
+                }
+                for (name, val) in names.iter().zip(vals) {
+                    let Some(key) = self.bind_keys.get(&(*id, name.clone())) else {
+                        continue;
+                    };
+                    let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone())) else {
+                        continue;
+                    };
+                    if let OwnState::Owned = val.own
+                        && let Some(src) = val.source_cell
+                    {
+                        self.move_source(src, state, acc);
+                    }
+                    state.cells.insert(
+                        cell,
+                        CellVal {
+                            own: val.own,
+                            allocs: val.allocs.clone(),
+                        },
+                    );
+                }
+            }
+            Stmt::Assignment { name, expr, id, .. } => {
+                let val = self.eval_expr(expr, state, acc, oracle);
+                if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
+                    && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
+                {
+                    // The rebind kills the old value's ownership (the
+                    // legacy sweep owns its free until O2 reconciles).
+                    if let OwnState::Owned = val.own
+                        && let Some(src) = val.source_cell
+                    {
+                        self.move_source(src, state, acc);
+                    }
+                    state.cells.insert(
+                        cell,
+                        CellVal {
+                            own: val.own,
+                            allocs: val.allocs.clone(),
+                        },
+                    );
+                }
+            }
+            Stmt::IndexAssign {
+                obj,
+                key,
+                value,
+                id,
+                ..
+            } => {
+                // Lua's order: the base, the key, the value.
+                let obj_val = self.eval_expr(obj, state, acc, oracle);
+                let lane = self.eval_store_lane(key, state, acc, oracle);
+                let val = self.eval_expr(value, state, acc, oracle);
+                let input = StoreInput {
+                    stmt: *id,
+                    point,
+                    obj_val: &obj_val,
+                    lane,
+                    val: &val,
+                };
+                self.apply_store(input, state, acc);
+            }
+            Stmt::Print { exprs, .. } => {
+                for e in exprs {
+                    self.eval_expr(e, state, acc, oracle);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.eval_expr(expr, state, acc, oracle);
+            }
+            Stmt::Return { value, .. } => {
+                let val = match value {
+                    Some(e) => self.eval_expr(e, state, acc, oracle),
+                    None => ExprVal::scalar(),
+                };
+                let effect = self.derive_ret(&val, state);
+                acc.ret = RetEffect::join(&acc.ret, &effect);
+            }
+            // The diversions and blocks ride the CFG's edges; their
+            // bodies are separate statements with their own points.
+            Stmt::Do { .. } | Stmt::While { .. } | Stmt::If { .. } | Stmt::Break { .. } => {}
+        }
+    }
+
+    /// The `obj[key] = value` transfer: the displaced set, the
+    /// strong/weak slot update, and the value's move.
+    fn apply_store(&self, input: StoreInput<'_>, state: &mut EnvState, acc: &mut Acc) {
+        let StoreInput {
+            stmt,
+            point,
+            obj_val,
+            lane,
+            val,
+        } = input;
+        // The displaced set: everything the store's may-aliasing
+        // slots currently hold.
+        let mut displaced: BTreeSet<AllocId> = BTreeSet::new();
+        for a in &obj_val.allocs {
+            let keys: Vec<(AllocId, SlotLane)> = state
+                .slots
+                .keys()
+                .filter(|(alloc, l)| alloc == a && l.may_alias(&lane))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(slot) = state.slots.get(&k) {
+                    displaced.extend(slot.allocs.iter().copied());
+                }
+            }
+        }
+        // Fresh vs borrowed: an allocation no tracked cell borrows
+        // and no outside world borrows is fresh-unborrowed.
+        let borrowed: BTreeSet<AllocId> = state
+            .cells
+            .values()
+            .flat_map(|c| c.allocs.iter().copied())
+            .chain(state.externally_borrowed.iter().copied())
+            .collect();
+        let includes_fresh_unborrowed = displaced.iter().any(|x| !borrowed.contains(x));
+
+        // Strong vs weak (Gemini's rule): a strong update replaces
+        // the slot only for a singleton non-summary allocation at a
+        // constant lane.
+        let strong = match (obj_val.allocs.len(), obj_val.allocs.iter().next()) {
+            (1, Some(a)) => !self.summary_allocs.contains(a) && !matches!(lane, SlotLane::Dyn(_)),
+            _ => false,
+        };
+        if strong {
+            let a = obj_val.allocs.iter().next().expect("singleton");
+            state.slots.insert(
+                (*a, lane.clone()),
+                SlotVal {
+                    allocs: val.allocs.clone(),
+                    displaced_by: BTreeSet::from([point]),
+                },
+            );
+        } else {
+            for a in &obj_val.allocs {
+                let entry = state.slots.entry((*a, lane.clone())).or_default();
+                entry.allocs.extend(val.allocs.iter().copied());
+                entry.displaced_by.insert(point);
+                // The weak update also reaches every existing
+                // may-aliasing lane of the same allocation.
+                let keys: Vec<(AllocId, SlotLane)> = state
+                    .slots
+                    .keys()
+                    .filter(|(alloc, l)| *alloc == *a && l.may_alias(&lane) && *l != lane)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    let other = state.slots.entry(k).or_default();
+                    other.allocs.extend(val.allocs.iter().copied());
+                    other.displaced_by.insert(point);
+                }
+            }
+        }
+
+        // The value's move: housing an Owned row moves its source.
+        if let OwnState::Owned = val.own
+            && let Some(src) = val.source_cell
+        {
+            let param_index = self.param_cells.get(&src).copied();
+            self.move_source(src, state, acc);
+            // The param-move summary: the row moved into a slot.
+            if let Some(param) = param_index {
+                let into_param = obj_val
+                    .source_cell
+                    .and_then(|c| self.param_cells.get(&c).copied());
+                let into_lane = match &lane {
+                    SlotLane::Dyn(_) => None,
+                    const_lane => Some(const_lane.clone()),
+                };
+                acc.param_effects
+                    .entry(param)
+                    .or_default()
+                    .moved
+                    .insert(MovedEffect {
+                        into_param,
+                        into_lane,
+                    });
+            }
+        }
+
+        // The displacement records: cross-boundary only — a store
+        // through a parameter or through a captured alias.
+        if displaced.is_empty() {
+            return;
+        }
+        let site = DisplaceSite {
+            stmt,
+            lane: lane.clone(),
+            displaced_allocs: displaced.clone(),
+            stored_allocs: val.allocs.clone(),
+            strong,
+            includes_fresh_unborrowed,
+            is_conditional: self.conditional.contains(&stmt),
+        };
+        if let Some(src) = obj_val.source_cell
+            && let Some(param) = self.param_cells.get(&src)
+        {
+            acc.param_effects
+                .entry(*param)
+                .or_default()
+                .displaced
+                .insert(site.clone());
+        }
+        if let OwnState::Borrowed(sources) = &obj_val.own {
+            let mut keyed: BTreeMap<BindingKey, DisplaceSite> = BTreeMap::new();
+            for source in sources {
+                if let BorrowSource::Upval { key, .. } = source {
+                    keyed.entry(key.clone()).or_insert_with(|| site.clone());
+                }
+            }
+            for (key, s) in keyed {
+                if self.owned_keys.contains(&key) {
+                    acc.upval_displaced.entry(key).or_default().insert(s);
+                } else {
+                    acc.foreign_upval_displaced
+                        .entry(key)
+                        .or_default()
+                        .insert(s);
+                }
+            }
+        }
+    }
+
+    /// Moves a source cell's ownership away (the moved law's state
+    /// face): an `Owned` cell becomes `Moved`; a borrower stays a
+    /// borrower; an already-moved cell stays moved.
+    fn move_source(&self, src: CellId, state: &mut EnvState, _acc: &mut Acc) {
+        if let Some(cell) = state.cells.get_mut(&src)
+            && let OwnState::Owned = cell.own
+        {
+            cell.own = OwnState::Moved;
+        }
+    }
+
+    /// Evaluates an expression bottom-up in Lua's order, threading
+    /// the state's mutations (ctor entry moves, call effects) through
+    /// `state` and the derived effects through `acc`.
+    fn eval_expr(
+        &self,
+        expr: &Expr,
+        state: &mut EnvState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) -> ExprVal {
+        match expr {
+            Expr::Integer { .. }
+            | Expr::Float { .. }
+            | Expr::Boolean { .. }
+            | Expr::String { .. }
+            | Expr::Nil { .. }
+            | Expr::SysAllocCount { .. }
+            | Expr::SysExecCount { .. }
+            | Expr::FfiModule { .. }
+            | Expr::AsyncModule { .. } => ExprVal::scalar(),
+            Expr::Identifier { id, .. } => self.eval_identifier(*id, state),
+            Expr::TableCtor { entries, id, .. } => self.eval_ctor(entries, *id, state, acc, oracle),
+            Expr::Field { obj, name, .. } => {
+                let base = self.eval_expr(obj, state, acc, oracle);
+                self.eval_slot_read(base, SlotLane::ConstStr(Arc::from(name.as_str())), state)
+            }
+            Expr::Index { obj, key, .. } => {
+                let base = self.eval_expr(obj, state, acc, oracle);
+                let lane = self.eval_key_lane(key, state, acc, oracle);
+                self.eval_slot_read(base, lane, state)
+            }
+            Expr::UnaryOp { op, expr, .. } => match op {
+                // `#t` reads through the base; the value itself is a
+                // scalar (the length), not the row.
+                UnOp::Len => {
+                    self.eval_expr(expr, state, acc, oracle);
+                    ExprVal::scalar()
+                }
+                _ => {
+                    self.eval_expr(expr, state, acc, oracle);
+                    ExprVal::scalar()
+                }
+            },
+            Expr::BinaryOp {
+                op, left, right, ..
+            } => match op {
+                BinOp::And | BinOp::Or => {
+                    // The fork-and-join: the right operand evaluates
+                    // on a clone of the post-left state; the paths
+                    // join.
+                    let left = self.eval_expr(left, state, acc, oracle);
+                    let mut rhs_state = state.clone();
+                    let right = self.eval_expr(right, &mut rhs_state, acc, oracle);
+                    state.join(&rhs_state);
+                    ExprVal::join(&left, &right)
+                }
+                _ => {
+                    self.eval_expr(left, state, acc, oracle);
+                    self.eval_expr(right, state, acc, oracle);
+                    ExprVal::scalar()
+                }
+            },
+            Expr::Function { id, .. } => {
+                // The creation: snapshot the captured cells from THIS
+                // instance's state — this instance is the creator.
+                if let Some(captures) = self.creation_captures.get(id) {
+                    let borrowed_all: BTreeSet<AllocId> = state
+                        .cells
+                        .values()
+                        .flat_map(|c| c.allocs.iter().copied())
+                        .chain(state.externally_borrowed.iter().copied())
+                        .collect();
+                    let mut snap = BTreeMap::new();
+                    for key in captures.values() {
+                        let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone())) else {
+                            continue;
+                        };
+                        let val = state.cells.get(&cell).cloned().unwrap_or_default();
+                        let mut slots = BTreeMap::new();
+                        for a in &val.allocs {
+                            let keys: Vec<(AllocId, SlotLane)> = state
+                                .slots
+                                .keys()
+                                .filter(|(alloc, _)| alloc == a)
+                                .cloned()
+                                .collect();
+                            for k in keys {
+                                if let Some(slot) = state.slots.get(&k) {
+                                    slots.insert(k, slot.clone());
+                                }
+                            }
+                        }
+                        // The allocations the creator's OTHER cells
+                        // borrow: the callee must not mistake them
+                        // for fresh rows.
+                        let mut borrowed: BTreeSet<AllocId> = borrowed_all.clone();
+                        for x in &val.allocs {
+                            borrowed.remove(x);
+                        }
+                        snap.insert(
+                            key.clone(),
+                            UpvalSeed {
+                                val,
+                                slots,
+                                borrowed,
+                            },
+                        );
+                    }
+                    if !snap.is_empty() {
+                        let entry = acc.snapshots.entry(*id).or_default();
+                        for (key, seed) in snap {
+                            entry.entry(key).or_default().join(&seed);
+                        }
+                    }
+                }
+                ExprVal::scalar()
+            }
+            Expr::Call { callee, args, id } => {
+                self.eval_expr(callee, state, acc, oracle);
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.eval_expr(a, state, acc, oracle));
+                }
+                let effects = oracle.effects_for(*id, &arg_vals, state);
+                self.apply_call_effects(&effects, &arg_vals, state, acc);
+                ExprVal {
+                    own: match &effects.ret {
+                        RetEffect::Fresh(_) => OwnState::Owned,
+                        RetEffect::NonTable | RetEffect::Unknown => OwnState::Uninit,
+                        _ => OwnState::Borrowed(BTreeSet::new()),
+                    },
+                    allocs: effects.ret_allocs.clone(),
+                    source_cell: None,
+                }
+            }
+        }
+    }
+
+    /// A name read: a body binding resolves to its cell; a capture
+    /// resolves through the creator's snapshot — and never moves the
+    /// upvalue.
+    fn eval_identifier(&self, id: NodeId, state: &EnvState) -> ExprVal {
+        let Some(key) = self.ref_keys.get(&id) else {
+            return ExprVal::scalar();
+        };
+        let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone())) else {
+            return ExprVal::scalar();
+        };
+        if !self.owned_keys.contains(key) {
+            // A capture: the value rides the creator's snapshot (the
+            // driver seeds it into the entry), and the read is a
+            // borrow — the upvalue itself is never moved (Gemini's
+            // Identifier rule).
+            let val = state.cells.get(&cell).cloned().unwrap_or_default();
+            let mut sources = BTreeSet::new();
+            sources.insert(BorrowSource::Upval {
+                creator: self.instance,
+                key: key.clone(),
+            });
+            return ExprVal {
+                own: OwnState::Borrowed(sources),
+                allocs: val.allocs.clone(),
+                source_cell: None,
+            };
+        }
+        let val = state.cells.get(&cell).cloned().unwrap_or_default();
+        ExprVal {
+            own: val.own,
+            allocs: val.allocs.clone(),
+            source_cell: Some(cell),
+        }
+    }
+
+    /// A table constructor: one allocation, its entries evaluated
+    /// left-to-right (a table-valued entry moves its source and is
+    /// housed into the entry's lane), the ctor value `Owned`.
+    fn eval_ctor(
+        &self,
+        entries: &[(CtorKey, Expr)],
+        id: NodeId,
+        state: &mut EnvState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) -> ExprVal {
+        let Some(alloc) = self.ctor_alloc(id) else {
+            // An untracked ctor (no site fact): evaluate for the
+            // effects, yield a scalar — conservative, never wrong in
+            // the facts the legacy owns.
+            for (_, e) in entries {
+                self.eval_expr(e, state, acc, oracle);
+            }
+            return ExprVal::scalar();
+        };
+        for (key, e) in entries {
+            let val = self.eval_expr(e, state, acc, oracle);
+            let lane = match key {
+                CtorKey::Const { slot, .. } => SlotLane::ConstInt(*slot),
+                CtorKey::Str(n) => SlotLane::ConstStr(Arc::from(n.as_str())),
+                CtorKey::Expr(k) => match self.index_key_lanes.get(&k.id()) {
+                    Some(crate::shape::facts::KeyLane::Str) => {
+                        SlotLane::Dyn(crate::shape::facts::KeyLane::Str)
+                    }
+                    _ => SlotLane::Dyn(crate::shape::facts::KeyLane::Int),
+                },
+            };
+            if let OwnState::Owned = val.own
+                && let Some(src) = val.source_cell
+            {
+                self.move_source(src, state, acc);
+            }
+            if !val.allocs.is_empty() {
+                let entry = state.slots.entry((alloc, lane)).or_default();
+                entry.allocs.extend(val.allocs.iter().copied());
+            }
+        }
+        let mut allocs = BTreeSet::new();
+        allocs.insert(alloc);
+        ExprVal {
+            own: OwnState::Owned,
+            allocs,
+            source_cell: None,
+        }
+    }
+
+    /// A slot read through `base`: borrows whatever the may-aliasing
+    /// slots hold, plus the borrow sources naming them.
+    fn eval_slot_read(&self, base: ExprVal, lane: SlotLane, state: &EnvState) -> ExprVal {
+        let mut allocs = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        for a in &base.allocs {
+            sources.insert(BorrowSource::Slot {
+                alloc: *a,
+                lane: lane.clone(),
+            });
+            for ((alloc, l), slot) in &state.slots {
+                if *alloc == *a && l.may_alias(&lane) {
+                    allocs.extend(slot.allocs.iter().copied());
+                }
+            }
+        }
+        ExprVal {
+            own: OwnState::Borrowed(sources),
+            allocs,
+            source_cell: None,
+        }
+    }
+
+    fn eval_key_lane(
+        &self,
+        key: &Expr,
+        state: &mut EnvState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) -> SlotLane {
+        self.eval_expr(key, state, acc, oracle);
+        if let Expr::String { value, .. } = key {
+            return SlotLane::ConstStr(Arc::from(value.as_str()));
+        }
+        if let Some(v) = const_key_value(key, self.index_base) {
+            return SlotLane::ConstInt(v);
+        }
+        match self.index_key_lanes.get(&key.id()) {
+            Some(crate::shape::facts::KeyLane::Str) => {
+                SlotLane::Dyn(crate::shape::facts::KeyLane::Str)
+            }
+            _ => SlotLane::Dyn(crate::shape::facts::KeyLane::Int),
+        }
+    }
+
+    fn eval_store_lane(
+        &self,
+        key: &Expr,
+        state: &mut EnvState,
+        acc: &mut Acc,
+        oracle: &dyn CalleeOracle,
+    ) -> SlotLane {
+        self.eval_key_lane(key, state, acc, oracle)
+    }
+
+    /// The ctor's allocation — the Origin Separation Law's legal
+    /// expression-property lookup: the site of the ctor node itself,
+    /// else the site of its value origin (a desugar temp's
+    /// initializer). Bare `usize` site indexes never leave this
+    /// boundary.
+    fn ctor_alloc(&self, id: NodeId) -> Option<AllocId> {
+        let site = self.sites.get(&id).copied().or_else(|| {
+            let origin = self.origins.get(&id).copied()?;
+            self.sites.get(&origin).copied()
+        })?;
+        Some(AllocId::from_site(site))
+    }
+
+    /// Applies a call's joined effects to the caller's state.
+    fn apply_call_effects(
+        &self,
+        effects: &CallEffects,
+        arg_vals: &[ExprVal],
+        state: &mut EnvState,
+        acc: &mut Acc,
+    ) {
+        for (i, effect) in effects.param_effects.iter().enumerate() {
+            // A moved parameter: the caller's argument cell dies and
+            // the row lands in the receiving slot.
+            for moved in &effect.moved {
+                if let Some(arg) = arg_vals.get(i)
+                    && let Some(src) = arg.source_cell
+                {
+                    self.move_source(src, state, acc);
+                }
+                if let Some(into_param) = moved.into_param
+                    && let Some(receiver) = arg_vals.get(into_param)
+                {
+                    for a in &receiver.allocs {
+                        match &moved.into_lane {
+                            Some(lane) => {
+                                let slot = state.slots.entry((*a, lane.clone())).or_default();
+                                slot.allocs.extend(arg_vals[i].allocs.iter().copied());
+                            }
+                            None => {
+                                let keys: Vec<(AllocId, SlotLane)> = state
+                                    .slots
+                                    .keys()
+                                    .filter(|(alloc, _)| receiver.allocs.contains(alloc))
+                                    .cloned()
+                                    .collect();
+                                for k in keys {
+                                    let slot = state.slots.entry(k).or_default();
+                                    slot.allocs.extend(arg_vals[i].allocs.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A displaced parameter: O3's keep derivation reads the
+            // sites from the summary; the caller's own slot state
+            // already reflects its own stores.
+        }
+        // The upvalue displacements whose keys this instance owns
+        // apply right here; the rest ride back to the driver.
+        for (key, sites) in &effects.upval_displaced {
+            if self.owned_keys.contains(key) {
+                for site in sites {
+                    // The slot's new content replaces (strong) or
+                    // joins (weak) at this instance's own slots.
+                    let stored = site.stored_allocs.clone();
+                    let lane = site.lane.clone();
+                    // The displaced slots belong to the allocations
+                    // the captured cell points to — read them from
+                    // the cell the key names.
+                    if let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
+                        && let Some(val) = state.cells.get(&cell)
+                    {
+                        for a in val.allocs.clone() {
+                            if site.strong {
+                                state.slots.insert(
+                                    (a, lane.clone()),
+                                    SlotVal {
+                                        allocs: stored.clone(),
+                                        displaced_by: BTreeSet::new(),
+                                    },
+                                );
+                            } else {
+                                let slot = state.slots.entry((a, lane.clone())).or_default();
+                                slot.allocs.extend(stored.iter().copied());
+                            }
+                        }
+                    }
+                }
+            } else {
+                acc.foreign_upval_displaced
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(sites.iter().cloned());
+            }
+        }
+    }
+
+    /// The return statement's effect, from the value's expression
+    /// result.
+    fn derive_ret(&self, val: &ExprVal, state: &EnvState) -> RetEffect {
+        if val.allocs.is_empty() {
+            return RetEffect::NonTable;
+        }
+        if let Some(src) = val.source_cell
+            && let Some(param) = self.param_cells.get(&src)
+        {
+            return RetEffect::AliasOfParam(*param);
+        }
+        if let OwnState::Borrowed(sources) = &val.own {
+            for source in sources {
+                match source {
+                    BorrowSource::Upval { key, .. } => return RetEffect::AliasOfUpval(key.clone()),
+                    BorrowSource::Slot { alloc, lane } => {
+                        if let Some(param) = self.param_of_alloc(alloc, state) {
+                            return RetEffect::BorrowOfParamSlot {
+                                param,
+                                lane: lane.clone(),
+                            };
+                        }
+                    }
+                    BorrowSource::Param(_) => {}
+                }
+            }
+        }
+        // An alias of a parameter without the cell: the value's
+        // allocations are exactly one parameter's.
+        for (cell, param) in &self.param_cells {
+            if let Some(cval) = state.cells.get(cell)
+                && !cval.allocs.is_empty()
+                && cval.allocs == val.allocs
+            {
+                return RetEffect::AliasOfParam(*param);
+            }
+        }
+        if val.allocs.iter().all(|a| self.local_allocs.contains(a)) {
+            let fresh: BTreeSet<AllocId> = val.allocs.clone();
+            return RetEffect::Fresh(fresh);
+        }
+        RetEffect::Unknown
+    }
+
+    /// Which parameter's entry allocations name this allocation, if
+    /// any — read off the current state's parameter cells.
+    fn param_of_alloc(&self, alloc: &AllocId, state: &EnvState) -> Option<usize> {
+        self.param_cells.iter().find_map(|(cell, param)| {
+            let cval = state.cells.get(cell)?;
+            cval.allocs.contains(alloc).then_some(*param)
+        })
+    }
+
+    /// Pass B: the backward borrower liveness over the reachable
+    /// points — `live[p] = reads(p) ∪ captures(p) ∪ ⋃ live[succ(p)]`.
+    /// The captures ride the local component, so a cell captured
+    /// downstream of `p` is live at `p` (the closure may read it at
+    /// any future time).
+    fn backward_liveness(&self, rpo: &[PointId]) -> BTreeMap<PointId, BTreeSet<CellId>> {
+        let mut live: BTreeMap<PointId, BTreeSet<CellId>> = BTreeMap::new();
+        for (&node, stmt) in &self.stmts {
+            if let Some(point) = self.arena.point_id(&PointKey::Before(node)) {
+                let set = live.entry(point).or_default();
+                self.stmt_read_cells(stmt, set);
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for point in rpo.iter().rev() {
+                let mut joined = live.get(point).cloned().unwrap_or_default();
+                for succ in self.cfg.successors(*point) {
+                    if let Some(succ_live) = live.get(&succ) {
+                        joined.extend(succ_live.iter().copied());
+                    }
+                }
+                let entry = live.entry(*point).or_default();
+                if entry.len() != joined.len() || !entry.iter().eq(joined.iter()) {
+                    *entry = joined;
+                    changed = true;
+                }
+            }
+        }
+        live
+    }
+
+    /// The cells one statement reads: identifier references and the
+    /// capture escapes at creation sites (the closure may read its
+    /// captures at any future time).
+    fn stmt_read_cells(&self, stmt: &Stmt, out: &mut BTreeSet<CellId>) {
+        match stmt {
+            Stmt::LocalDecl { exprs, .. } => {
+                for e in exprs {
+                    self.expr_read_cells(e, out);
+                }
+            }
+            Stmt::Assignment { expr, .. } => self.expr_read_cells(expr, out),
+            Stmt::IndexAssign {
+                obj, key, value, ..
+            } => {
+                self.expr_read_cells(obj, out);
+                self.expr_read_cells(key, out);
+                self.expr_read_cells(value, out);
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                self.expr_read_cells(condition, out);
+                for s in body {
+                    self.stmt_read_cells(s, out);
+                }
+            }
+            Stmt::Do { body, .. } => {
+                for s in body {
+                    self.stmt_read_cells(s, out);
+                }
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.expr_read_cells(condition, out);
+                for s in then_body {
+                    self.stmt_read_cells(s, out);
+                }
+                for s in else_body {
+                    self.stmt_read_cells(s, out);
+                }
+            }
+            Stmt::Print { exprs, .. } => {
+                for e in exprs {
+                    self.expr_read_cells(e, out);
+                }
+            }
+            Stmt::Expr { expr, .. } => self.expr_read_cells(expr, out),
+            Stmt::Return { value, .. } => {
+                if let Some(e) = value {
+                    self.expr_read_cells(e, out);
+                }
+            }
+            Stmt::Break { .. } => {}
+        }
+    }
+
+    fn expr_read_cells(&self, expr: &Expr, out: &mut BTreeSet<CellId>) {
+        match expr {
+            Expr::Identifier { id, .. } => {
+                if let Some(key) = self.ref_keys.get(id)
+                    && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
+                {
+                    out.insert(cell);
+                }
+            }
+            Expr::Function { id, .. } => {
+                if let Some(captures) = self.creation_captures.get(id) {
+                    for key in captures.values() {
+                        if let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone())) {
+                            out.insert(cell);
+                        }
+                    }
+                }
+            }
+            Expr::TableCtor { entries, .. } => {
+                for (_, e) in entries {
+                    self.expr_read_cells(e, out);
+                }
+            }
+            Expr::Field { obj, .. } => self.expr_read_cells(obj, out),
+            Expr::Index { obj, key, .. } => {
+                self.expr_read_cells(obj, out);
+                self.expr_read_cells(key, out);
+            }
+            Expr::UnaryOp { expr, .. } => self.expr_read_cells(expr, out),
+            Expr::BinaryOp { left, right, .. } => {
+                self.expr_read_cells(left, out);
+                self.expr_read_cells(right, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                self.expr_read_cells(callee, out);
+                for a in args {
+                    self.expr_read_cells(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Assembles the outcome: the exit state's per-binding views, the
+    /// summary the accumulator joins into, and Pass B's liveness.
+    fn assemble(
+        &self,
+        exit: PointId,
+        out_state: &[PointState],
+        live: BTreeMap<PointId, BTreeSet<CellId>>,
+        acc: Acc,
+    ) -> SolveOutput {
+        let exit_state = match &out_state[exit.raw() as usize] {
+            PointState::Reachable(state) => Some(state.clone()),
+            PointState::Bottom => None,
+        };
+        let mut output = SolveOutput::default();
+        if let Some(state) = &exit_state {
+            for id in self.arena.cell_ids() {
+                if let CellKey::Binding(key) = self.arena.cell_key(id)
+                    && let Some(val) = state.cells.get(&id)
+                {
+                    output.exit_states.insert(key.clone(), val.own.clone());
+                    output.exit_allocs.insert(key.clone(), val.allocs.clone());
+                }
+            }
+        }
+        let mut param_vec = vec![ParamEffect::default(); self.param_keys.len()];
+        for (i, effect) in acc.param_effects {
+            if let Some(slot) = param_vec.get_mut(i) {
+                *slot = effect;
+            }
+        }
+        output.summary = InstanceSummary {
+            param_effects: param_vec,
+            upval_effects: acc.upval_displaced,
+            ret: acc.ret,
+        };
+        output.foreign_upval_displaced = acc.foreign_upval_displaced;
+        output.snapshots = acc.snapshots;
+        output.live = live;
+        output
+    }
+}

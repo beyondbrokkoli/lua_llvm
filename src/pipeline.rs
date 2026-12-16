@@ -78,6 +78,7 @@ fn front_with_mint(src: &SourceFile, surface: &Surface, mint: &mut Mint) -> Fron
 pub struct Analyzed {
     pub ast: Vec<Stmt>,
     pub facts: shape::ShapeFacts,
+    pub own_facts: shape::own_facts::OwnFacts,
 }
 
 pub fn analyze_stage(
@@ -96,7 +97,7 @@ pub fn analyze_stage(
     let ast = require::expand(front.ast, surface, module_root, &mut mint)
         .map_err(|d| (Stage::Modules, d))?;
     let ctx = analysis::build_context_with_origins(&ast, mint.into_origins());
-    let facts = shape::analyze(&ctx, walk_pins, surface);
+    let (facts, own_facts) = shape::analyze_with_own(&ctx, walk_pins, surface);
     if !facts.diagnostics.is_empty() {
         return Err((Stage::Analyze, facts.diagnostics));
     }
@@ -108,7 +109,11 @@ pub fn analyze_stage(
     {
         return Err((Stage::Ffi, vec![Diagnostic::bare(FFI_LOAD_EXE_ONLY)]));
     }
-    Ok(Analyzed { ast, facts })
+    Ok(Analyzed {
+        ast,
+        facts,
+        own_facts,
+    })
 }
 
 pub fn lower_stage(

@@ -242,12 +242,33 @@ impl OwnArena {
         &self.point_keys[id.raw() as usize]
     }
 
+    /// The `PointId` a key was interned under, if it was — the
+    /// solver's read-only lookup (the CFG builder interns first; the
+    /// solve never interns).
+    pub fn point_id(&self, key: &PointKey) -> Option<PointId> {
+        self.points.get(key).copied()
+    }
+
+    /// The `CellId` a key was interned under, if it was — the
+    /// solver's read-only lookup (the driver pre-interns the body's
+    /// bindings; the solve never interns).
+    pub fn cell_id(&self, key: &CellKey) -> Option<CellId> {
+        self.cells.get(key).copied()
+    }
+
     pub fn cell_count(&self) -> usize {
         self.cell_keys.len()
     }
 
     pub fn point_count(&self) -> usize {
         self.point_keys.len()
+    }
+
+    /// Every cell id the arena has interned, in mint order — the
+    /// solver's enumeration (the ids are the arena's own; this is
+    /// the arena handing them out, not a caller forging them).
+    pub fn cell_ids(&self) -> impl Iterator<Item = CellId> + '_ {
+        (0..self.cell_keys.len()).map(|raw| CellId(raw as u32))
     }
 }
 

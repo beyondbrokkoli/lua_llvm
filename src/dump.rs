@@ -42,6 +42,16 @@ pub fn run_dump(
                 .map_err(|(_, diags)| diags)?;
             Ok(render_shape(&out.facts, &out.ast))
         }
+        crate::cli::DumpKind::Own => {
+            let out = pipeline::analyze_stage(src, surface, module_root, true, standalone)
+                .map_err(|(_, diags)| diags)?;
+            Ok(crate::shape::own_facts::render_own(
+                &out.own_facts,
+                &out.ast,
+                &out.facts.ctor_lines,
+                &out.facts.instances,
+            ))
+        }
         crate::cli::DumpKind::Ir => {
             let program = lowered(src, surface, module_root, source_file, standalone)
                 .map_err(|(_, diags)| diags)?;

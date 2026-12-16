@@ -29,7 +29,10 @@ mod lattice;
 mod nil;
 mod omni;
 pub mod own;
+pub mod own_build;
 pub mod own_cfg;
+pub mod own_facts;
+pub mod own_solve;
 mod pins;
 mod rebind;
 mod rows;
@@ -511,7 +514,23 @@ fn min_adopt_witness(
         .map(|(site, w)| (*site, w.clone()))
 }
 
+/// The analysis seam's classic face — `ShapeFacts` alone, the face
+/// the direct callers (the bridge's analysis-only tests among them)
+/// have always consumed. The builder runs inside it exactly as in
+/// `analyze_with_own` and its verdicts are dropped here: the ruled
+/// transport is `analyze_stage`'s `Analyzed.own_facts`.
 pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) -> ShapeFacts {
+    analyze_with_own(ctx, walk_pins, surface).0
+}
+
+/// The builder-bearing face: the facts plus the ownership verdicts
+/// (Card O1's Step 5.5). The pipeline's `analyze_stage` consumes
+/// this one.
+pub fn analyze_with_own(
+    ctx: &AnalysisContext<'_>,
+    walk_pins: bool,
+    surface: &Surface,
+) -> (ShapeFacts, own_facts::OwnFacts) {
     let n = ctx.sites.len();
     let mut a = Analyzer {
         walk_pins,
@@ -830,6 +849,22 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
     let chk_facts = chk.into_facts();
     omni::finish();
 
+    // Step 5.5 — the ownership builder (Card O1): after the checker's
+    // exports are complete and before `into_recorded` drops the
+    // Analyzer-internal evidence, both converged Analyzer evidence and
+    // complete `instances`/`env_faces` are alive at once. Gated on a
+    // clean, checker-backed pass; the reconcile is the no-op O2 lights
+    // per residual class, so O1's verdicts ride `Analyzed` dead and
+    // every dump and lowering stays byte-identical.
+    let own_facts = if checker_ran && a.ledger.diagnostics.is_empty() && elems_diags.is_empty() {
+        let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts);
+        let facts = own_build::run(&inputs);
+        own_build::reconcile(&facts, &mut a.own, &mut a.ledger.diagnostics);
+        facts
+    } else {
+        own_facts::OwnFacts::empty()
+    };
+
     let mut facts = a
         .into_recorded(
             adopt_lines,
@@ -848,7 +883,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
     facts.fn_touched = ctx.fn_touched.clone();
     facts.origins = ctx.origins.clone();
     facts.check_row_reads();
-    facts
+    (facts, own_facts)
 }
 
 #[cfg(debug_assertions)]

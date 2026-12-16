@@ -37,11 +37,23 @@ use std::collections::{BTreeMap, BTreeSet};
 /// One instance's structured CFG: the entry and exit `PointId`s plus
 /// the explicit edge map. Immutable once built (the fixpoint-hygiene
 /// note on `OwnArena`).
+///
+/// Card O1 adds the solver's view beside the same edges — zero edge
+/// changes, so the N4 pins keep their word: `preds` is the exact
+/// inverse of `edges`, `rpo` is the reverse postorder of the points
+/// REACHABLE from the entry (an `ArmExit` whose arm always diverted
+/// has zero inbound edges and is absent from it — the phantom join
+/// never enters a fixpoint), and `loop_headers` names the targets of
+/// the DFS spanning tree's backedges. All three are derived once here
+/// and frozen with the edges.
 #[derive(Debug, Clone)]
 pub struct OwnCfg {
     entry: PointId,
     exit: PointId,
     edges: BTreeMap<PointId, BTreeSet<PointId>>,
+    preds: BTreeMap<PointId, BTreeSet<PointId>>,
+    rpo: Vec<PointId>,
+    loop_headers: BTreeSet<PointId>,
 }
 
 impl OwnCfg {
@@ -63,10 +75,111 @@ impl OwnCfg {
         self.edges.get(&point).into_iter().flatten().copied()
     }
 
+    /// The point's explicit predecessors, in ascending `PointId` order —
+    /// the exact inverse of `edges` (Card O1). The backward pass walks
+    /// this over the reachable order `rpo()` answers, never blindly:
+    /// a zero-inbound phantom `ArmExit` stays out of `rpo()`.
+    pub fn predecessors(&self, point: PointId) -> impl Iterator<Item = PointId> + '_ {
+        self.preds.get(&point).into_iter().flatten().copied()
+    }
+
+    /// The reverse postorder of the points reachable from the entry —
+    /// the forward pass's iteration order (and, reversed, the backward
+    /// pass's). Deterministic: the DFS follows the ascending successor
+    /// order the edge sets already answer.
+    pub fn rpo(&self) -> &[PointId] {
+        &self.rpo
+    }
+
+    /// The loop headers — the targets of backedges in the DFS spanning
+    /// tree. An allocation minted inside a loop's extent is a summary
+    /// allocation: strong updates never apply to it.
+    pub fn loop_headers(&self) -> &BTreeSet<PointId> {
+        &self.loop_headers
+    }
+
     /// How many explicit edges the CFG carries.
     pub fn edge_count(&self) -> usize {
         self.edges.values().map(BTreeSet::len).sum()
     }
+}
+
+/// Derives the solver's view of a finished edge map: the inverse
+/// predecessor map, the reachable-only reverse postorder, and the
+/// backedge targets. Pure graph work over the frozen edges — no
+/// `NodeId` is compared for program order here (program order is the
+/// CFG's own).
+fn derive_solver_view(
+    entry: PointId,
+    edges: &BTreeMap<PointId, BTreeSet<PointId>>,
+) -> (
+    BTreeMap<PointId, BTreeSet<PointId>>,
+    Vec<PointId>,
+    BTreeSet<PointId>,
+) {
+    let mut preds: BTreeMap<PointId, BTreeSet<PointId>> = BTreeMap::new();
+    for (from, tos) in edges {
+        for to in tos {
+            preds.entry(*to).or_default().insert(*from);
+        }
+    }
+
+    // Iterative DFS from the entry: postorder for the RPO, the gray
+    // set for backedge detection. Successors walk in ascending
+    // `PointId` order (the BTreeSet's own), so the order — and with it
+    // the whole pass's visit order — is deterministic.
+    struct Frame {
+        node: PointId,
+        succs: Vec<PointId>,
+        at: usize,
+    }
+    let mut postorder: Vec<PointId> = Vec::new();
+    let mut seen: BTreeSet<PointId> = BTreeSet::new();
+    let mut gray: BTreeSet<PointId> = BTreeSet::new();
+    let mut loop_headers: BTreeSet<PointId> = BTreeSet::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    seen.insert(entry);
+    gray.insert(entry);
+    let entry_succs: Vec<PointId> = edges
+        .get(&entry)
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    stack.push(Frame {
+        node: entry,
+        succs: entry_succs,
+        at: 0,
+    });
+    while let Some(frame) = stack.last_mut() {
+        let next = frame.succs.get(frame.at).copied();
+        frame.at += 1;
+        match next {
+            Some(next) => {
+                if gray.contains(&next) {
+                    // A backedge: its target heads a loop.
+                    loop_headers.insert(next);
+                } else if !seen.contains(&next) {
+                    seen.insert(next);
+                    gray.insert(next);
+                    let succs: Vec<PointId> = edges
+                        .get(&next)
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default();
+                    stack.push(Frame {
+                        node: next,
+                        succs,
+                        at: 0,
+                    });
+                }
+            }
+            None => {
+                let done = stack.pop().expect("the frame being finished");
+                gray.remove(&done.node);
+                postorder.push(done.node);
+            }
+        }
+    }
+    postorder.reverse();
+    (preds, postorder, loop_headers)
 }
 
 /// Builds ONE instance's CFG: interns the instance's points in
@@ -91,10 +204,14 @@ pub fn build_cfg(arena: &mut OwnArena, fn_node: Option<NodeId>, body: &[Stmt]) -
     if let Some(end) = b.chain(body, entry, &flow) {
         b.link(end, exit);
     }
+    let (preds, rpo, loop_headers) = derive_solver_view(entry, &b.edges);
     OwnCfg {
         entry,
         exit,
         edges: b.edges,
+        preds,
+        rpo,
+        loop_headers,
     }
 }
 
