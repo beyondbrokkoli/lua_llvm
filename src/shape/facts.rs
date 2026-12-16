@@ -264,6 +264,11 @@ pub struct ShapeFacts {
     pub cell_children: BTreeMap<usize, BTreeSet<usize>>,
     pub fn_scope_keys: BTreeMap<NodeId, (NodeId, u8)>,
     pub fn_touched: BTreeMap<NodeId, BTreeSet<String>>,
+    // N2: the Mint's provenance map — desugar temp -> the original
+    // source expr whose value it carries. Consumed by `value_origin`
+    // ONLY under the Origin Separation Law (its doc); never printed by
+    // dump.rs (--dump-shape stays byte-identical).
+    pub origins: BTreeMap<NodeId, NodeId>,
     pub fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     pub fn_body_depths: BTreeMap<NodeId, usize>,
@@ -301,6 +306,24 @@ pub struct ShapeFacts {
 }
 
 impl ShapeFacts {
+    /// Resolves a desugar-temp node to the original source expression
+    /// whose value it carries (walking chains transitively; returns `id`
+    /// unchanged when `id` has no recorded origin).
+    ///
+    /// ORIGIN SEPARATION LAW: `value_origin()` is legal ONLY for
+    /// expression-property lookups (e.g. ctor site, index-read lane,
+    /// absent-probe status, closure-value identity). A point-, control-,
+    /// or death-keyed fact (liveness, move-poison, release/free site,
+    /// displacement keep, `PointKey`) MUST NEVER resolve through
+    /// `value_origin()` — a temp and its origin share value provenance,
+    /// never program point.
+    pub fn value_origin(&self, mut id: NodeId) -> NodeId {
+        while let Some(&prev) = self.origins.get(&id) {
+            id = prev;
+        }
+        id
+    }
+
     pub fn elem_of(&self, ctor: &Expr) -> Ty {
         let id = self.sites[&ctor.id()];
         let elem = self.elems[id].clone();

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(u32);
 
@@ -23,17 +25,48 @@ impl NodeId {
 #[derive(Debug, Default)]
 pub struct Mint {
     next: u32,
+    origins: BTreeMap<NodeId, NodeId>,
 }
 
 impl Mint {
     pub fn new() -> Mint {
-        Mint { next: 0 }
+        Mint {
+            next: 0,
+            origins: BTreeMap::new(),
+        }
     }
 
     pub fn mint(&mut self) -> NodeId {
         let id = self.next;
         self.next = self.next.checked_add(1).expect("NodeId overflow");
         NodeId(id)
+    }
+
+    /// Mints a fresh id whose VALUE provenance is `origin` — the node
+    /// whose value the fresh node carries (a desugar temp's initializer).
+    /// The assert fails loud on an origin this Mint never minted (a
+    /// cross-Mint or forged id), and acyclicity is by construction:
+    /// `origin.raw() < fresh.raw()` strictly, so a provenance walk cannot
+    /// loop. The H9 census re-checks the map against the surviving tree
+    /// at the analysis seam (analysis::build_context_with_origins).
+    pub fn mint_with_origin(&mut self, origin: NodeId) -> NodeId {
+        assert!(
+            origin.raw() < self.next,
+            "provenance census (H9): origin id {} was not minted by this Mint (next={})",
+            origin.raw(),
+            self.next
+        );
+        let fresh = self.mint();
+        self.origins.insert(fresh, origin);
+        fresh
+    }
+
+    /// Consumes the Mint, yielding the recorded origins — the analysis
+    /// seam's handoff (pipeline::analyze_stage passes the map into
+    /// analysis::build_context_with_origins). Consuming closes the map:
+    /// no post-splice mint can add provenance the census never saw.
+    pub fn into_origins(self) -> BTreeMap<NodeId, NodeId> {
+        self.origins
     }
 }
 

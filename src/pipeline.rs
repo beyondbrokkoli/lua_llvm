@@ -95,7 +95,7 @@ pub fn analyze_stage(
     }
     let ast = require::expand(front.ast, surface, module_root, &mut mint)
         .map_err(|d| (Stage::Modules, d))?;
-    let ctx = analysis::build_context(&ast);
+    let ctx = analysis::build_context_with_origins(&ast, mint.into_origins());
     let facts = shape::analyze(&ctx, walk_pins, surface);
     if !facts.diagnostics.is_empty() {
         return Err((Stage::Analyze, facts.diagnostics));

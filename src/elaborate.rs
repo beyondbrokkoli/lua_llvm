@@ -1,5 +1,5 @@
-use crate::ast::{BinOp, Expr, Loc, Mint, Stmt, UnOp};
-use std::collections::BTreeSet;
+use crate::ast::{BinOp, Expr, Loc, Mint, NodeId, Stmt, UnOp};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn desugar_numeric_for(
     mint: &mut Mint,
@@ -152,19 +152,27 @@ pub fn desugar_tuple_assign(
     let mut names: Vec<String> = Vec::with_capacity(2 * n + values.len());
     let mut exprs: Vec<Expr> = Vec::with_capacity(2 * n + values.len());
     let mut slots: Vec<Slot> = Vec::with_capacity(n);
+    // Every temp the decl latches or carries records its origin — the
+    // exact expr whose value it forwards — BEFORE that expr moves into
+    // the decl's exprs (H9's exact-target law rides on these pairs).
+    let mut temp_origins: BTreeMap<String, NodeId> = BTreeMap::new();
     for (i, target) in targets.into_iter().enumerate() {
         match target {
             TupleTarget::Cell { obj, key } => {
                 let (latch_obj, latch_key) = latches[i];
                 let obj = if latch_obj {
-                    names.push(format!("tuple$o{i}"));
+                    let name = format!("tuple$o{i}");
+                    temp_origins.insert(name.clone(), obj.id());
+                    names.push(name);
                     exprs.push(obj);
                     None
                 } else {
                     Some(obj)
                 };
                 let key = if latch_key {
-                    names.push(format!("tuple$k{i}"));
+                    let name = format!("tuple$k{i}");
+                    temp_origins.insert(name.clone(), key.id());
+                    names.push(name);
                     exprs.push(key);
                     None
                 } else {
@@ -176,13 +184,16 @@ pub fn desugar_tuple_assign(
         }
     }
     for (i, value) in values.into_iter().enumerate() {
-        names.push(format!("tuple$t{i}"));
+        let name = format!("tuple$t{i}");
+        temp_origins.insert(name.clone(), value.id());
+        names.push(name);
         exprs.push(value);
     }
-    fn temp(mint: &mut Mint, name: String) -> Expr {
+    fn temp(mint: &mut Mint, name: String, origins: &BTreeMap<String, NodeId>) -> Expr {
+        let origin = origins[&name];
         Expr::Identifier {
             name,
-            id: mint.mint(),
+            id: mint.mint_with_origin(origin),
         }
     }
     let mut body = vec![Stmt::LocalDecl {
@@ -197,19 +208,19 @@ pub fn desugar_tuple_assign(
         .rev()
         .map(|(i, slot)| match slot {
             Slot::Cell { obj, key } => {
-                let obj = obj.unwrap_or_else(|| temp(mint, format!("tuple$o{i}")));
-                let key = key.unwrap_or_else(|| temp(mint, format!("tuple$k{i}")));
+                let obj = obj.unwrap_or_else(|| temp(mint, format!("tuple$o{i}"), &temp_origins));
+                let key = key.unwrap_or_else(|| temp(mint, format!("tuple$k{i}"), &temp_origins));
                 Stmt::IndexAssign {
                     obj,
                     key,
-                    value: temp(mint, format!("tuple$t{i}")),
+                    value: temp(mint, format!("tuple$t{i}"), &temp_origins),
                     loc: at,
                     id: mint.mint(),
                 }
             }
             Slot::Name(name) => Stmt::Assignment {
                 name,
-                expr: temp(mint, format!("tuple$t{i}")),
+                expr: temp(mint, format!("tuple$t{i}"), &temp_origins),
                 loc: at,
                 id: mint.mint(),
             },

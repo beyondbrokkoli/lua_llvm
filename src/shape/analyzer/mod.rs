@@ -844,6 +844,7 @@ pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) ->
         )
         .into_facts();
     facts.fn_touched = ctx.fn_touched.clone();
+    facts.origins = ctx.origins.clone();
     facts.check_row_reads();
     facts
 }
@@ -1156,6 +1157,7 @@ impl Recorded {
             arm_do_exit_frees: self.own.arm_do_exit_frees,
             arm_root_exit_frees: self.own.arm_root_exit_frees,
             fn_touched: BTreeMap::new(),
+            origins: BTreeMap::new(),
             fn_body_depths: self.fn_body_depths,
             ctor_lines: self.ctor_lines,
             adopt_lines: self.adopt_lines,
