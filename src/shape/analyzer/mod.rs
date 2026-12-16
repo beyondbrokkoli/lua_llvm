@@ -29,6 +29,7 @@ mod lattice;
 mod nil;
 mod omni;
 pub mod own;
+pub mod own_cfg;
 mod pins;
 mod rebind;
 mod rows;

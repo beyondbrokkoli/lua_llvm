@@ -133,6 +133,24 @@ pub enum ArmTag {
     FnBody(usize),
 }
 
+impl ArmTag {
+    /// The legacy `u8` tag the existing `(NodeId, u8)` fact families
+    /// key on — N1 Ruling A's recorded meanings (0 = while-body/then/
+    /// do, 1 = else, 2 = fn, 2 + idx = the multi-fn `LocalDecl`
+    /// bodies). The families stay u8-keyed until the card that touches
+    /// them; the walk's scope-exit producers name the typed tag and go
+    /// through THIS converter at the family boundary, so this is the
+    /// only place the u8 encoding exists. The `2 + idx` add keeps the
+    /// pre-converter spelling's exact arithmetic (`2 + idx as u8`).
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ArmTag::Then | ArmTag::LoopBody | ArmTag::DoBlock => 0,
+            ArmTag::Else => 1,
+            ArmTag::FnBody(idx) => 2 + idx as u8,
+        }
+    }
+}
+
 /// A program point — the ONE typed point space the pass keys its
 /// facts on (the successor of the facts' five ad-hoc encodings; the
 /// existing `(NodeId, u8)` families stay until a card touches them).

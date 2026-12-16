@@ -1,3 +1,4 @@
+use super::own::ArmTag;
 use super::*;
 impl Analyzer {
     pub(super) fn note_adopt(&mut self, site: usize, line: usize, kind: AdoptKind) {
@@ -320,7 +321,13 @@ impl Analyzer {
                             lineage: BTreeMap::new(),
                         });
                     } else if let Expr::Function { params, body, .. } = expr {
-                        self.walk_fn_def(rec, expr.id(), params, body, (stmt.id(), 2 + idx as u8))?;
+                        self.walk_fn_def(
+                            rec,
+                            expr.id(),
+                            params,
+                            body,
+                            (stmt.id(), ArmTag::FnBody(idx).to_u8()),
+                        )?;
                         sets.push(TableShape {
                             ty: Pending,
                             layout: LayoutVerdict::default(),
@@ -494,7 +501,13 @@ impl Analyzer {
                             );
                         }
                     }
-                    self.walk_fn_def(rec, expr.id(), params, body, (stmt.id(), 2))?;
+                    self.walk_fn_def(
+                        rec,
+                        expr.id(),
+                        params,
+                        body,
+                        (stmt.id(), ArmTag::FnBody(0).to_u8()),
+                    )?;
                 } else {
                     if let Some((home, target)) = self.walk.binding_at_mut(name) {
                         target.fn_ptr = None;
@@ -1067,7 +1080,7 @@ impl Analyzer {
 
                 let entry = self.walk.scopes.clone();
                 let mut head = entry.clone();
-                let scope_key = (stmt.id(), 0);
+                let scope_key = (stmt.id(), ArmTag::LoopBody.to_u8());
                 self.loop_scope_entries.push(self.walk.scopes.len());
                 loop {
                     self.walk.scopes = head.clone();
@@ -1118,7 +1131,7 @@ impl Analyzer {
                 self.walk.arm_depth += 1;
                 self.with_scope(|an| {
                     an.walk_stmts(rec, then_body);
-                    an.decide_scope_exit(rec, (stmt.id(), 0))
+                    an.decide_scope_exit(rec, (stmt.id(), ArmTag::Then.to_u8()))
                 })?;
                 self.walk.arm_depth -= 1;
                 let then_exit = self.walk.scopes.clone();
@@ -1126,7 +1139,7 @@ impl Analyzer {
                 self.walk.arm_depth += 1;
                 self.with_scope(|an| {
                     an.walk_stmts(rec, else_body);
-                    an.decide_scope_exit(rec, (stmt.id(), 1))
+                    an.decide_scope_exit(rec, (stmt.id(), ArmTag::Else.to_u8()))
                 })?;
                 self.walk.arm_depth -= 1;
                 let else_exit = self.walk.scopes.clone();
@@ -1210,7 +1223,7 @@ impl Analyzer {
                 }
                 self.with_scope(|an| {
                     an.walk_stmts(rec, body);
-                    an.decide_scope_exit(rec, (stmt.id(), 0))
+                    an.decide_scope_exit(rec, (stmt.id(), ArmTag::DoBlock.to_u8()))
                 })?
             }
 
