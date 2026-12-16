@@ -114,6 +114,12 @@ impl OwnState {
             (OwnState::Uninit, x) => x.clone(),
             (x, OwnState::Uninit) => x.clone(),
             (OwnState::MaybeMoved, _) | (_, OwnState::MaybeMoved) => OwnState::MaybeMoved,
+            // A2 (O1.5): `Moved ⊔ Moved` is `Moved` — the join's
+            // idempotence. Without this arm the identical pair widened
+            // to the top, spinning spurious worklist rounds through
+            // untouched loops and destroying the definite-moved
+            // precision O4's keep derivation needs.
+            (OwnState::Moved, OwnState::Moved) => OwnState::Moved,
             (OwnState::Moved, _) | (_, OwnState::Moved) => OwnState::MaybeMoved,
             (OwnState::Owned, OwnState::Owned) => OwnState::Owned,
             (OwnState::Borrowed(s1), OwnState::Borrowed(s2)) => {
@@ -352,6 +358,26 @@ impl RetEffect {
             _ => Unknown,
         }
     }
+
+    /// The caller-side state a returned value lands in (A3, O1.5):
+    /// a scalar return owns nothing (`Uninit`), a fresh table is
+    /// `Owned`, an alias is a borrowed cell, and `Unknown` — a
+    /// widened or mixed table return — is the TOP, never the bottom.
+    /// Mapping `Unknown` to `Uninit` made a callee's summary widening
+    /// SHRINK the caller's state (`Owned` down to `Uninit`) —
+    /// anti-monotone, silently dropping mixed-ownership returns. The
+    /// top keeps the dataflow monotone: a widened summary can only
+    /// raise the caller's state.
+    pub fn own_state(&self) -> OwnState {
+        match self {
+            RetEffect::Fresh(_) => OwnState::Owned,
+            RetEffect::NonTable => OwnState::Uninit,
+            RetEffect::Unknown => OwnState::MaybeMoved,
+            RetEffect::AliasOfParam(_)
+            | RetEffect::AliasOfUpval(_)
+            | RetEffect::BorrowOfParamSlot { .. } => OwnState::Borrowed(BTreeSet::new()),
+        }
+    }
 }
 
 /// One instance's summary: what a caller needs to apply the callee's
@@ -416,8 +442,6 @@ pub trait CalleeOracle {
 /// miss.
 pub struct Solver<'a> {
     pub instance: InstanceId,
-    pub fn_node: Option<NodeId>,
-    pub body_depth: usize,
     pub cfg: &'a OwnCfg,
     pub arena: &'a OwnArena,
     pub stmts: BTreeMap<NodeId, &'a Stmt>,
@@ -963,11 +987,7 @@ impl<'a> Solver<'a> {
                 let effects = oracle.effects_for(*id, &arg_vals, state);
                 self.apply_call_effects(&effects, &arg_vals, state, acc);
                 ExprVal {
-                    own: match &effects.ret {
-                        RetEffect::Fresh(_) => OwnState::Owned,
-                        RetEffect::NonTable | RetEffect::Unknown => OwnState::Uninit,
-                        _ => OwnState::Borrowed(BTreeSet::new()),
-                    },
+                    own: effects.ret.own_state(),
                     allocs: effects.ret_allocs.clone(),
                     source_cell: None,
                 }
@@ -1116,17 +1136,11 @@ impl<'a> Solver<'a> {
         self.eval_key_lane(key, state, acc, oracle)
     }
 
-    /// The ctor's allocation — the Origin Separation Law's legal
-    /// expression-property lookup: the site of the ctor node itself,
-    /// else the site of its value origin (a desugar temp's
-    /// initializer). Bare `usize` site indexes never leave this
-    /// boundary.
+    /// The ctor's allocation — the shared Origin Separation Law-legal
+    /// lookup (`own::ctor_alloc_of`). Bare `usize` site indexes never
+    /// leave this boundary.
     fn ctor_alloc(&self, id: NodeId) -> Option<AllocId> {
-        let site = self.sites.get(&id).copied().or_else(|| {
-            let origin = self.origins.get(&id).copied()?;
-            self.sites.get(&origin).copied()
-        })?;
-        Some(AllocId::from_site(site))
+        super::own::ctor_alloc_of(self.sites, self.origins, id)
     }
 
     /// Applies a call's joined effects to the caller's state.

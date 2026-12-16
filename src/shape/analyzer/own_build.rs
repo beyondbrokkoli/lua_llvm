@@ -86,8 +86,6 @@ impl<'a> OwnInputs<'a> {
 
 /// One instance's precomputed solve context.
 struct Prep<'a> {
-    fn_node: Option<NodeId>,
-    body_depth: usize,
     stmts: BTreeMap<NodeId, &'a Stmt>,
     param_keys: Vec<BindingKey>,
     param_cells: BTreeMap<usize, CellId>,
@@ -222,8 +220,6 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
         Solver {
             instance: id,
-            fn_node: prep.fn_node,
-            body_depth: prep.body_depth,
             cfg: self.cfgs[&id],
             arena: self.arenas[&id],
             stmts: prep.stmts.clone(),
@@ -311,14 +307,23 @@ impl<'a, 'u> Oracle<'a, 'u> {
     fn route(&self, id: InstanceId, output: &SolveOutput) {
         let mut to_dirty: Vec<InstanceId> = Vec::new();
         for (creation_expr, snaps) in &output.snapshots {
-            let Some(fn_ptr) = self
-                .inputs
-                .instances
-                .values()
-                .find_map(|info| info.creation_envs.get(creation_expr).copied())
-            else {
-                continue;
-            };
+            // A1 (O1.5): the snapshot key IS the fn def node — the
+            // checker's `fn_defs` are keyed by the `Expr::Function`
+            // node id (`bind_function` binds the name to
+            // `Some(expr.id())`), and every minted expansion of that
+            // body carries the same node as its `fn_node`. The old
+            // lookup detoured through `creation_envs`, which is keyed
+            // by the *identifier* node that names the closure, so
+            // every lookup missed and no upvalue seed ever routed
+            // (H-1: every closure instance solved with `Uninit`
+            // upvalue cells — empty `exit allocs` in P1/P2/P6c). The
+            // seed join is monotone and the dirty mark fires only on
+            // growth, so a re-solve with a grown snapshot re-routes
+            // idempotently (H-12). Routing to every `fn_node`-matching
+            // instance is the conservative cross-instance join
+            // PF-O1.5-1 ruled: no creator link exists on an instance
+            // (O3's precision item).
+            let fn_ptr = *creation_expr;
             for (kid, kinfo) in self.inputs.instances {
                 if kinfo.fn_node != Some(fn_ptr) {
                     continue;
@@ -549,9 +554,15 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
     let mut round = 0usize;
     loop {
         round += 1;
-        debug_assert!(
+        // A5 (O1.5): release-active — the gate runs the release
+        // binary, where `debug_assert!` compiles out and a
+        // non-converging loop would spin unbounded. The joins are
+        // monotone over a finite-height lattice and the instance DAG
+        // is acyclic, so reaching the cap is an internal error: fail
+        // loud.
+        assert!(
             round <= 1000,
-            "the ownership solver's round loop did not converge"
+            "the ownership solver's round loop did not converge (round {round})"
         );
         let mut dirty = std::mem::take(&mut *oracle.dirty.borrow_mut());
         if round == 1 {
@@ -806,10 +817,6 @@ fn build_prep<'a>(
         None => inputs.ast,
         Some(_) => &info.body,
     };
-    let body_depth = match info.fn_node {
-        None => 0,
-        Some(f) => inputs.fn_body_depths.get(&f).copied().unwrap_or(0),
-    };
     let mut stmts = BTreeMap::new();
     let mut conditional = BTreeSet::new();
     let mut summary_allocs = BTreeSet::new();
@@ -839,8 +846,6 @@ fn build_prep<'a>(
     };
     let owned_keys = owned_keys_of(inputs, &stmts, &param_keys);
     Prep {
-        fn_node: info.fn_node,
-        body_depth,
         stmts,
         param_keys,
         param_cells: param_cells.clone(),
@@ -1046,14 +1051,10 @@ fn collect_ctor_allocs_expr(
     }
 }
 
-/// The ctor node's allocation — the same Origin Separation Law-legal
-/// lookup the solver uses.
+/// The ctor node's allocation — the shared Origin Separation Law-legal
+/// lookup (`own::ctor_alloc_of`), read off the builder's inputs.
 fn ctor_alloc_of(inputs: &OwnInputs<'_>, id: NodeId) -> Option<AllocId> {
-    let site = inputs.sites.get(&id).copied().or_else(|| {
-        let origin = inputs.origins.get(&id).copied()?;
-        inputs.sites.get(&origin).copied()
-    })?;
-    Some(AllocId::from_site(site))
+    super::own::ctor_alloc_of(inputs.sites, inputs.origins, id)
 }
 
 /// The owned-key set: every binding this body declares (the

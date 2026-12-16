@@ -10,11 +10,9 @@
 // lint silent without a single `#[allow]`.
 
 use super::BindingKey;
-use crate::ast::{Expr, NodeId, Stmt};
+use crate::ast::NodeId;
 use crate::shape::facts::{InstanceId, InstanceInfo, KeyLane};
-use crate::visit::{Visitor, walk_stmts};
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -306,108 +304,22 @@ impl OwnUniverse {
     }
 }
 
-/// One argument's binding into the callee: which parameter slot, the
-/// argument's node, and the `BindingKey` the parameter answers inside
-/// the callee's body (generation 0 — the callee's parameter decls are
-/// fresh per expansion, exactly `expand_call.rs`'s rule).
-#[derive(Debug, Clone)]
-pub struct CallArgBinding {
-    pub param_index: usize,
-    pub arg_node: NodeId,
-    pub param_key: BindingKey,
-}
-
-/// Collects every call's argument nodes, keyed by the call node — the
-/// pass-local census R6 needs (an unread parameter has no `ref_keys`
-/// entry; the CALL carries the args, the instance only names them).
-pub fn collect_call_args(ast: &[Stmt]) -> BTreeMap<NodeId, Vec<NodeId>> {
-    struct CallCollector {
-        calls: BTreeMap<NodeId, Vec<NodeId>>,
-    }
-
-    impl Visitor for CallCollector {
-        type Break = Infallible;
-
-        fn enter_expr(&mut self, expr: &Expr) -> Result<(), Infallible> {
-            if let Expr::Call { id, args, .. } = expr {
-                self.calls
-                    .insert(*id, args.iter().map(|a| a.id()).collect());
-            }
-            Ok(())
-        }
-    }
-
-    let mut v = CallCollector {
-        calls: BTreeMap::new(),
-    };
-    let _ = walk_stmts(&mut v, ast);
-    v.calls
-}
-
-/// Maps a call's argument nodes onto the callee's parameter bindings.
-/// Empty for ROOT (`call: None` — the root's params are not entered
-/// through a call boundary); otherwise the call's args zip the
-/// params in order, and each lands on the `BindingKey`
-/// `expand_call.rs` itself declares: the fn body's depth, generation
-/// 0. A parameter the call does not supply (or a body that shadows
-/// its own parameter) maps exactly the same — the key comes from the
-/// callee's params, never from what the body does with them.
-pub fn map_call_args(
-    instance: &InstanceInfo,
-    fn_body_depths: &BTreeMap<NodeId, usize>,
-    call_args: &BTreeMap<NodeId, Vec<NodeId>>,
-) -> Vec<CallArgBinding> {
-    let (Some(call), Some(fn_node)) = (instance.call, instance.fn_node) else {
-        return Vec::new();
-    };
-    let Some(args) = call_args.get(&call) else {
-        return Vec::new();
-    };
-    let depth = fn_body_depths.get(&fn_node).copied().unwrap_or(0);
-    args.iter()
-        .zip(instance.params.iter())
-        .enumerate()
-        .map(|(param_index, (arg_node, param))| CallArgBinding {
-            param_index,
-            arg_node: *arg_node,
-            param_key: BindingKey {
-                depth,
-                name: param.as_str().into(),
-                generation: 0,
-            },
-        })
-        .collect()
-}
-
-/// The call boundary's summary: the instance, its argument bindings,
-/// and the cells the parameter bindings answer (interned in the
-/// CALLEE's arena — the params live in the callee).
-#[derive(Debug, Clone)]
-pub struct CallSummary {
-    pub instance: InstanceId,
-    pub arg_bindings: Vec<CallArgBinding>,
-    pub param_cells: Vec<CellId>,
-}
-
-impl CallSummary {
-    pub fn from_instance(
-        arena: &mut OwnArena,
-        instance_id: InstanceId,
-        instance: &InstanceInfo,
-        fn_body_depths: &BTreeMap<NodeId, usize>,
-        call_args: &BTreeMap<NodeId, Vec<NodeId>>,
-    ) -> Self {
-        let arg_bindings = map_call_args(instance, fn_body_depths, call_args);
-        let param_cells = arg_bindings
-            .iter()
-            .map(|b| arena.intern_cell(CellKey::Binding(b.param_key.clone())))
-            .collect();
-        CallSummary {
-            instance: instance_id,
-            arg_bindings,
-            param_cells,
-        }
-    }
+/// The ctor node's allocation — the Origin Separation Law-legal
+/// lookup the solver and the builder share: the site index of the
+/// ctor node itself, or of the node it origins from. `origins` is
+/// strictly an allocation-producing-node lookup (PF-O1.5-2: the only
+/// callers are the solver's `TableCtor` eval and the builder's ctor
+/// census, both on `Expr::TableCtor` nodes).
+pub fn ctor_alloc_of(
+    sites: &BTreeMap<NodeId, usize>,
+    origins: &BTreeMap<NodeId, NodeId>,
+    id: NodeId,
+) -> Option<AllocId> {
+    let site = sites.get(&id).copied().or_else(|| {
+        let origin = origins.get(&id).copied()?;
+        sites.get(&origin).copied()
+    })?;
+    Some(AllocId::from_site(site))
 }
 
 /// Why a claim dies — the typed kill vocabulary (Card 46's
