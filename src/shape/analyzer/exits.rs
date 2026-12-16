@@ -10,7 +10,6 @@ impl Analyzer {
         &mut self,
         _rec: Gate,
         depth: usize,
-        key: (NodeId, u8),
     ) -> Result<
         (
             Vec<super::facts::DoExitFree>,
@@ -19,7 +18,6 @@ impl Analyzer {
         ShapeError,
     > {
         let (frees, arms) = self.compute_scope_frees(depth, true)?;
-        let _ = key;
         Ok((frees, arms))
     }
 
@@ -247,7 +245,7 @@ impl Analyzer {
         }
 
         let depth = self.walk.scopes.len() - 1;
-        let (frees, arms) = self.scope_exit_frees(rec, depth, key)?;
+        let (frees, arms) = self.scope_exit_frees(rec, depth)?;
         self.own.do_exit_frees.insert(key, frees);
         if !arms.is_empty() {
             self.own.arm_do_exit_frees.insert(key, arms);
@@ -346,7 +344,7 @@ impl Analyzer {
             return Ok(());
         }
 
-        let (frees, arms) = self.scope_exit_frees(rec, 0, (NodeId(u32::MAX), 0))?;
+        let (frees, arms) = self.scope_exit_frees(rec, 0)?;
         self.own.root_exit_frees = frees;
         self.own.arm_root_exit_frees = arms;
         Ok(())

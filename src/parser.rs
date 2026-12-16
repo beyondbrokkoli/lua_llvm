@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, CtorKey, Expr, Loc, NodeId, Stmt, UnOp};
+use crate::ast::{BinOp, CtorKey, Expr, Loc, Mint, Stmt, UnOp};
 use crate::diag::Diagnostic;
 use crate::elaborate::TupleTarget;
 use crate::lexer::Token;
@@ -38,6 +38,7 @@ pub struct Parser<'a> {
     depth: usize,
     source: &'a SourceFile,
     surface: &'a Surface,
+    mint: &'a mut Mint,
 }
 
 impl<'a> Parser<'a> {
@@ -45,6 +46,7 @@ impl<'a> Parser<'a> {
         tokens: Vec<(Token<'a>, usize)>,
         source: &'a SourceFile,
         surface: &'a Surface,
+        mint: &'a mut Mint,
     ) -> Self {
         Self {
             tokens: Tokens {
@@ -55,6 +57,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             source,
             surface,
+            mint,
         }
     }
 
@@ -127,7 +130,7 @@ impl<'a> Parser<'a> {
                         names: vec![name],
                         exprs: vec![expr],
                         loc: at,
-                        id: NodeId::mint(),
+                        id: self.mint.mint(),
                     });
                 }
                 let mut names = Vec::new();
@@ -169,7 +172,7 @@ impl<'a> Parser<'a> {
                     names,
                     exprs,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::While) => {
@@ -187,7 +190,7 @@ impl<'a> Parser<'a> {
                     condition,
                     body,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::For) => {
@@ -229,6 +232,7 @@ impl<'a> Parser<'a> {
                 }
 
                 Ok(crate::elaborate::desugar_numeric_for(
+                    self.mint,
                     at,
                     var,
                     start,
@@ -241,7 +245,7 @@ impl<'a> Parser<'a> {
                 self.tokens.next();
                 Ok(Stmt::Break {
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::If) => {
@@ -281,7 +285,7 @@ impl<'a> Parser<'a> {
                     then_body,
                     else_body,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Do) => {
@@ -294,7 +298,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Do {
                     body,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Print) => {
@@ -312,7 +316,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Print {
                     exprs,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Return) => {
@@ -337,7 +341,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Return {
                     value,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Function) => {
@@ -348,7 +352,7 @@ impl<'a> Parser<'a> {
                     name,
                     expr,
                     loc: at,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Identifier(_)) => {
@@ -364,24 +368,24 @@ impl<'a> Parser<'a> {
                             name,
                             expr: rhs,
                             loc: at,
-                            id: NodeId::mint(),
+                            id: self.mint.mint(),
                         }),
                         Expr::Field { obj, name, .. } => Ok(Stmt::IndexAssign {
                             obj: *obj,
                             key: Expr::String {
                                 value: name,
-                                id: NodeId::mint(),
+                                id: self.mint.mint(),
                             },
                             value: rhs,
                             loc: at,
-                            id: NodeId::mint(),
+                            id: self.mint.mint(),
                         }),
                         Expr::Index { obj, key, .. } => Ok(Stmt::IndexAssign {
                             obj: *obj,
                             key: *key,
                             value: rhs,
                             loc: at,
-                            id: NodeId::mint(),
+                            id: self.mint.mint(),
                         }),
                         _ => Err(ParseError(Diagnostic::syntax("Invalid assignment target"))),
                     }
@@ -389,7 +393,7 @@ impl<'a> Parser<'a> {
                     Ok(Stmt::Expr {
                         expr: lhs,
                         loc: at,
-                        id: NodeId::mint(),
+                        id: self.mint.mint(),
                     })
                 } else if let Expr::Identifier { name, .. } = &lhs {
                     if name == "continue" {
@@ -449,7 +453,7 @@ impl<'a> Parser<'a> {
                         obj: *obj,
                         key: Expr::String {
                             value: name,
-                            id: NodeId::mint(),
+                            id: self.mint.mint(),
                         },
                     });
                 }
@@ -462,7 +466,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(crate::elaborate::desugar_tuple_assign(at, slots, values))
+        Ok(crate::elaborate::desugar_tuple_assign(
+            self.mint, at, slots, values,
+        ))
     }
 
     fn peek_not_block_end(&mut self) -> bool {
@@ -579,7 +585,7 @@ impl<'a> Parser<'a> {
             then_body,
             else_body,
             loc: at,
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         })
     }
 
@@ -613,7 +619,7 @@ impl<'a> Parser<'a> {
                 op: BinOp::Or,
                 left: Box::new(left),
                 right: Box::new(right),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             };
         }
         Ok(left)
@@ -628,7 +634,7 @@ impl<'a> Parser<'a> {
                 op: BinOp::And,
                 left: Box::new(left),
                 right: Box::new(right),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             };
         }
         Ok(left)
@@ -652,7 +658,7 @@ impl<'a> Parser<'a> {
             op,
             left: Box::new(left),
             right: Box::new(right),
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         })
     }
 
@@ -666,7 +672,7 @@ impl<'a> Parser<'a> {
                 op: BinOp::Concat,
                 left: Box::new(left),
                 right: Box::new(right),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             };
         }
         Ok(left)
@@ -686,7 +692,7 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             };
         }
         Ok(left)
@@ -720,7 +726,7 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             };
         }
         Ok(left)
@@ -734,7 +740,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::UnaryOp {
                     op: UnOp::Neg,
                     expr: Box::new(expr),
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Not) => {
@@ -743,7 +749,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::UnaryOp {
                     op: UnOp::Not,
                     expr: Box::new(expr),
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::Len) => {
@@ -752,7 +758,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::UnaryOp {
                     op: UnOp::Len,
                     expr: Box::new(expr),
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             _ => self.parse_postfix(),
@@ -770,7 +776,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::Index {
                         obj: Box::new(expr),
                         key: Box::new(key),
-                        id: NodeId::mint(),
+                        id: self.mint.mint(),
                     };
                 }
                 Some(Token::Dot) => {
@@ -786,7 +792,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::Field {
                         obj: Box::new(expr),
                         name,
-                        id: NodeId::mint(),
+                        id: self.mint.mint(),
                     };
                 }
                 Some(Token::LeftParen) => {
@@ -803,7 +809,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         args,
-                        id: NodeId::mint(),
+                        id: self.mint.mint(),
                     };
                 }
                 _ => return Ok(expr),
@@ -815,38 +821,44 @@ impl<'a> Parser<'a> {
         match self.tokens.next() {
             Some(Token::Integer(val)) => Ok(Expr::Integer {
                 value: val,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }),
             Some(Token::Float(val)) => Ok(Expr::Float {
                 value: val,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }),
             Some(Token::True) => Ok(Expr::Boolean {
                 value: true,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }),
             Some(Token::False) => Ok(Expr::Boolean {
                 value: false,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }),
-            Some(Token::Nil) => Ok(Expr::Nil { id: NodeId::mint() }),
+            Some(Token::Nil) => Ok(Expr::Nil {
+                id: self.mint.mint(),
+            }),
             Some(Token::LeftBrace) => self.parse_table_ctor(),
             Some(Token::String(s)) => Ok(Expr::String {
                 value: s.trim_matches('"').to_string(),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }),
             Some(Token::Identifier(name)) => {
                 if name == "sys_alloc_count" && matches!(self.tokens.peek(), Some(Token::LeftParen))
                 {
                     self.tokens.next();
                     self.expect(Token::RightParen)?;
-                    return Ok(Expr::SysAllocCount { id: NodeId::mint() });
+                    return Ok(Expr::SysAllocCount {
+                        id: self.mint.mint(),
+                    });
                 }
                 if name == "sys_exec_count" && matches!(self.tokens.peek(), Some(Token::LeftParen))
                 {
                     self.tokens.next();
                     self.expect(Token::RightParen)?;
-                    return Ok(Expr::SysExecCount { id: NodeId::mint() });
+                    return Ok(Expr::SysExecCount {
+                        id: self.mint.mint(),
+                    });
                 }
                 if name == "require" && matches!(self.tokens.peek(), Some(Token::LeftParen)) {
                     self.tokens.next();
@@ -866,29 +878,33 @@ impl<'a> Parser<'a> {
                         "ffi" => {}
                         "async" => {
                             self.expect(Token::RightParen)?;
-                            return Ok(Expr::AsyncModule { id: NodeId::mint() });
+                            return Ok(Expr::AsyncModule {
+                                id: self.mint.mint(),
+                            });
                         }
                         other => {
                             self.expect(Token::RightParen)?;
                             return Ok(Expr::Call {
                                 callee: Box::new(Expr::Identifier {
                                     name: "require".to_string(),
-                                    id: NodeId::mint(),
+                                    id: self.mint.mint(),
                                 }),
                                 args: vec![Expr::String {
                                     value: other.to_string(),
-                                    id: NodeId::mint(),
+                                    id: self.mint.mint(),
                                 }],
-                                id: NodeId::mint(),
+                                id: self.mint.mint(),
                             });
                         }
                     }
                     self.expect(Token::RightParen)?;
-                    return Ok(Expr::FfiModule { id: NodeId::mint() });
+                    return Ok(Expr::FfiModule {
+                        id: self.mint.mint(),
+                    });
                 }
                 Ok(Expr::Identifier {
                     name: name.to_string(),
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 })
             }
             Some(Token::LeftParen) => {
@@ -947,7 +963,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Function {
             params,
             body,
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         })
     }
 
@@ -958,7 +974,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::TableCtor {
                 entries: Vec::new(),
                 line: line as u32,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             });
         }
 
@@ -1020,7 +1036,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::TableCtor {
             entries,
             line: line as u32,
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         })
     }
 

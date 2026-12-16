@@ -1,4 +1,4 @@
-use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
+use crate::ast::{CtorKey, Expr, Loc, Mint, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::surface::Surface;
 use crate::visit::{self, Visitor};
@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
-struct Expander {
+struct Expander<'a> {
     surface: Surface,
     module_root: Option<PathBuf>,
     cache: BTreeMap<PathBuf, String>,
@@ -15,12 +15,14 @@ struct Expander {
     counter: usize,
     preamble: Vec<Stmt>,
     diags: Vec<Diagnostic>,
+    mint: &'a mut Mint,
 }
 
 pub fn expand(
     stmts: Vec<Stmt>,
     surface: &Surface,
     module_root: Option<&Path>,
+    mint: &mut Mint,
 ) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
     let mut ex = Expander {
         surface: *surface,
@@ -30,6 +32,7 @@ pub fn expand(
         counter: 0,
         preamble: Vec::new(),
         diags: Vec::new(),
+        mint,
     };
     let mut body = ex.splice_chunk(stmts);
     if ex.diags.is_empty() {
@@ -43,7 +46,7 @@ pub fn expand(
     Err(ex.diags)
 }
 
-impl Expander {
+impl<'a> Expander<'a> {
     fn splice_chunk(&mut self, stmts: Vec<Stmt>) -> Vec<Stmt> {
         let mut out = Vec::with_capacity(stmts.len());
         let mut renames: Vec<(String, String)> = Vec::new();
@@ -167,7 +170,7 @@ impl Expander {
             ))
             .with_site(Some(loc.line as usize))
         })?;
-        let chunk = parse_module(&source, &self.surface).map_err(|ds| {
+        let chunk = parse_module(&source, &self.surface, &mut *self.mint).map_err(|ds| {
             for d in &ds {
                 self.diags
                     .push(Diagnostic::ty(format!("module '{path}': {}", d.text)).with_site(d.site));
@@ -204,7 +207,7 @@ impl Expander {
                 }
             }
         }
-        let chunk = p26_desugar(chunk, &mut self.counter);
+        let chunk = p26_desugar(chunk, &mut self.counter, &mut *self.mint);
         let body = self.splice_chunk(chunk);
         self.stack.pop();
         let i = self.counter;
@@ -216,23 +219,23 @@ impl Expander {
             exprs: vec![Expr::Function {
                 params: Vec::new(),
                 body,
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }],
             loc,
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         });
         self.preamble.push(Stmt::LocalDecl {
             names: vec![cache_name.clone()],
             exprs: vec![Expr::Call {
                 callee: Box::new(Expr::Identifier {
                     name: fn_name,
-                    id: NodeId::mint(),
+                    id: self.mint.mint(),
                 }),
                 args: Vec::new(),
-                id: NodeId::mint(),
+                id: self.mint.mint(),
             }],
             loc,
-            id: NodeId::mint(),
+            id: self.mint.mint(),
         });
         self.cache.insert(resolved, cache_name.clone());
         Ok(cache_name)
@@ -299,7 +302,7 @@ fn ident_ok(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn p26_desugar(stmts: Vec<Stmt>, name_counter: &mut usize) -> Vec<Stmt> {
+fn p26_desugar(stmts: Vec<Stmt>, name_counter: &mut usize, mint: &mut Mint) -> Vec<Stmt> {
     let mut sugar: BTreeMap<usize, (String, String)> = BTreeMap::new();
     let mut fn_exprs: BTreeMap<usize, Expr> = BTreeMap::new();
     for (idx, stmt) in stmts.iter().enumerate() {
@@ -352,7 +355,7 @@ fn p26_desugar(stmts: Vec<Stmt>, name_counter: &mut usize) -> Vec<Stmt> {
                     names: vec![hoisted.clone()],
                     exprs: vec![expr],
                     loc,
-                    id: NodeId::mint(),
+                    id: mint.mint(),
                 });
             }
             if let Stmt::LocalDecl { exprs, .. } = &mut stmt
@@ -363,7 +366,7 @@ fn p26_desugar(stmts: Vec<Stmt>, name_counter: &mut usize) -> Vec<Stmt> {
                         CtorKey::Str(field.clone()),
                         Expr::Identifier {
                             name: hoisted.clone(),
-                            id: NodeId::mint(),
+                            id: mint.mint(),
                         },
                     ));
                 }
@@ -509,7 +512,11 @@ fn rename_in_expr(expr: &mut Expr, from: &str, to: &str) {
     }
 }
 
-fn parse_module(source: &str, surface: &Surface) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
+fn parse_module(
+    source: &str,
+    surface: &Surface,
+    mint: &mut Mint,
+) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
     let src = crate::source::SourceFile::new("<module>", source);
     let out = lexer::lex(&src);
     let mut diagnostics = Vec::new();
@@ -521,7 +528,7 @@ fn parse_module(source: &str, surface: &Surface) -> Result<Vec<Stmt>, Vec<Diagno
         .into_iter()
         .map(|(t, span)| (t, span.start))
         .collect();
-    let mut parser = parser::Parser::new(tokens, &src, surface);
+    let mut parser = parser::Parser::new(tokens, &src, surface, mint);
     let ast = parser.parse_program();
     diagnostics.extend(parser.diagnostics);
     if diagnostics.is_empty() {

@@ -1,5 +1,5 @@
 use crate::analysis;
-use crate::ast::Stmt;
+use crate::ast::{Mint, Stmt};
 use crate::diag::Diagnostic;
 use crate::ir;
 use crate::lexer;
@@ -51,6 +51,14 @@ const FFI_LOAD_EXE_ONLY: &str = "alm compiler error: ffi.load is --exe-only — 
                                  alm_arg_kind/alm_exec, it never loads)";
 
 pub fn front(src: &SourceFile, surface: &Surface) -> FrontOutput {
+    front_with_mint(src, surface, &mut Mint::new())
+}
+
+/// The bridge-facing `front` keeps its signature; a `front()`-only
+/// caller compiles one chunk, so the counter starts at 0 and the
+/// numbers are identical to the pre-Mint eras. `analyze_stage` owns
+/// its Mint so the same counter flows into the require splice.
+fn front_with_mint(src: &SourceFile, surface: &Surface, mint: &mut Mint) -> FrontOutput {
     let out = lexer::lex(src);
     let mut diagnostics = Vec::new();
     if let Some(err) = &out.error {
@@ -61,7 +69,7 @@ pub fn front(src: &SourceFile, surface: &Surface) -> FrontOutput {
         .into_iter()
         .map(|(t, span)| (t, span.start))
         .collect();
-    let mut parser = Parser::new(tokens, src, surface);
+    let mut parser = Parser::new(tokens, src, surface, mint);
     let ast = parser.parse_program();
     diagnostics.extend(parser.diagnostics);
     FrontOutput { ast, diagnostics }
@@ -80,11 +88,13 @@ pub fn analyze_stage(
     standalone: bool,
 ) -> Result<Analyzed, (Stage, Vec<Diagnostic>)> {
     crate::alm_dbgln!("[surface] {surface:?}");
-    let front = front(src, surface);
+    let mut mint = Mint::new();
+    let front = front_with_mint(src, surface, &mut mint);
     if !front.is_ok() {
         return Err((Stage::Front, front.diagnostics));
     }
-    let ast = require::expand(front.ast, surface, module_root).map_err(|d| (Stage::Modules, d))?;
+    let ast = require::expand(front.ast, surface, module_root, &mut mint)
+        .map_err(|d| (Stage::Modules, d))?;
     let ctx = analysis::build_context(&ast);
     let facts = shape::analyze(&ctx, walk_pins, surface);
     if !facts.diagnostics.is_empty() {

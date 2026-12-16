@@ -59,7 +59,7 @@ impl Visitor for Derivation {
             "identity census (H6): stmt id {} appears twice — a cloned subtree \
              reached the tree; one construction mints one node, a re-materialized \
              subtree must be constructed, never cloned",
-            stmt.id().0
+            stmt.id().raw()
         );
         Ok(())
     }
@@ -70,7 +70,7 @@ impl Visitor for Derivation {
             "identity census (H6): expr id {} appears twice — a cloned subtree \
              reached the tree; one construction mints one node, a re-materialized \
              subtree must be constructed, never cloned",
-            expr.id().0
+            expr.id().raw()
         );
         if let Expr::TableCtor { line, .. } = expr {
             self.sites.insert(expr.id(), self.sites.len());

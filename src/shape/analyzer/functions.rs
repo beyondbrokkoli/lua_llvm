@@ -178,7 +178,7 @@ impl Analyzer {
                 &omni::root_faces_of(&self.walk.scopes),
             );
             omni::dump_scopes(
-                &format!("collection fn#{}/body begins", fn_ptr.0),
+                &format!("collection fn#{}/body begins", fn_ptr.raw()),
                 &self.walk.scopes,
             );
         }
@@ -295,7 +295,7 @@ impl Analyzer {
         if omni::enabled() {
             omni::collection_end(fn_ptr, &omni::root_faces_of(&self.walk.scopes));
             omni::dump_scopes(
-                &format!("collection fn#{}/body returns", fn_ptr.0),
+                &format!("collection fn#{}/body returns", fn_ptr.raw()),
                 &self.walk.scopes,
             );
         }

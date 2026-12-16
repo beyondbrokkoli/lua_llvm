@@ -194,7 +194,7 @@ impl Checker {
                 }
                 first = false;
                 s.push_str(&match ptr {
-                    Some(p) => format!("{n}=fn#{}", p.0),
+                    Some(p) => format!("{n}=fn#{}", p.raw()),
                     None => format!("{n}=—"),
                 });
             }
@@ -215,7 +215,7 @@ impl Checker {
                 }
                 first = false;
                 s.push_str(&match ptr {
-                    Some(p) => format!("{n}=fn#{}", p.0),
+                    Some(p) => format!("{n}=fn#{}", p.raw()),
                     None => format!("{n}=—"),
                 });
             }

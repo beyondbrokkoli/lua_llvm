@@ -1,12 +1,39 @@
-use std::sync::atomic::{AtomicU32, Ordering};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(pub u32);
+pub struct NodeId(u32);
 
 impl NodeId {
-    pub fn mint() -> NodeId {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        NodeId(NEXT.fetch_add(1, Ordering::Relaxed))
+    /// The node's raw number — for census and debug messages. Reading
+    /// is legal anywhere; construction is `Mint`'s alone, so no module
+    /// outside this one can forge a `NodeId` from a bare integer.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// node identity is this compilation's: ids are 0..n in deterministic
+/// parse-and-splice order — the main chunk's parse (including parse-time
+/// desugars), then depth-first require resolution (per required module:
+/// parse and module desugar, then its nested requires, then its splice
+/// glue); comparing ids for program order is forbidden — program order is
+/// the CFG's, not the counter's.
+///
+/// Created once per compilation and threaded through the parser, the
+/// desugars and the require splice; minting is `&mut self` and fails
+/// loud on overflow. Not `Clone`: one compilation, one counter.
+#[derive(Debug, Default)]
+pub struct Mint {
+    next: u32,
+}
+
+impl Mint {
+    pub fn new() -> Mint {
+        Mint { next: 0 }
+    }
+
+    pub fn mint(&mut self) -> NodeId {
+        let id = self.next;
+        self.next = self.next.checked_add(1).expect("NodeId overflow");
+        NodeId(id)
     }
 }
 

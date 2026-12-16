@@ -1,7 +1,8 @@
-use crate::ast::{BinOp, Expr, Loc, NodeId, Stmt, UnOp};
+use crate::ast::{BinOp, Expr, Loc, Mint, Stmt, UnOp};
 use std::collections::BTreeSet;
 
 pub fn desugar_numeric_for(
+    mint: &mut Mint,
     at: Loc,
     var: String,
     start: Expr,
@@ -16,9 +17,9 @@ pub fn desugar_numeric_for(
             left: Box::new(limit),
             right: Box::new(Expr::Integer {
                 value: 1,
-                id: NodeId::mint(),
+                id: mint.mint(),
             }),
-            id: NodeId::mint(),
+            id: mint.mint(),
         }
     } else {
         limit
@@ -29,16 +30,16 @@ pub fn desugar_numeric_for(
             op: BinOp::Add,
             left: Box::new(Expr::Identifier {
                 name: var.clone(),
-                id: NodeId::mint(),
+                id: mint.mint(),
             }),
             right: Box::new(Expr::Integer {
                 value: 1,
-                id: NodeId::mint(),
+                id: mint.mint(),
             }),
-            id: NodeId::mint(),
+            id: mint.mint(),
         },
         loc: at,
-        id: NodeId::mint(),
+        id: mint.mint(),
     };
     Stmt::Do {
         body: vec![
@@ -46,41 +47,41 @@ pub fn desugar_numeric_for(
                 names: vec![var.clone()],
                 exprs: vec![start],
                 loc: at,
-                id: NodeId::mint(),
+                id: mint.mint(),
             },
             Stmt::LocalDecl {
                 names: vec![limit_slot.clone()],
                 exprs: vec![latched_limit],
                 loc: at,
-                id: NodeId::mint(),
+                id: mint.mint(),
             },
             Stmt::While {
                 condition: Expr::BinaryOp {
                     op: BinOp::LessThan,
                     left: Box::new(Expr::Identifier {
                         name: var,
-                        id: NodeId::mint(),
+                        id: mint.mint(),
                     }),
                     right: Box::new(Expr::Identifier {
                         name: limit_slot,
-                        id: NodeId::mint(),
+                        id: mint.mint(),
                     }),
-                    id: NodeId::mint(),
+                    id: mint.mint(),
                 },
                 body: vec![
                     Stmt::Do {
                         body,
                         loc: at,
-                        id: NodeId::mint(),
+                        id: mint.mint(),
                     },
                     increment,
                 ],
                 loc: at,
-                id: NodeId::mint(),
+                id: mint.mint(),
             },
         ],
         loc: at,
-        id: NodeId::mint(),
+        id: mint.mint(),
     }
 }
 
@@ -108,7 +109,12 @@ fn prefix_needs_latch(e: &Expr, rebound: &BTreeSet<&str>) -> bool {
     }
 }
 
-pub fn desugar_tuple_assign(at: Loc, targets: Vec<TupleTarget>, values: Vec<Expr>) -> Stmt {
+pub fn desugar_tuple_assign(
+    mint: &mut Mint,
+    at: Loc,
+    targets: Vec<TupleTarget>,
+    values: Vec<Expr>,
+) -> Stmt {
     debug_assert_eq!(
         targets.len(),
         values.len(),
@@ -173,43 +179,45 @@ pub fn desugar_tuple_assign(at: Loc, targets: Vec<TupleTarget>, values: Vec<Expr
         names.push(format!("tuple$t{i}"));
         exprs.push(value);
     }
-    let temp = |name: String| Expr::Identifier {
-        name,
-        id: NodeId::mint(),
-    };
+    fn temp(mint: &mut Mint, name: String) -> Expr {
+        Expr::Identifier {
+            name,
+            id: mint.mint(),
+        }
+    }
+    let mut body = vec![Stmt::LocalDecl {
+        names,
+        exprs,
+        loc: at,
+        id: mint.mint(),
+    }];
     let stores = slots
         .into_iter()
         .enumerate()
         .rev()
         .map(|(i, slot)| match slot {
             Slot::Cell { obj, key } => {
-                let obj = obj.unwrap_or_else(|| temp(format!("tuple$o{i}")));
-                let key = key.unwrap_or_else(|| temp(format!("tuple$k{i}")));
+                let obj = obj.unwrap_or_else(|| temp(mint, format!("tuple$o{i}")));
+                let key = key.unwrap_or_else(|| temp(mint, format!("tuple$k{i}")));
                 Stmt::IndexAssign {
                     obj,
                     key,
-                    value: temp(format!("tuple$t{i}")),
+                    value: temp(mint, format!("tuple$t{i}")),
                     loc: at,
-                    id: NodeId::mint(),
+                    id: mint.mint(),
                 }
             }
             Slot::Name(name) => Stmt::Assignment {
                 name,
-                expr: temp(format!("tuple$t{i}")),
+                expr: temp(mint, format!("tuple$t{i}")),
                 loc: at,
-                id: NodeId::mint(),
+                id: mint.mint(),
             },
         });
-    let mut body = vec![Stmt::LocalDecl {
-        names,
-        exprs,
-        loc: at,
-        id: NodeId::mint(),
-    }];
     body.extend(stores);
     Stmt::Do {
         body,
         loc: at,
-        id: NodeId::mint(),
+        id: mint.mint(),
     }
 }

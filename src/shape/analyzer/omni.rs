@@ -28,7 +28,7 @@ pub(super) type RootFaces = BTreeMap<String, Option<NodeId>>;
 
 fn face(ptr: Option<NodeId>) -> String {
     match ptr {
-        Some(p) => format!("fn#{}", p.0),
+        Some(p) => format!("fn#{}", p.raw()),
         None => "—".to_string(),
     }
 }
@@ -158,7 +158,7 @@ pub(super) fn fmt_ty(t: &Ty) -> String {
         Ty::Any => "any".to_string(),
         Ty::Conflict => "conflict".to_string(),
         Ty::Tbl(e) => format!("tbl({})", fmt_ty(e)),
-        Ty::Closure(p) => format!("fn#{}", p.0),
+        Ty::Closure(p) => format!("fn#{}", p.raw()),
         Ty::Unknown(id) => format!("u#{id}"),
     }
 }
@@ -175,8 +175,8 @@ fn fmt_alias(a: &usize) -> String {
 
 fn fmt_prov(p: &Option<Prov>) -> String {
     match p {
-        Some(Prov::If(n)) => format!("if#{}", n.0),
-        Some(Prov::Call(n)) => format!("call#{}", n.0),
+        Some(Prov::If(n)) => format!("if#{}", n.raw()),
+        Some(Prov::Call(n)) => format!("call#{}", n.raw()),
         None => "—".to_string(),
     }
 }
@@ -346,7 +346,7 @@ pub(super) fn collection_begin(
             o.record(format!(
                 "{} ⚑CHAIN fn#{}/{} froze root fn name(s) {} INTO the chain",
                 o.ctx(),
-                fn_ptr.0,
+                fn_ptr.raw(),
                 chain.len(),
                 frozen_in
                     .iter()
@@ -357,7 +357,7 @@ pub(super) fn collection_begin(
         }
         o.chain_notes.push(format!(
             "fn#{:<4} {:>3} entry(s) · root-fn exclusions: {}",
-            fn_ptr.0,
+            fn_ptr.raw(),
             chain.len(),
             if excluded_root_fns.is_empty() {
                 "∅".to_string()
@@ -367,7 +367,7 @@ pub(super) fn collection_begin(
         ));
         o.collections.push(CollectionStake {
             fn_ptr,
-            label: format!("fn#{} collection", fn_ptr.0),
+            label: format!("fn#{} collection", fn_ptr.raw()),
             root_faces: root_faces.clone(),
             excluded_root_fns: excluded_root_fns.to_vec(),
         });

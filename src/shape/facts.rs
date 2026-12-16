@@ -1,3 +1,9 @@
+// node identity is this compilation's: ids are 0..n in deterministic
+// parse-and-splice order — the main chunk's parse (including parse-time
+// desugars), then depth-first require resolution (per required module:
+// parse and module desugar, then its nested requires, then its splice
+// glue); comparing ids for program order is forbidden — program order is
+// the CFG's, not the counter's. (The minter: `Mint` in `src/ast.rs`.)
 use super::core::LayoutVerdict;
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
