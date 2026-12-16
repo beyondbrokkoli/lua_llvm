@@ -10,6 +10,9 @@ use crate::ir::{
     AnyReg, BasicBlock, BlockId, Bool, DbgBind, Instr, Instruction, Int, IrProgram, NewFlags, Ptr,
     Reg, RegId, RegKind, SourceLoc, TableKey, Terminator, TypedReg, repr_of,
 };
+use crate::shape::BindingKey;
+use crate::shape::own::{ArmTag, PointKey};
+use crate::shape::own_facts::{CellClass, OwnFacts};
 use crate::shape::{
     ArmFreeEntry, BuiltinVerb, DoExitFree, FfiMint, FfiVerb, InstanceId, Keep, KeyLane,
     LayoutVerdict, ReservePlan, ShapeFacts, TagSrc, Ty, pinned_scalar,
@@ -95,6 +98,7 @@ pub struct IrLowerer<'a> {
     reserves: Vec<ActiveReserve>,
     handles: FreeHandles,
     shape: &'a ShapeFacts,
+    own_facts: &'a OwnFacts,
     surface: &'a Surface,
     cur_loc: Option<SourceLoc>,
     ghost_keeps: BTreeMap<usize, Reg<Ptr>>,

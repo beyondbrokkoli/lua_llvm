@@ -472,6 +472,39 @@ struct Acc {
     upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
     foreign_upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
     snapshots: BTreeMap<NodeId, BTreeMap<BindingKey, UpvalSeed>>,
+    /// O2: the lifetime write join — every `LocalDecl`/`Assignment`
+    /// write's value (state + rows), joined per binding (A4/H-2: the
+    /// capture-site classification alone misses declaration and
+    /// rebind states).
+    writes: BTreeMap<BindingKey, CellVal>,
+    /// O2: the bindings' joined state at every reachable point (the
+    /// suppression evidence — the exit points' per-key states).
+    point_states: BTreeMap<PointId, BTreeMap<BindingKey, CellVal>>,
+    /// O2 (C-1): rebind statements whose carrier's pre-overwrite
+    /// state borrowed an upvalue — the legacy rebind grant's release
+    /// of that row is wrong across the capture boundary.
+    rebind_suppressions: BTreeMap<NodeId, BTreeSet<BindingKey>>,
+    /// O2: rebind statements whose carrier's pre-overwrite state was
+    /// `MaybeMoved` — the builder runs the upvalue-intersection test
+    /// and refuses loud when it holds.
+    mixed_rebinds: BTreeMap<NodeId, BTreeSet<BindingKey>>,
+    /// O2 (C-6's predicate): every slot a store displaced, keyed by
+    /// the slot's own (alloc, lane). The durable displacement record —
+    /// a later strong replace resets the slot's `displaced_by`, and
+    /// the routed entry seeds never set it, so the in-state mark
+    /// cannot decide housed-vs-displaced at an exit.
+    displaced_slots: BTreeSet<(AllocId, SlotLane)>,
+    /// O2: the fresh rows this instance received from calls (the
+    /// `Fresh` returns) — the allocs a captured cell may OWN. An
+    /// alloc minted elsewhere (a param seed, an upvalue seed) stays
+    /// the minting instance's: the cell holding it is a borrower.
+    fresh_allocs: BTreeSet<AllocId>,
+    /// O2 (C-6): the CAPTURED cells' overwrites' displaced rows, keyed
+    /// by the cell's key — a captured cell's content change detaches
+    /// the old housing from the owner's tree (a borrower whose housing
+    /// rode it is no longer housed). A body-local's rebind does NOT
+    /// detach anything (the row stays in its owner's tree).
+    capture_displaced: BTreeMap<BindingKey, BTreeSet<AllocId>>,
 }
 
 impl Default for Acc {
@@ -482,6 +515,13 @@ impl Default for Acc {
             upval_displaced: BTreeMap::new(),
             foreign_upval_displaced: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            point_states: BTreeMap::new(),
+            rebind_suppressions: BTreeMap::new(),
+            mixed_rebinds: BTreeMap::new(),
+            displaced_slots: BTreeSet::new(),
+            fresh_allocs: BTreeSet::new(),
+            capture_displaced: BTreeMap::new(),
         }
     }
 }
@@ -518,6 +558,26 @@ pub struct SolveOutput {
     pub exit_states: BTreeMap<BindingKey, OwnState>,
     /// Per binding key: the joined points-to at the exit.
     pub exit_allocs: BTreeMap<BindingKey, BTreeSet<AllocId>>,
+    /// O2: the bindings' joined state at every reachable point (the
+    /// builder reads the exit points' states for the suppression
+    /// derivation and the mixed-exit refusals).
+    pub point_states: BTreeMap<PointId, BTreeMap<BindingKey, CellVal>>,
+    /// O2: the lifetime write join (A4/H-2's full-lifetime
+    /// classification input).
+    pub writes: BTreeMap<BindingKey, CellVal>,
+    /// O2 (C-1): rebind statements whose carrier's pre-overwrite
+    /// state borrowed an upvalue.
+    pub rebind_suppressions: BTreeMap<NodeId, BTreeSet<BindingKey>>,
+    /// O2: rebind statements whose carrier's pre-overwrite state was
+    /// `MaybeMoved` (the builder runs the upvalue-intersection test).
+    pub mixed_rebinds: BTreeMap<NodeId, BTreeSet<BindingKey>>,
+    /// O2 (C-6): every slot a store displaced — the durable
+    /// displacement record the still-housed predicate reads.
+    pub displaced_slots: BTreeSet<(AllocId, SlotLane)>,
+    /// O2: the fresh rows this instance received from calls.
+    pub fresh_allocs: BTreeSet<AllocId>,
+    /// O2 (C-6): the captured cells' overwrites' displaced rows.
+    pub capture_displaced: BTreeMap<BindingKey, BTreeSet<AllocId>>,
     /// Pass B's borrower liveness per reachable point.
     pub live: BTreeMap<PointId, BTreeSet<CellId>>,
 }
@@ -556,6 +616,9 @@ impl<'a> Solver<'a> {
                 }
                 joined
             };
+            // O2: record the bindings' state at this reachable point
+            // (joined — a re-derivation may carry a larger state).
+            self.record_point_state(point, &in_state, &mut acc);
             let out = self.transfer(point, in_state, &mut acc, oracle);
             if out_state[point.raw() as usize] != out {
                 out_state[point.raw() as usize] = out;
@@ -639,10 +702,17 @@ impl<'a> Solver<'a> {
                     state.cells.insert(
                         cell,
                         CellVal {
-                            own: val.own,
+                            own: val.own.clone(),
                             allocs: val.allocs.clone(),
                         },
                     );
+                    // O2: the declaration write joins the lifetime
+                    // classification (A4/H-2).
+                    let joined = acc.writes.entry(key.clone()).or_default();
+                    joined.join(&CellVal {
+                        own: val.own.clone(),
+                        allocs: val.allocs.clone(),
+                    });
                 }
             }
             Stmt::Assignment { name, expr, id, .. } => {
@@ -650,8 +720,55 @@ impl<'a> Solver<'a> {
                 if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
                     && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
                 {
-                    // The rebind kills the old value's ownership (the
-                    // legacy sweep owns its free until O2 reconciles).
+                    // C-1 (O2): the rebind-release suppression reads
+                    // the PRE-overwrite state, after the RHS has
+                    // evaluated (the RHS cannot legally re-enter, but
+                    // the order is the sound one by construction). An
+                    // old value that borrows an upvalue must not be
+                    // released by the legacy rebind grant — the walk
+                    // inside the closure cannot see the creator's
+                    // continued ownership of the row. `MaybeMoved`
+                    // records for the builder's fail-loud test.
+                    let old_val = state.cells.get(&cell).cloned();
+                    if let Some(old) = &old_val {
+                        match &old.own {
+                            OwnState::Borrowed(sources) => {
+                                if sources
+                                    .iter()
+                                    .any(|s| matches!(s, BorrowSource::Upval { .. }))
+                                {
+                                    acc.rebind_suppressions
+                                        .entry(*id)
+                                        .or_default()
+                                        .insert(key.clone());
+                                }
+                            }
+                            OwnState::MaybeMoved => {
+                                acc.mixed_rebinds
+                                    .entry(*id)
+                                    .or_default()
+                                    .insert(key.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    // O2 (C-6): a CAPTURED cell's overwrite detaches
+                    // its old housing from the owner's tree — the
+                    // routed record tells the owner's still-housed
+                    // predicate. A body-local's rebind detaches
+                    // nothing.
+                    if let Some(old) = &old_val
+                        && !old.allocs.is_empty()
+                        && self
+                            .creation_captures
+                            .values()
+                            .any(|m| m.values().any(|k| k == key))
+                    {
+                        acc.capture_displaced
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(old.allocs.iter().copied());
+                    }
                     if let OwnState::Owned = val.own
                         && let Some(src) = val.source_cell
                     {
@@ -660,10 +777,17 @@ impl<'a> Solver<'a> {
                     state.cells.insert(
                         cell,
                         CellVal {
-                            own: val.own,
+                            own: val.own.clone(),
                             allocs: val.allocs.clone(),
                         },
                     );
+                    // O2: the rebind write joins the lifetime
+                    // classification (A4/H-2).
+                    let joined = acc.writes.entry(key.clone()).or_default();
+                    joined.join(&CellVal {
+                        own: val.own.clone(),
+                        allocs: val.allocs.clone(),
+                    });
                 }
             }
             Stmt::IndexAssign {
@@ -809,6 +933,29 @@ impl<'a> Solver<'a> {
 
         // The displacement records: cross-boundary only — a store
         // through a parameter or through a captured alias.
+        //
+        // O2 (C-6): the store's displaced SLOTS ride the output
+        // regardless — the still-housed predicate reads them at the
+        // exits (the in-state `displaced_by` is reset by a later
+        // strong replace and never set by the routed entry seeds).
+        if !displaced.is_empty() {
+            for a in &obj_val.allocs {
+                acc.displaced_slots.insert((*a, lane.clone()));
+            }
+            if !strong {
+                for a in &obj_val.allocs {
+                    let keys: Vec<(AllocId, SlotLane)> = state
+                        .slots
+                        .keys()
+                        .filter(|(alloc, l)| *alloc == *a && l.may_alias(&lane) && *l != lane)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        acc.displaced_slots.insert(k);
+                    }
+                }
+            }
+        }
         if displaced.is_empty() {
             return;
         }
@@ -986,6 +1133,11 @@ impl<'a> Solver<'a> {
                 }
                 let effects = oracle.effects_for(*id, &arg_vals, state);
                 self.apply_call_effects(&effects, &arg_vals, state, acc);
+                if matches!(effects.ret, RetEffect::Fresh(_)) {
+                    // O2: the fresh rows the caller received — the
+                    // allocs its cells may own.
+                    acc.fresh_allocs.extend(effects.ret_allocs.iter().copied());
+                }
                 ExprVal {
                     own: effects.ret.own_state(),
                     allocs: effects.ret_allocs.clone(),
@@ -1152,6 +1304,16 @@ impl<'a> Solver<'a> {
         acc: &mut Acc,
     ) {
         for (i, effect) in effects.param_effects.iter().enumerate() {
+            // O2 (C-6): the callee's displaced slots displace the
+            // CALLER's borrowers' housing — record them (the caller's
+            // own solve sees no store; the displacement rode the call).
+            for site in &effect.displaced {
+                if let Some(arg) = arg_vals.get(i) {
+                    for a in &arg.allocs {
+                        acc.displaced_slots.insert(((*a), site.lane.clone()));
+                    }
+                }
+            }
             // A moved parameter: the caller's argument cell dies and
             // the row lands in the receiving slot.
             for moved in &effect.moved {
@@ -1205,6 +1367,11 @@ impl<'a> Solver<'a> {
                         && let Some(val) = state.cells.get(&cell)
                     {
                         for a in val.allocs.clone() {
+                            // O2 (C-6): the applied displacement
+                            // records its slot — the caller's own
+                            // solve sees no store, but its borrower's
+                            // row just left this slot.
+                            acc.displaced_slots.insert((a, lane.clone()));
                             if site.strong {
                                 state.slots.insert(
                                     (a, lane.clone()),
@@ -1420,6 +1587,23 @@ impl<'a> Solver<'a> {
 
     /// Assembles the outcome: the exit state's per-binding views, the
     /// summary the accumulator joins into, and Pass B's liveness.
+    /// Records the bindings' joined state at a reachable point (O2's
+    /// suppression evidence). Joins monotonically: a re-derivation of
+    /// the same point may carry a larger state, and the converged
+    /// view is what the builder reads.
+    fn record_point_state(&self, point: PointId, state: &PointState, acc: &mut Acc) {
+        let PointState::Reachable(env) = state else {
+            return;
+        };
+        let entry = acc.point_states.entry(point).or_default();
+        for (cell, val) in &env.cells {
+            if let CellKey::Binding(key) = self.arena.cell_key(*cell) {
+                let slot = entry.entry(key.clone()).or_default();
+                slot.join(val);
+            }
+        }
+    }
+
     fn assemble(
         &self,
         exit: PointId,
@@ -1448,6 +1632,7 @@ impl<'a> Solver<'a> {
                 *slot = effect;
             }
         }
+        output.exit_state = exit_state;
         output.summary = InstanceSummary {
             param_effects: param_vec,
             upval_effects: acc.upval_displaced,
@@ -1455,6 +1640,13 @@ impl<'a> Solver<'a> {
         };
         output.foreign_upval_displaced = acc.foreign_upval_displaced;
         output.snapshots = acc.snapshots;
+        output.point_states = acc.point_states;
+        output.writes = acc.writes;
+        output.rebind_suppressions = acc.rebind_suppressions;
+        output.mixed_rebinds = acc.mixed_rebinds;
+        output.displaced_slots = acc.displaced_slots;
+        output.fresh_allocs = acc.fresh_allocs;
+        output.capture_displaced = acc.capture_displaced;
         output.live = live;
         output
     }

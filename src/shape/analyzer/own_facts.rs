@@ -18,7 +18,7 @@
 
 use super::BindingKey;
 use super::own::{AllocId, PointKey, SlotLane};
-use super::own_solve::{InstanceSummary, OwnState};
+use super::own_solve::{InstanceSummary, OwnState, SlotVal};
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::facts::InstanceId;
@@ -103,8 +103,20 @@ pub struct OwnFacts {
     /// Move poisons derived interprocedurally (O4 lights this).
     pub interproc_move_poisons: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>>,
     /// Compile-time refusals the builder derived (O2+; O1 emits
-    /// none — behavior stays byte-identical).
+    /// none — behavior stays byte-identical). Two classes land here:
+    /// a captured cell whose lifetime join is `Conflicted`, and a
+    /// scope exit where a binding's state is `MaybeMoved` with an
+    /// upvalue alias on some reaching path — fail loud, forecloses
+    /// both the silent double-free and the silent leak.
     pub refusals: Vec<Diagnostic>,
+    /// The C-1 rebind-release suppressions: the rebind grant's
+    /// displaced-carrier free is wrong exactly across the capture
+    /// boundary (the walk inside the closure cannot see the creator's
+    /// continued ownership). Per instance, per rebind statement, the
+    /// carrier keys whose pre-rebind state borrows an upvalue. The
+    /// lowerer consults this at the rebind sites; keyed apart from
+    /// `suppressed_exit_frees` (a rebind point is not a scope exit).
+    pub suppressed_rebind_releases: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>>,
     // --- the O1 observation windows (the pins' surface; the
     // lowerer reads none of these this card) ---
     /// Per instance: the summary its body joins into.
@@ -114,6 +126,18 @@ pub struct OwnFacts {
     /// Per instance, per binding key: the rows the binding points to
     /// at the exit.
     pub exit_allocs: BTreeMap<InstanceId, BTreeMap<BindingKey, BTreeSet<AllocId>>>,
+    /// O2's observation window for the still-housed predicate: the
+    /// exit states' slot views (`displaced_by` and the slots' allocs
+    /// at the instance's exit). Never rendered — no raw ids anywhere.
+    pub exit_slots: BTreeMap<InstanceId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
+    /// O2 (C-6): per instance, every slot a store displaced — the
+    /// durable displacement record (a later strong replace resets the
+    /// slot's `displaced_by`; the routed entry seeds never set it).
+    pub displaced_slots: BTreeMap<InstanceId, BTreeSet<(AllocId, SlotLane)>>,
+    /// O2 (C-6): per instance, the rows a CAPTURED cell's overwrite
+    /// displaced (routed home from the callee instances) — a borrower
+    /// whose housing rode them is no longer housed.
+    pub capture_displaced_allocs: BTreeMap<InstanceId, BTreeSet<AllocId>>,
 }
 
 impl OwnFacts {
@@ -287,6 +311,19 @@ pub fn render_own(
                     out,
                     "    {} {}",
                     render_point(point, &line_of),
+                    keys.iter().map(render_key).collect::<Vec<_>>().join(" ")
+                );
+            }
+        }
+        if let Some(rebinds) = facts.suppressed_rebind_releases.get(instance)
+            && !rebinds.is_empty()
+        {
+            let _ = writeln!(out, "  suppressed rebind releases:");
+            for (stmt, keys) in rebinds {
+                let _ = writeln!(
+                    out,
+                    "    @line {} {}",
+                    line_of(*stmt),
                     keys.iter().map(render_key).collect::<Vec<_>>().join(" ")
                 );
             }

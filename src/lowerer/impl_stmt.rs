@@ -94,6 +94,12 @@ impl<'a> IrLowerer<'a> {
                 self.emit_rebind_releases(stmt, false)?;
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
                     for (n, keeps) in names {
+                        // C-1 (O2): the suppressed carrier's grant is
+                        // dropped whole — its keep list spares nothing
+                        // that is not otherwise spared.
+                        if self.is_suppressed_rebind(stmt.id(), n) {
+                            continue;
+                        }
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
                             continue;
@@ -132,8 +138,13 @@ impl<'a> IrLowerer<'a> {
                 }
                 if matches!(expr, Expr::Nil { .. }) {
                     let local = self.peek_var(name)?;
+                    // C-1 (O2): a carrier whose pre-rebind state
+                    // borrowed an upvalue releases nothing here — the
+                    // creator's box or the outer owner frees the row
+                    // (PF-O2-6 measured this spelling's fatal).
+                    let rebind_suppressed = self.is_suppressed_rebind(stmt.id(), name);
                     let table_free = self.shape.is_free(stmt) && local.cell.is_none();
-                    if table_free {
+                    if table_free && !rebind_suppressed {
                         let table = ptr_of(local.reg)?;
                         let keep_regs = self
                             .shape
@@ -149,7 +160,10 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::table_free_except(table, keep_regs));
                         }
                     }
-                    if self.shape.release_sites.contains(&stmt.id()) && local.cell.is_none() {
+                    if self.shape.release_sites.contains(&stmt.id())
+                        && local.cell.is_none()
+                        && !rebind_suppressed
+                    {
                         let table = ptr_of(local.reg)?;
                         if let Some(keeps) = self.shape.release_keeps.get(&stmt.id()) {
                             let keep_regs = self.resolve_keeps(keeps)?;
@@ -169,6 +183,7 @@ impl<'a> IrLowerer<'a> {
                     if let Some(cell) = local.cell
                         && matches!(local.ty, Ty::Tbl(_))
                         && self.shape.is_free(stmt)
+                        && !rebind_suppressed
                     {
                         let keep_regs = self
                             .shape
@@ -222,6 +237,12 @@ impl<'a> IrLowerer<'a> {
                 self.emit_rebind_releases(stmt, true)?;
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
                     for (n, keeps) in names {
+                        // C-1 (O2): the suppressed carrier's grant is
+                        // dropped whole — its keep list spares nothing
+                        // that is not otherwise spared.
+                        if self.is_suppressed_rebind(stmt.id(), n) {
+                            continue;
+                        }
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
                             if displaced.cell_owns || !matches!(displaced.ty, Ty::Tbl(_)) {
@@ -631,7 +652,13 @@ impl<'a> IrLowerer<'a> {
                     for s in body_run {
                         an.lower_stmt(s)?;
                     }
-                    an.emit_scope_frees((stmt.id(), 0))
+                    an.emit_scope_frees(
+                        (stmt.id(), 0),
+                        PointKey::ArmExit {
+                            node: stmt.id(),
+                            arm: ArmTag::LoopBody,
+                        },
+                    )
                 })?;
                 if plan.is_some() {
                     self.reserves.pop();
@@ -864,7 +891,13 @@ impl<'a> IrLowerer<'a> {
                 for s in body {
                     an.lower_stmt(s)?;
                 }
-                an.emit_scope_frees((stmt.id(), 0))
+                an.emit_scope_frees(
+                    (stmt.id(), 0),
+                    PointKey::ArmExit {
+                        node: stmt.id(),
+                        arm: ArmTag::DoBlock,
+                    },
+                )
             })?,
 
             Stmt::Print { exprs, .. } => {
@@ -916,7 +949,7 @@ impl<'a> IrLowerer<'a> {
                     .get(&stmt.id())
                     .cloned()
                     .unwrap_or_default();
-                self.emit_frees(&frees)?;
+                self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 let scope_base = self.break_ctxs.last().expect("checked above").scope_base;
                 self.emit_break_edge_cell_frees(scope_base);
@@ -1034,7 +1067,7 @@ impl<'a> IrLowerer<'a> {
                     .get(&stmt.id())
                     .cloned()
                     .unwrap_or_default();
-                self.emit_frees(&frees)?;
+                self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 self.null_moves_of(stmt)?;
                 if boundary {
@@ -1092,7 +1125,13 @@ impl<'a> IrLowerer<'a> {
                     for s in then_body {
                         an.lower_stmt(s)?;
                     }
-                    an.emit_scope_frees((stmt.id(), 0))
+                    an.emit_scope_frees(
+                        (stmt.id(), 0),
+                        PointKey::ArmExit {
+                            node: stmt.id(),
+                            arm: ArmTag::Then,
+                        },
+                    )
                 })?;
                 let then_end = self.current_block;
                 let then_regs: Vec<(String, AnyReg, Ty, LayoutVerdict)> = phi_order
@@ -1116,7 +1155,13 @@ impl<'a> IrLowerer<'a> {
                     for s in else_body {
                         an.lower_stmt(s)?;
                     }
-                    an.emit_scope_frees((stmt.id(), 1))
+                    an.emit_scope_frees(
+                        (stmt.id(), 1),
+                        PointKey::ArmExit {
+                            node: stmt.id(),
+                            arm: ArmTag::Else,
+                        },
+                    )
                 })?;
                 let else_end = self.current_block;
                 let else_regs: Vec<(String, AnyReg, Ty, LayoutVerdict)> = phi_order

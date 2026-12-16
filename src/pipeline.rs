@@ -122,7 +122,8 @@ pub fn lower_stage(
     source_file: &Path,
     standalone: bool,
 ) -> Result<ir::IrProgram, (Stage, Vec<Diagnostic>)> {
-    let mut ir_lowerer = crate::lowerer::IrLowerer::new(&analyzed.facts, surface);
+    let mut ir_lowerer =
+        crate::lowerer::IrLowerer::new(&analyzed.facts, &analyzed.own_facts, surface);
     let mut ir_program = ir_lowerer.lower_program(&analyzed.ast);
     if !ir_lowerer.diagnostics.is_empty() {
         return Err((Stage::Lower, ir_lowerer.diagnostics));

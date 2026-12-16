@@ -238,7 +238,9 @@ impl<'a> IrLowerer<'a> {
                         an.lower_stmt(s)?;
                     }
                     match scope_key {
-                        Some(key) => an.emit_scope_frees(key),
+                        // O2-Q3: the fn body's exit point names the fn
+                        // node — the suppression map's FnExit key.
+                        Some(key) => an.emit_scope_frees(key, PointKey::FnExit(fn_ptr)),
                         None => Ok(()),
                     }
                 })?;

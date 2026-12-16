@@ -17,13 +17,13 @@
 // demand-solve inside a transfer is just another shared borrow.
 
 use super::BindingKey;
-use super::own::{AllocId, CellId, CellKey, OwnArena, OwnUniverse};
+use super::own::{AllocId, CellId, CellKey, OwnArena, OwnUniverse, PointKey, SlotLane};
 use super::own_cfg::OwnCfg;
 use super::own_cfg::build_cfgs;
 use super::own_facts::{CellClass, OwnFacts};
 use super::own_solve::{
-    CallEffects, CalleeOracle, CellVal, DisplaceSite, EnvState, ExprVal, InstanceSummary,
-    ParamEffect, RetEffect, SolveOutput, Solver, UpvalSeed,
+    BorrowSource, CallEffects, CalleeOracle, CellVal, DisplaceSite, EnvState, ExprVal,
+    InstanceSummary, OwnState, ParamEffect, RetEffect, SolveOutput, Solver, UpvalSeed,
 };
 use crate::analysis::AnalysisContext;
 use crate::ast::{Expr, NodeId, Stmt};
@@ -121,6 +121,16 @@ struct Oracle<'a, 'u> {
     summaries: RefCell<BTreeMap<InstanceId, InstanceSummary>>,
     dirty: RefCell<BTreeSet<InstanceId>>,
     solving: RefCell<Vec<InstanceId>>,
+    /// O2 (C-6): the routed foreign displacements' slots, accumulated
+    /// across the re-solve rounds (the owner's own solve never sees a
+    /// store — the displacement arrives through its entry seed).
+    routed_displaced: RefCell<BTreeMap<InstanceId, BTreeSet<(AllocId, SlotLane)>>>,
+    /// O2 (C-6): the callee's argument-rooted displacements, recorded
+    /// at the call site for the caller's borrowers.
+    caller_displaced: RefCell<BTreeMap<InstanceId, BTreeSet<(AllocId, SlotLane)>>>,
+    /// O2 (C-6): the captured cells' overwrite-displaced rows, routed
+    /// home to the keys' owners.
+    routed_capture_displaced: RefCell<BTreeMap<InstanceId, BTreeSet<AllocId>>>,
 }
 
 impl<'a, 'u> Oracle<'a, 'u> {
@@ -369,10 +379,34 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         for a in &allocs {
                             let slot = p.entry.slots.entry((*a, site.lane.clone())).or_default();
                             slot.allocs.extend(site.stored_allocs.iter().copied());
+                            // C-6: the routed displacement records its
+                            // slot at the owner — the owner's solve
+                            // sees no store (the displacement arrives
+                            // through this very seed).
+                            self.routed_displaced
+                                .borrow_mut()
+                                .entry(*owner)
+                                .or_default()
+                                .insert((*a, site.lane.clone()));
                         }
                     }
                 }
                 to_dirty.push(*owner);
+            }
+        }
+        // C-6: a captured cell's overwrite detached its old housing —
+        // route the rows home to the key's owner (the owner's
+        // still-housed predicate reads them).
+        for (key, allocs) in &output.capture_displaced {
+            for (owner, prep) in &self.prep {
+                if !prep.owned_keys.contains(key) {
+                    continue;
+                }
+                self.routed_capture_displaced
+                    .borrow_mut()
+                    .entry(*owner)
+                    .or_default()
+                    .extend(allocs.iter().copied());
             }
         }
         let _ = id;
@@ -393,21 +427,279 @@ impl<'a, 'u> Oracle<'a, 'u> {
     /// Assembles the transport facts from the converged outcomes.
     fn assemble(&self) -> OwnFacts {
         let mut facts = OwnFacts::empty();
+        let lines = super::own_facts::line_index(self.inputs.ast);
+        let captured: BTreeSet<BindingKey> = self
+            .creation_captures
+            .values()
+            .flat_map(|m| m.values().cloned())
+            .collect();
         let outcomes = self.outcomes.borrow();
+        let mut mixed: BTreeMap<InstanceId, BTreeMap<BindingKey, u32>> = BTreeMap::new();
+        // The snapshot-only face joins (A4's refusal scope): a
+        // CONFLICTED lifetime join that the snapshots alone produce is
+        // a simultaneous-capture conflict — refuse loud. A conflict
+        // the WRITES introduce is a rebind epoch (the cell's face
+        // changed over its lifetime) — the legacy rebind machinery
+        // owns those faces until O4, and the lowerer's `!rebound`
+        // guard keeps the boxed cell on the legacy path.
+        let mut snapshot_class: BTreeMap<(InstanceId, BindingKey), CellClass> = BTreeMap::new();
         for (id, output) in outcomes.iter() {
             facts.summaries.insert(*id, output.summary.clone());
             facts.exit_states.insert(*id, output.exit_states.clone());
             facts.exit_allocs.insert(*id, output.exit_allocs.clone());
+            if let Some(state) = &output.exit_state {
+                facts.exit_slots.insert(*id, state.slots.clone());
+            }
+            let mut slots = output.displaced_slots.clone();
+            if let Some(routed) = self.routed_displaced.borrow().get(id) {
+                slots.extend(routed.iter().cloned());
+            }
+            if let Some(caller_side) = self.caller_displaced.borrow().get(id) {
+                slots.extend(caller_side.iter().cloned());
+            }
+            facts.displaced_slots.insert(*id, slots);
+            if let Some(routed) = self.routed_capture_displaced.borrow().get(id) {
+                facts.capture_displaced_allocs.insert(*id, routed.clone());
+            }
         }
         for (id, output) in outcomes.iter() {
+            // The owner-cell classification (O2-Q2): the FULL
+            // lifetime join (A4/H-2) — the declaration and rebind
+            // writes first, then the creation snapshots. Only
+            // captured keys classify (the lowerer consults boxed
+            // cells; non-captured locals stay off the dump).
+            //
+            // The provenance rule (measured P6c): a cell owns only
+            // the rows its own instance minted — the local ctor
+            // allocations — or received as `Fresh` returns. A row
+            // minted elsewhere and passed in (a param seed, an
+            // upvalue seed) stays the minting instance's: the
+            // `BoxedOwner` flip on such a cell makes the box's
+            // runtime sweep free a row the minting instance's own
+            // root free frees too (the P6c factory double free).
+            let ownable: BTreeSet<AllocId> = self
+                .prep
+                .get(id)
+                .map(|p| p.local_allocs.clone())
+                .unwrap_or_default();
+            let class_of = |state: &OwnState, allocs: &BTreeSet<AllocId>| -> CellClass {
+                if matches!(state, OwnState::Owned)
+                    && !allocs.is_empty()
+                    && !allocs
+                        .iter()
+                        .all(|a| ownable.contains(a) || output.fresh_allocs.contains(a))
+                {
+                    CellClass::BoxedBorrower
+                } else {
+                    CellClass::of_own_state(state)
+                }
+            };
+            for (key, val) in &output.writes {
+                if !captured.contains(key) {
+                    continue;
+                }
+                let class = class_of(&val.own, &val.allocs);
+                let entry = facts.cell_classes.entry(*id).or_default();
+                let slot = entry.entry(key.clone()).or_insert(CellClass::Unclassified);
+                *slot = CellClass::join(*slot, class);
+            }
             for snaps in output.snapshots.values() {
                 for (key, seed) in snaps {
-                    let class = CellClass::of_own_state(&seed.val.own);
+                    let class = class_of(&seed.val.own, &seed.val.allocs);
                     let entry = facts.cell_classes.entry(*id).or_default();
                     let slot = entry.entry(key.clone()).or_insert(CellClass::Unclassified);
                     *slot = CellClass::join(*slot, class);
+                    let snap = snapshot_class
+                        .entry((*id, key.clone()))
+                        .or_insert(CellClass::Unclassified);
+                    *snap = CellClass::join(*snap, class);
                 }
             }
+            // The exit-free suppressions (O2-Q3): per instance, per
+            // scope/diverting exit point, every binding whose state
+            // borrows an upvalue. A `MaybeMoved` state whose rows
+            // intersect the instance's upvalue seeds refuses loud.
+            let arena = self.arenas[id];
+            let cfg = self.cfgs[id];
+            let upval_allocs: BTreeSet<AllocId> = self
+                .pending
+                .borrow()
+                .get(id)
+                .map(|p| {
+                    p.upvals
+                        .values()
+                        .flat_map(|s| s.val.allocs.iter().copied())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for point in cfg.rpo() {
+                let Some(states) = output.point_states.get(point) else {
+                    continue;
+                };
+                let pt = arena.point_key(*point);
+                let candidate = match pt {
+                    PointKey::FnExit(_) | PointKey::ArmExit { .. } => true,
+                    PointKey::RootExit => true,
+                    PointKey::Before(stmt) => matches!(
+                        self.prep[id].stmts.get(stmt),
+                        Some(Stmt::Return { .. } | Stmt::Break { .. })
+                    ),
+                    _ => false,
+                };
+                if !candidate {
+                    continue;
+                }
+                for (key, val) in states {
+                    match &val.own {
+                        OwnState::Borrowed(sources) => {
+                            // The alias-of-upvalue class (O2-Q3): any
+                            // exit whose carrier borrows an upvalue
+                            // discharges the free. At the ROOT exit
+                            // the still-housed SLOT borrowers join
+                            // (C-6, measured): the env teardown's
+                            // sweep frees the owner's tree without
+                            // the root plan's borrower keeps, so a
+                            // still-housed borrower's death free
+                            // double-frees the row it borrows
+                            // (c5run/p5live at the cut SHAs — the
+                            // detached borrowers stay: their row's
+                            // only free is their own death free, the
+                            // subset test fails and they are not
+                            // suppressed).
+                            let suppress = if matches!(pt, PointKey::RootExit) {
+                                let upval = sources
+                                    .iter()
+                                    .any(|s| matches!(s, BorrowSource::Upval { .. }));
+                                let covered = sources.iter().any(|s| match s {
+                                    BorrowSource::Slot { alloc, .. } => {
+                                        covered_by_owner_box(&facts, id, alloc)
+                                    }
+                                    _ => false,
+                                });
+                                upval || (still_housed(&facts, id, key) && covered)
+                            } else {
+                                sources
+                                    .iter()
+                                    .any(|s| matches!(s, BorrowSource::Upval { .. }))
+                            };
+                            if suppress {
+                                facts
+                                    .suppressed_exit_frees
+                                    .entry(*id)
+                                    .or_default()
+                                    .entry(*pt)
+                                    .or_default()
+                                    .insert(key.clone());
+                            }
+                        }
+                        OwnState::MaybeMoved
+                            if val.allocs.iter().any(|a| upval_allocs.contains(a)) =>
+                        {
+                            let line = match pt {
+                                PointKey::FnExit(f) | PointKey::Before(f) => {
+                                    lines.get(f).copied().unwrap_or(0)
+                                }
+                                PointKey::ArmExit { node, .. } => {
+                                    lines.get(node).copied().unwrap_or(0)
+                                }
+                                _ => 0,
+                            };
+                            mixed
+                                .entry(*id)
+                                .or_default()
+                                .entry(key.clone())
+                                .or_insert(line);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // The C-1 rebind suppressions ride the outcomes directly.
+            if !output.rebind_suppressions.is_empty() {
+                facts
+                    .suppressed_rebind_releases
+                    .insert(*id, output.rebind_suppressions.clone());
+            }
+            // The MaybeMoved pre-rebind states refuse through the
+            // same upvalue-intersection test.
+            for (stmt, keys) in &output.mixed_rebinds {
+                for key in keys {
+                    let intersects = output
+                        .point_states
+                        .iter()
+                        .filter(|(p, _)| {
+                            matches!(arena.point_key(**p), PointKey::Before(s) if s == stmt)
+                        })
+                        .any(|(_, states)| {
+                            states
+                                .get(key)
+                                .is_some_and(|v| v.allocs.iter().any(|a| upval_allocs.contains(a)))
+                        });
+                    if intersects {
+                        let line = lines.get(stmt).copied().unwrap_or(0);
+                        mixed
+                            .entry(*id)
+                            .or_default()
+                            .entry(key.clone())
+                            .or_insert(line);
+                    }
+                }
+            }
+        }
+        // The fail-loud refusals: a captured cell whose lifetime join
+        // is `Conflicted` (owned on one path, borrowed on another),
+        // and the mixed exits/rebinds above. Deterministic order, one
+        // diagnostic per (text, line) — a body shared across
+        // instances refuses once.
+        let mut refusals: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (_, keys) in mixed {
+            let line = *keys.values().next().expect("a recorded line");
+            for (key, _) in keys {
+                refusals.insert((
+                    format!(
+                        "cannot statically decide ownership of '{}' at scope \
+                         exit — the alias of the captured cell owns a fresh \
+                         row on one path and borrows the cell on another",
+                        key.name.as_ref()
+                    ),
+                    line as usize,
+                ));
+            }
+        }
+        for (id, map) in &facts.cell_classes {
+            for (key, class) in map {
+                if *class != CellClass::Conflicted {
+                    continue;
+                }
+                // A4's refusal scope: only the snapshots' SIMULTANEOUS
+                // conflict refuses — a write-driven (rebind-epoch)
+                // conflict rides the legacy rebind machinery until O4
+                // (the lowerer's `!rebound` guard keeps the boxed cell
+                // on the legacy path).
+                if snapshot_class.get(&(*id, key.clone())) != Some(&CellClass::Conflicted) {
+                    continue;
+                }
+                let line = self
+                    .creation_captures
+                    .iter()
+                    .find(|(_, caps)| caps.values().any(|k| k == key))
+                    .and_then(|(fn_node, _)| lines.get(fn_node).copied())
+                    .unwrap_or(0);
+                refusals.insert((
+                    format!(
+                        "'{}' is captured with conflicting ownership faces \
+                         — the cell owns its row on one path and borrows \
+                         it on another",
+                        key.name.as_ref()
+                    ),
+                    line as usize,
+                ));
+            }
+        }
+        for (text, line) in refusals {
+            facts
+                .refusals
+                .push(Diagnostic::lifetime(text).with_site(Some(line)));
         }
         facts
     }
@@ -431,9 +723,20 @@ impl CalleeOracle for Oracle<'_, '_> {
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default();
         if children.is_empty() {
+            // O2's Conflicted guard: a call with no minted kids (a
+            // builtin, an ffi verb, any non-closure callee) has a
+            // STATIC ret — constant across re-solves, so mapping it
+            // to `NonTable` is monotone. `Unknown` here would map to
+            // `MaybeMoved` (the O1.5 top) and classify any captured
+            // cell fed by the call as `Conflicted` — a false refusal
+            // on every scalar call and on ffi mints, whose cells stay
+            // on the legacy path exactly as today. `NonTable` is
+            // exact for the scalars and conservative-silent for the
+            // table-valued mints (their classification is not this
+            // card's ruled scope).
             return CallEffects {
                 param_effects: Vec::new(),
-                ret: RetEffect::Unknown,
+                ret: RetEffect::NonTable,
                 ret_allocs: BTreeSet::new(),
                 upval_displaced: BTreeMap::new(),
             };
@@ -445,6 +748,26 @@ impl CalleeOracle for Oracle<'_, '_> {
         for callee in children {
             self.seed_callee(callee, args, state);
             let summary = self.ensure_solved(callee);
+            // O2 (C-6): the callee's displacement of an
+            // argument-rooted slot displaces the caller's borrowers'
+            // housing too — the caller's own solve sees no store (the
+            // store rode the call, through whatever alias spelling the
+            // callee's body used).
+            let callee_slots = self
+                .outcomes
+                .borrow()
+                .get(&callee)
+                .map(|o| o.displaced_slots.clone())
+                .unwrap_or_default();
+            for (alloc, lane) in &callee_slots {
+                if args.iter().any(|arg| arg.allocs.contains(alloc)) {
+                    self.caller_displaced
+                        .borrow_mut()
+                        .entry(caller)
+                        .or_default()
+                        .insert((*alloc, lane.clone()));
+                }
+            }
             if param_effects.len() < summary.param_effects.len() {
                 param_effects.resize(summary.param_effects.len(), ParamEffect::default());
             }
@@ -549,6 +872,9 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
         summaries: RefCell::new(BTreeMap::new()),
         dirty: RefCell::new(BTreeSet::new()),
         solving: RefCell::new(Vec::new()),
+        routed_displaced: RefCell::new(BTreeMap::new()),
+        caller_displaced: RefCell::new(BTreeMap::new()),
+        routed_capture_displaced: RefCell::new(BTreeMap::new()),
     };
 
     let mut round = 0usize;
@@ -1076,11 +1402,122 @@ fn owned_keys_of(
     out
 }
 
-/// The Step 5.5 reconciliation — the no-op O1 lands; O2 lights it per
-/// residual class (the alias-of-upvalue exit suppression first).
+/// The Step 5.5 reconciliation (O2 lights it): the fail-loud
+/// refusals join the compile's diagnostics (the pipeline halts at
+/// `Stage::Analyze` — before any lowering), and the still-housed
+/// `BoxedBorrower` keys leave `poisoned_cell_frees` (C-2: the
+/// teardown's second free half of the borrower-cell spellings
+/// disappears; a displaced borrower stays — its detached row's only
+/// free is the teardown).
 pub(super) fn reconcile(
-    _facts: &OwnFacts,
-    _own: &mut super::OwnershipState,
-    _diagnostics: &mut Vec<Diagnostic>,
+    facts: &OwnFacts,
+    own: &mut super::OwnershipState,
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
+    diagnostics.extend(facts.refusals.iter().cloned());
+    let mut pruned: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (depth, name) in &own.poisoned_cell_frees {
+        let mut entries: Vec<(&InstanceId, &BindingKey)> = Vec::new();
+        let mut all_borrowers = true;
+        for (inst, map) in &facts.cell_classes {
+            for (key, class) in map {
+                if key.depth != *depth || key.name.as_ref() != name.as_str() {
+                    continue;
+                }
+                if *class != CellClass::BoxedBorrower {
+                    all_borrowers = false;
+                }
+                entries.push((inst, key));
+            }
+        }
+        if entries.is_empty() || !all_borrowers {
+            continue;
+        }
+        if entries
+            .iter()
+            .any(|(inst, key)| !still_housed(facts, inst, key))
+        {
+            continue;
+        }
+        pruned.insert((*depth, name.clone()));
+    }
+    for key in pruned {
+        own.poisoned_cell_frees.remove(&key);
+    }
+}
+
+/// The C-6 coverage check: the borrowed row must hang in a tree the
+/// ENV teardown's sweep frees — a captured `BoxedOwner` cell's tree —
+/// for the borrower's own root free to be dischargeable. A borrower
+/// of a statement temp's row or of a detached row has no such sweep:
+/// its own death free is the row's only free and must fire.
+fn covered_by_owner_box(facts: &OwnFacts, inst: &InstanceId, alloc: &AllocId) -> bool {
+    let classes = facts.cell_classes.get(inst);
+    let allocs = facts.exit_allocs.get(inst);
+    classes.is_some_and(|m| {
+        m.iter().any(|(key, class)| {
+            *class == CellClass::BoxedOwner
+                && allocs
+                    .and_then(|a| a.get(key))
+                    .is_some_and(|rows| rows.contains(alloc))
+        })
+    })
+}
+
+/// The C-2 still-housed predicate: the borrower's exit state borrows
+/// through slots or parameters only (an upvalue source never prunes —
+/// O3 tracks transitive upvalue-slot displacement), every named slot
+/// is undisplaced at the exit, and the binding's rows still sit in
+/// those slots. The subset test is the load-bearing half: a displaced
+/// slot no longer holds the old row, so `exit_allocs[key] ⊆
+/// slot.allocs` fails even where a routed displacement cleared
+/// `displaced_by` at the call boundary.
+fn still_housed(facts: &OwnFacts, inst: &InstanceId, key: &BindingKey) -> bool {
+    let Some(state) = facts.exit_states.get(inst).and_then(|m| m.get(key)) else {
+        return false;
+    };
+    let OwnState::Borrowed(sources) = state else {
+        return false;
+    };
+    if sources.is_empty() {
+        return false;
+    }
+    let slots = facts.exit_slots.get(inst);
+    let allocs = facts.exit_allocs.get(inst).and_then(|m| m.get(key));
+    let displaced = facts.displaced_slots.get(inst);
+    let capture_dead = facts.capture_displaced_allocs.get(inst);
+    for source in sources {
+        match source {
+            BorrowSource::Slot { alloc, lane } => {
+                // The housing row itself was detached by a captured
+                // cell's overwrite (routed home from the callee) — the
+                // borrower's slot no longer hangs in any live tree.
+                if capture_dead.is_some_and(|d| d.contains(alloc)) {
+                    return false;
+                }
+                // C-6: the durable displacement record — the slot this
+                // borrow names must never have been displaced in this
+                // instance's solve (the in-state `displaced_by` is
+                // reset by a later strong replace and never set by the
+                // routed entry seeds).
+                if displaced.is_some_and(|d| d.contains(&(*alloc, lane.clone()))) {
+                    return false;
+                }
+                let Some(sv) = slots.and_then(|m| m.get(&(*alloc, lane.clone()))) else {
+                    return false;
+                };
+                if !sv.displaced_by.is_empty() {
+                    return false;
+                }
+                if let Some(rows) = allocs
+                    && !rows.iter().all(|a| sv.allocs.contains(a))
+                {
+                    return false;
+                }
+            }
+            BorrowSource::Param(_) => {}
+            BorrowSource::Upval { .. } => return false,
+        }
+    }
+    true
 }

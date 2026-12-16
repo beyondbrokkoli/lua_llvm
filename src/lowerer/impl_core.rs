@@ -1,7 +1,7 @@
 use super::*;
 
 impl<'a> IrLowerer<'a> {
-    pub fn new(shape: &'a ShapeFacts, surface: &'a Surface) -> Self {
+    pub fn new(shape: &'a ShapeFacts, own_facts: &'a OwnFacts, surface: &'a Surface) -> Self {
         Self {
             blocks: vec![BasicBlock::new(0)],
             diagnostics: Vec::new(),
@@ -10,6 +10,7 @@ impl<'a> IrLowerer<'a> {
             scopes: vec![BTreeMap::new()],
             reserves: Vec::new(),
             shape,
+            own_facts,
             surface,
             cur_loc: None,
             handles: FreeHandles {
@@ -214,16 +215,76 @@ impl<'a> IrLowerer<'a> {
         r
     }
 
-    pub(super) fn emit_scope_frees(&mut self, key: (NodeId, u8)) -> Result<(), LowerError> {
+    /// The current lowering instance: the inlined body's minted kid
+    /// (the pack's §2.2 seam); ROOT for the outermost extent.
+    pub(super) fn current_instance(&self) -> InstanceId {
+        self.instance_chain
+            .last()
+            .copied()
+            .unwrap_or(InstanceId::ROOT)
+    }
+
+    /// The carrier's reconstituted binding key at the free's site
+    /// (PF-O2-3: the walk's and the lowerer's scope stacks bump depth
+    /// and generation together).
+    fn suppressed_key_of(&self, carrier: &str) -> Option<BindingKey> {
+        let local = self.peek_var(carrier).ok()?;
+        Some(BindingKey {
+            depth: self.cur_walk_depth(),
+            name: carrier.into(),
+            generation: local.binding_gen,
+        })
+    }
+
+    /// O2-Q3: the alias-of-upvalue discharge — a scope/diverting exit
+    /// free whose carrier borrows an upvalue is dropped (the box's
+    /// own teardown or the outer owner frees the row exactly once).
+    /// The decision is the carrier's STATE at the exit, never its
+    /// name (P5's `u` rebinds to an owned row — a name-based rule
+    /// would leak it).
+    pub(super) fn is_suppressed_exit(&self, pt: &PointKey, carrier: &str) -> bool {
+        let Some(key) = self.suppressed_key_of(carrier) else {
+            return false;
+        };
+        self.own_facts
+            .suppressed_exit_frees
+            .get(&self.current_instance())
+            .and_then(|m| m.get(pt))
+            .is_some_and(|keys| keys.contains(&key))
+    }
+
+    /// C-1: the rebind-release suppression — the carrier's
+    /// pre-rebind state borrowed an upvalue, so the legacy rebind
+    /// grant's release of that row is wrong across the capture
+    /// boundary (the creator's box or the outer owner frees it).
+    pub(super) fn is_suppressed_rebind(&self, stmt: NodeId, carrier: &str) -> bool {
+        let Some(key) = self.suppressed_key_of(carrier) else {
+            return false;
+        };
+        self.own_facts
+            .suppressed_rebind_releases
+            .get(&self.current_instance())
+            .and_then(|m| m.get(&stmt))
+            .is_some_and(|keys| keys.contains(&key))
+    }
+
+    pub(super) fn emit_scope_frees(
+        &mut self,
+        key: (NodeId, u8),
+        pt: PointKey,
+    ) -> Result<(), LowerError> {
         let frees = self
             .shape
             .do_exit_frees
             .get(&key)
             .cloned()
             .unwrap_or_default();
-        self.emit_frees(&frees)?;
+        self.emit_frees(&frees, &pt)?;
         if let Some(arms) = self.shape.arm_do_exit_frees.get(&key) {
             for e in arms {
+                if self.is_suppressed_exit(&pt, &e.carrier) {
+                    continue;
+                }
                 self.emit_arm_free(e)?;
             }
         }
@@ -314,6 +375,12 @@ impl<'a> IrLowerer<'a> {
             return Ok(());
         };
         for name in names {
+            // C-1 (O2): the suppressed carrier's release is dropped
+            // whole — the creator's box or the outer owner frees the
+            // row exactly once.
+            if self.is_suppressed_rebind(stmt.id(), name) {
+                continue;
+            }
             let displaced = self.peek_var(name)?;
             if displaced.cell.is_some() {
                 if !unbox_boxed || displaced.cell_owns || !matches!(displaced.ty, Ty::Tbl(_)) {
@@ -365,7 +432,11 @@ impl<'a> IrLowerer<'a> {
         ptr_of(v)
     }
 
-    pub(super) fn emit_frees(&mut self, frees: &[DoExitFree]) -> Result<(), LowerError> {
+    pub(super) fn emit_frees(
+        &mut self,
+        frees: &[DoExitFree],
+        pt: &PointKey,
+    ) -> Result<(), LowerError> {
         let mut plain: Vec<Reg<Ptr>> = Vec::new();
         let mut kept: Vec<(Reg<Ptr>, Vec<Reg<Ptr>>)> = Vec::new();
         let mut releases: Vec<Reg<Ptr>> = Vec::new();
@@ -379,6 +450,14 @@ impl<'a> IrLowerer<'a> {
                      (the Extraction Law)",
                     f.carrier
                 );
+            }
+            // O2-Q3: the suppressed carrier's entry is dropped whole —
+            // every other entry's keeps ride untouched (H-7). The
+            // check sits before the cell/keeps machinery (PF-O2-5's
+            // note) and after the Extraction Law's unconditional
+            // panic.
+            if self.is_suppressed_exit(pt, &f.carrier) {
+                continue;
             }
             let table = if carrier.cell.is_some() {
                 if carrier.cell_owns || !matches!(carrier.ty, Ty::Tbl(_)) {
@@ -451,7 +530,7 @@ impl<'a> IrLowerer<'a> {
                 }
             }
         }
-        self.emit_frees(&self.shape.root_exit_frees)?;
+        self.emit_frees(&self.shape.root_exit_frees, &PointKey::RootExit)?;
         let arms = self.shape.arm_root_exit_frees.clone();
         for e in &arms {
             self.emit_arm_free(e)?;
@@ -580,7 +659,62 @@ impl<'a> IrLowerer<'a> {
         ) && self
             .captured
             .contains(&(self.cur_walk_depth(), name.clone()));
-        let owns = owns_row && matches!(ty, Ty::Tbl(_)) && !self.rebound.contains(&name);
+        // O2-Q2: the owner-cell classification replaces the syntactic
+        // `owns_row` verdict for boxed table cells. The lookup key is
+        // the current instance + the binding's reconstituted key
+        // (PF-O2-3: the walk's and the lowerer's scope stacks bump
+        // depth and generation together). `Conflicted` never reaches
+        // here — the reconcile refused the compile (the pipeline
+        // halts at Stage::Analyze). `Unclassified`/miss (the gated-off
+        // `OwnFacts::empty()`, or a non-captured cell) falls back to
+        // the legacy syntactic verdict exactly. The `!rebound` guard
+        // is PRESERVED (A4: rebind-on-owning-box is O4's to lower).
+        let mut owns = owns_row && matches!(ty, Ty::Tbl(_)) && !self.rebound.contains(&name);
+        if boxed && matches!(ty, Ty::Tbl(_)) {
+            let inst = self
+                .instance_chain
+                .last()
+                .copied()
+                .unwrap_or(InstanceId::ROOT);
+            let key = BindingKey {
+                depth: self.cur_walk_depth(),
+                name: name.as_str().into(),
+                generation: binding_gen,
+            };
+            if let Some(class) = self
+                .own_facts
+                .cell_classes
+                .get(&inst)
+                .and_then(|m| m.get(&key))
+            {
+                match class {
+                    CellClass::BoxedOwner => {
+                        if !self.rebound.contains(&name) {
+                            owns = true;
+                        }
+                    }
+                    CellClass::BoxedBorrower => {
+                        owns = false;
+                    }
+                    CellClass::Conflicted => {
+                        // A write-driven (rebind-epoch) conflict reaches
+                        // here with the name rebound: the legacy rebind
+                        // machinery owns those faces until O4 — fall
+                        // back to the legacy verdict. A non-rebound
+                        // Conflicted is unreachable (the reconcile
+                        // refused the compile before any lowering).
+                        if !self.rebound.contains(&name) {
+                            panic!(
+                                "'{name}' is captured with conflicting ownership \
+                                 faces — the reconcile refuses this compile before \
+                                 any lowering runs"
+                            );
+                        }
+                    }
+                    CellClass::Unclassified | CellClass::StackLocal => {}
+                }
+            }
+        }
         let (bind_reg, cell) = if boxed {
             let box_id = self.next_reg();
             let box_reg = Reg::new(box_id);
