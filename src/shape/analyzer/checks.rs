@@ -84,8 +84,11 @@ impl Analyzer {
                     self.check_uses(rec, a)?;
                 }
             }
+            Expr::Field { obj, .. } => {
+                self.check_table_use(rec, obj)?;
+                self.check_uses(rec, obj)?;
+            }
             Expr::Function { .. }
-            | Expr::Field { .. }
             | Expr::Integer { .. }
             | Expr::Float { .. }
             | Expr::Boolean { .. }
