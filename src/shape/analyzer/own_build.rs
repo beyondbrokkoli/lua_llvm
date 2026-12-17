@@ -23,7 +23,7 @@ use super::own_cfg::build_cfgs;
 use super::own_facts::{CellClass, OwnFacts};
 use super::own_solve::{
     BorrowSource, CallEffects, CalleeOracle, CellVal, DisplaceSite, EnvState, ExprVal,
-    InstanceSummary, OwnState, ParamEffect, RetEffect, SolveOutput, Solver, UpvalSeed,
+    InstanceSummary, OwnState, ParamEffect, RetEffect, SlotVal, SolveOutput, Solver, UpvalSeed,
 };
 use crate::analysis::AnalysisContext;
 use crate::ast::{Expr, NodeId, Stmt};
@@ -477,19 +477,30 @@ impl<'a, 'u> Oracle<'a, 'u> {
             // `BoxedOwner` flip on such a cell makes the box's
             // runtime sweep free a row the minting instance's own
             // root free frees too (the P6c factory double free).
+            //
+            // O2.5 (B2): the split is MONOTONE — a join that grows
+            // `allocs` from ownable to ownable+foreign rises to
+            // `Conflicted` (the write-driven conflict rides the
+            // legacy rebind machinery via the lowerer's `!rebound`
+            // guard), never sideways to `BoxedBorrower`.
             let ownable: BTreeSet<AllocId> = self
                 .prep
                 .get(id)
                 .map(|p| p.local_allocs.clone())
                 .unwrap_or_default();
             let class_of = |state: &OwnState, allocs: &BTreeSet<AllocId>| -> CellClass {
-                if matches!(state, OwnState::Owned)
-                    && !allocs.is_empty()
-                    && !allocs
+                if matches!(state, OwnState::Owned) && !allocs.is_empty() {
+                    let any_ownable = allocs
                         .iter()
-                        .all(|a| ownable.contains(a) || output.fresh_allocs.contains(a))
-                {
-                    CellClass::BoxedBorrower
+                        .any(|a| ownable.contains(a) || output.fresh_allocs.contains(a));
+                    let any_foreign = allocs
+                        .iter()
+                        .any(|a| !ownable.contains(a) && !output.fresh_allocs.contains(a));
+                    match (any_ownable, any_foreign) {
+                        (true, true) => CellClass::Conflicted,
+                        (false, true) => CellClass::BoxedBorrower,
+                        _ => CellClass::BoxedOwner,
+                    }
                 } else {
                     CellClass::of_own_state(state)
                 }
@@ -532,6 +543,12 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         .collect()
                 })
                 .unwrap_or_default();
+            // O2.5 (A1/A2): the RootExit discharge's roots — the rows
+            // the ENV teardown's sweep frees at this instance's exit
+            // (the captured `BoxedOwner` cells' exit rows, minus the
+            // capture-detached). The reachability test below walks
+            // the undisplaced live slot edges out of these roots.
+            let box_roots = sweep_roots(&facts, id, false);
             for point in cfg.rpo() {
                 let Some(states) = output.point_states.get(point) else {
                     continue;
@@ -566,21 +583,46 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             // only free is their own death free, the
                             // subset test fails and they are not
                             // suppressed).
+                            //
+                            // O2.5 (A1/A2): the discharge is
+                            // ALL-SOURCES, and the slot coverage is
+                            // the G_live reachability — every source
+                            // must be an upvalue (whose box teardown
+                            // frees the row) or a live undisplaced
+                            // slot edge whose housing hangs in a
+                            // swept tree reachable from the
+                            // BoxedOwner roots. The per-source test
+                            // replaces the 1-hop `covered_by_owner_box`
+                            // (a depth-2 descendant's housing hung two
+                            // hops deep in the owner's tree and the
+                            // 1-hop test missed it — S1d's measured
+                            // DOUBLE FREE) and closes the mixed-branch
+                            // leak (`.any` discharged a free whose
+                            // OTHER branch's row nothing sweeps).
                             let suppress = if matches!(pt, PointKey::RootExit) {
-                                let upval = sources
-                                    .iter()
-                                    .any(|s| matches!(s, BorrowSource::Upval { .. }));
-                                let covered = sources.iter().any(|s| match s {
-                                    BorrowSource::Slot { alloc, .. } => {
-                                        covered_by_owner_box(&facts, id, alloc)
-                                    }
-                                    _ => false,
-                                });
-                                upval || (still_housed(&facts, id, key) && covered)
+                                !sources.is_empty()
+                                    && sources.iter().all(|s| match s {
+                                        BorrowSource::Upval { .. } => true,
+                                        BorrowSource::Slot { alloc, lane } => {
+                                            let Some(sv) = live_exit_slot(&facts, id, *alloc, lane)
+                                            else {
+                                                return false;
+                                            };
+                                            if let Some(rows) =
+                                                facts.exit_allocs.get(id).and_then(|m| m.get(key))
+                                                && !rows.iter().all(|a| sv.allocs.contains(a))
+                                            {
+                                                return false;
+                                            }
+                                            reachable_from(&facts, id, &box_roots, *alloc)
+                                        }
+                                        _ => false,
+                                    })
                             } else {
-                                sources
-                                    .iter()
-                                    .any(|s| matches!(s, BorrowSource::Upval { .. }))
+                                !sources.is_empty()
+                                    && sources
+                                        .iter()
+                                        .all(|s| matches!(s, BorrowSource::Upval { .. }))
                             };
                             if suppress {
                                 facts
@@ -653,8 +695,10 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // instances refuses once.
         let mut refusals: BTreeSet<(String, usize)> = BTreeSet::new();
         for (_, keys) in mixed {
-            let line = *keys.values().next().expect("a recorded line");
-            for (key, _) in keys {
+            // O2.5 (B3): each key's diagnostic carries the line ITS
+            // exit recorded — the first key's line named every mixed
+            // key in the instance.
+            for (key, line) in keys {
                 refusals.insert((
                     format!(
                         "cannot statically decide ownership of '{}' at scope \
@@ -748,19 +792,51 @@ impl CalleeOracle for Oracle<'_, '_> {
         for callee in children {
             self.seed_callee(callee, args, state);
             let summary = self.ensure_solved(callee);
-            // O2 (C-6): the callee's displacement of an
-            // argument-rooted slot displaces the caller's borrowers'
-            // housing too — the caller's own solve sees no store (the
-            // store rode the call, through whatever alias spelling the
-            // callee's body used).
             let callee_slots = self
                 .outcomes
                 .borrow()
                 .get(&callee)
                 .map(|o| o.displaced_slots.clone())
                 .unwrap_or_default();
-            for (alloc, lane) in &callee_slots {
-                if args.iter().any(|arg| arg.allocs.contains(alloc)) {
+            // O2 (C-6): the callee's displacement of an
+            // argument-rooted slot displaces the caller's borrowers'
+            // housing too — the caller's own solve sees no store (the
+            // store rode the call, through whatever alias spelling the
+            // callee's body used).
+            //
+            // O2.5 (A3): the record is TRANSITIVE. The callee's full
+            // displacement set is its own durable record joined with
+            // what its own callees displaced under its args (the
+            // multi-hop chain's second hop dies at the intermediate's
+            // top-level filter otherwise), and the filter is the
+            // caller-reachable closure — the transitive closure of the
+            // args' allocs through the caller's current slot map — so
+            // a descendant displacement (`local inner = t[0];
+            // inner[0] = ...` displacing (a[0], 0)) reaches the caller
+            // whose borrowers hang under it.
+            let mut callee_all = callee_slots;
+            if let Some(foreign) = self.caller_displaced.borrow().get(&callee) {
+                callee_all.extend(foreign.iter().cloned());
+            }
+            let mut reachable: BTreeSet<AllocId> = args
+                .iter()
+                .flat_map(|arg| arg.allocs.iter().copied())
+                .collect();
+            let mut queue: Vec<AllocId> = reachable.iter().copied().collect();
+            while let Some(a) = queue.pop() {
+                for ((alloc, _), sv) in &state.slots {
+                    if *alloc != a {
+                        continue;
+                    }
+                    for b in &sv.allocs {
+                        if reachable.insert(*b) {
+                            queue.push(*b);
+                        }
+                    }
+                }
+            }
+            for (alloc, lane) in &callee_all {
+                if reachable.contains(alloc) {
                     self.caller_displaced
                         .borrow_mut()
                         .entry(caller)
@@ -1402,6 +1478,39 @@ fn owned_keys_of(
     out
 }
 
+/// The O2.5 reconcile's param-seed ground: per instance, the exit
+/// rows of its parameter keys (the seeds the entry planted — the rows
+/// whose frees the caller owns). Re-derives exactly `build_prep`'s
+/// param-key rule; the reconcile's O_all roots join these so a param
+/// borrower's teardown free stays suppressed.
+pub(super) fn param_seed_allocs(
+    facts: &OwnFacts,
+    inputs: &OwnInputs<'_>,
+) -> BTreeMap<InstanceId, BTreeSet<AllocId>> {
+    let mut out: BTreeMap<InstanceId, BTreeSet<AllocId>> = BTreeMap::new();
+    for (id, info) in inputs.instances {
+        let Some(fn_node) = info.fn_node else {
+            continue;
+        };
+        let depth = inputs.fn_body_depths.get(&fn_node).copied().unwrap_or(0);
+        let mut rows: BTreeSet<AllocId> = BTreeSet::new();
+        for param in &info.params {
+            let key = BindingKey {
+                depth,
+                name: param.as_str().into(),
+                generation: 0,
+            };
+            if let Some(seed) = facts.exit_allocs.get(id).and_then(|m| m.get(&key)) {
+                rows.extend(seed.iter().copied());
+            }
+        }
+        if !rows.is_empty() {
+            out.insert(*id, rows);
+        }
+    }
+    out
+}
+
 /// The Step 5.5 reconciliation (O2 lights it): the fail-loud
 /// refusals join the compile's diagnostics (the pipeline halts at
 /// `Stage::Analyze` — before any lowering), and the still-housed
@@ -1411,10 +1520,15 @@ fn owned_keys_of(
 /// free is the teardown).
 pub(super) fn reconcile(
     facts: &OwnFacts,
+    param_seeds: &BTreeMap<InstanceId, BTreeSet<AllocId>>,
     own: &mut super::OwnershipState,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     diagnostics.extend(facts.refusals.iter().cloned());
+    // O2.5 (A2): the reconcile's roots are the O_all set — the swept
+    // BoxedOwner trees joined with every `Owned` exit row set and the
+    // param seeds (the rows whose frees the caller owns, so a param
+    // borrower's teardown free must stay suppressed).
     let mut pruned: BTreeSet<(usize, String)> = BTreeSet::new();
     for (depth, name) in &own.poisoned_cell_frees {
         let mut entries: Vec<(&InstanceId, &BindingKey)> = Vec::new();
@@ -1433,10 +1547,13 @@ pub(super) fn reconcile(
         if entries.is_empty() || !all_borrowers {
             continue;
         }
-        if entries
-            .iter()
-            .any(|(inst, key)| !still_housed(facts, inst, key))
-        {
+        if entries.iter().any(|(inst, key)| {
+            let mut roots = sweep_roots(facts, inst, true);
+            if let Some(seeds) = param_seeds.get(*inst) {
+                roots.extend(seeds.iter().copied());
+            }
+            !still_housed_under(facts, inst, key, &roots, true)
+        }) {
             continue;
         }
         pruned.insert((*depth, name.clone()));
@@ -1446,33 +1563,128 @@ pub(super) fn reconcile(
     }
 }
 
-/// The C-6 coverage check: the borrowed row must hang in a tree the
-/// ENV teardown's sweep frees — a captured `BoxedOwner` cell's tree —
-/// for the borrower's own root free to be dischargeable. A borrower
-/// of a statement temp's row or of a detached row has no such sweep:
-/// its own death free is the row's only free and must fire.
-fn covered_by_owner_box(facts: &OwnFacts, inst: &InstanceId, alloc: &AllocId) -> bool {
-    let classes = facts.cell_classes.get(inst);
-    let allocs = facts.exit_allocs.get(inst);
-    classes.is_some_and(|m| {
-        m.iter().any(|(key, class)| {
-            *class == CellClass::BoxedOwner
-                && allocs
-                    .and_then(|a| a.get(key))
-                    .is_some_and(|rows| rows.contains(alloc))
-        })
-    })
+/// The O2.5 G_live edge test (A1/A2): the exit slot `(alloc, lane)`
+/// is a live housing edge iff no captured-cell overwrite detached its
+/// housing, the durable displacement record never named it, the exit
+/// slot exists with an empty `displaced_by`, and it still holds rows.
+fn live_exit_slot<'f>(
+    facts: &'f OwnFacts,
+    inst: &InstanceId,
+    alloc: AllocId,
+    lane: &SlotLane,
+) -> Option<&'f SlotVal> {
+    if facts
+        .capture_displaced_allocs
+        .get(inst)
+        .is_some_and(|d| d.contains(&alloc))
+    {
+        return None;
+    }
+    if facts
+        .displaced_slots
+        .get(inst)
+        .is_some_and(|d| d.contains(&(alloc, lane.clone())))
+    {
+        return None;
+    }
+    let sv = facts.exit_slots.get(inst)?.get(&(alloc, lane.clone()))?;
+    if !sv.displaced_by.is_empty() || sv.allocs.is_empty() {
+        return None;
+    }
+    Some(sv)
 }
 
-/// The C-2 still-housed predicate: the borrower's exit state borrows
-/// through slots or parameters only (an upvalue source never prunes —
-/// O3 tracks transitive upvalue-slot displacement), every named slot
-/// is undisplaced at the exit, and the binding's rows still sit in
-/// those slots. The subset test is the load-bearing half: a displaced
-/// slot no longer holds the old row, so `exit_allocs[key] ⊆
-/// slot.allocs` fails even where a routed displacement cleared
-/// `displaced_by` at the call boundary.
-fn still_housed(facts: &OwnFacts, inst: &InstanceId, key: &BindingKey) -> bool {
+/// The O2.5 reachability predicate over `G_live` — the undisplaced
+/// live slot edges of `inst`'s exit. An edge `a --(lane)--> b` exists
+/// iff `(a, lane)` passes `live_exit_slot` and `b` is among the rows
+/// it holds; `target` is reachable iff it hangs in the trees rooted
+/// at `roots` through such edges (>= 0 hops; terminates on the
+/// finite visited set).
+fn reachable_from(
+    facts: &OwnFacts,
+    inst: &InstanceId,
+    roots: &BTreeSet<AllocId>,
+    target: AllocId,
+) -> bool {
+    let Some(slots) = facts.exit_slots.get(inst) else {
+        return roots.contains(&target);
+    };
+    let capture_dead = facts.capture_displaced_allocs.get(inst);
+    let displaced = facts.displaced_slots.get(inst);
+    let mut seen: BTreeSet<AllocId> = roots.clone();
+    let mut queue: Vec<AllocId> = roots.iter().copied().collect();
+    while let Some(a) = queue.pop() {
+        if a == target {
+            return true;
+        }
+        for ((alloc, lane), sv) in slots {
+            if *alloc != a
+                || !sv.displaced_by.is_empty()
+                || sv.allocs.is_empty()
+                || capture_dead.is_some_and(|d| d.contains(alloc))
+                || displaced.is_some_and(|d| d.contains(&(*alloc, lane.clone())))
+            {
+                continue;
+            }
+            for b in &sv.allocs {
+                if seen.insert(*b) {
+                    queue.push(*b);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The O2.5 root sets: the rows the ENV teardown's sweep frees at
+/// `inst`'s exit. `O_box` (the RootExit discharge's roots) is the
+/// captured `BoxedOwner` cells' exit rows; `O_all` (the reconcile's
+/// roots) joins every `Owned` exit row set — the caller-owned rows a
+/// param borrower rides — on top. The capture-detached rows root
+/// nothing (their trees left this instance's sweep).
+fn sweep_roots(facts: &OwnFacts, inst: &InstanceId, all: bool) -> BTreeSet<AllocId> {
+    let capture_dead = facts.capture_displaced_allocs.get(inst);
+    let live = |a: &AllocId| !capture_dead.is_some_and(|d| d.contains(a));
+    let mut roots: BTreeSet<AllocId> = BTreeSet::new();
+    if let Some(classes) = facts.cell_classes.get(inst) {
+        for (key, class) in classes {
+            if *class != CellClass::BoxedOwner {
+                continue;
+            }
+            if let Some(rows) = facts.exit_allocs.get(inst).and_then(|m| m.get(key)) {
+                roots.extend(rows.iter().filter(|a| live(a)).copied());
+            }
+        }
+    }
+    if all && let Some(states) = facts.exit_states.get(inst) {
+        for (key, state) in states {
+            if !matches!(state, OwnState::Owned) {
+                continue;
+            }
+            if let Some(rows) = facts.exit_allocs.get(inst).and_then(|m| m.get(key)) {
+                roots.extend(rows.iter().filter(|a| live(a)).copied());
+            }
+        }
+    }
+    roots
+}
+
+/// The O2.5 still-housed predicate (A1/A2's exact form): the
+/// borrower's exit state borrows through live undisplaced slots and
+/// parameters only — every named slot is a live edge holding the
+/// binding's rows, whose housing hangs in a swept tree reachable
+/// from `roots`; `Param` sources pass only for the reconcile's
+/// O_all roots (the row is the caller's — the teardown must stay
+/// suppressed), never for the BoxedOwner-only discharge roots; an
+/// upvalue source never prunes here (the upvalue clause discharges
+/// directly).
+fn still_housed_under(
+    facts: &OwnFacts,
+    inst: &InstanceId,
+    key: &BindingKey,
+    roots: &BTreeSet<AllocId>,
+    allow_param: bool,
+) -> bool {
     let Some(state) = facts.exit_states.get(inst).and_then(|m| m.get(key)) else {
         return false;
     };
@@ -1482,40 +1694,24 @@ fn still_housed(facts: &OwnFacts, inst: &InstanceId, key: &BindingKey) -> bool {
     if sources.is_empty() {
         return false;
     }
-    let slots = facts.exit_slots.get(inst);
     let allocs = facts.exit_allocs.get(inst).and_then(|m| m.get(key));
-    let displaced = facts.displaced_slots.get(inst);
-    let capture_dead = facts.capture_displaced_allocs.get(inst);
     for source in sources {
         match source {
             BorrowSource::Slot { alloc, lane } => {
-                // The housing row itself was detached by a captured
-                // cell's overwrite (routed home from the callee) — the
-                // borrower's slot no longer hangs in any live tree.
-                if capture_dead.is_some_and(|d| d.contains(alloc)) {
-                    return false;
-                }
-                // C-6: the durable displacement record — the slot this
-                // borrow names must never have been displaced in this
-                // instance's solve (the in-state `displaced_by` is
-                // reset by a later strong replace and never set by the
-                // routed entry seeds).
-                if displaced.is_some_and(|d| d.contains(&(*alloc, lane.clone()))) {
-                    return false;
-                }
-                let Some(sv) = slots.and_then(|m| m.get(&(*alloc, lane.clone()))) else {
+                let Some(sv) = live_exit_slot(facts, inst, *alloc, lane) else {
                     return false;
                 };
-                if !sv.displaced_by.is_empty() {
-                    return false;
-                }
                 if let Some(rows) = allocs
                     && !rows.iter().all(|a| sv.allocs.contains(a))
                 {
                     return false;
                 }
+                if !reachable_from(facts, inst, roots, *alloc) {
+                    return false;
+                }
             }
-            BorrowSource::Param(_) => {}
+            BorrowSource::Param(_) if allow_param => {}
+            BorrowSource::Param(_) => return false,
             BorrowSource::Upval { .. } => return false,
         }
     }

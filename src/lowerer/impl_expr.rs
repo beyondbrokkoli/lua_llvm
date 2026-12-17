@@ -211,6 +211,12 @@ impl<'a> IrLowerer<'a> {
                                         ty: owner.ty,
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
+                                        // O2.5 (F1): the view stands for
+                                        // the OWNER's binding — its
+                                        // declaring depth is the capture
+                                        // depth (the same key the walk's
+                                        // find-map records).
+                                        decl_depth: *d,
                                     }
                                 } else {
                                     Local {
@@ -221,6 +227,7 @@ impl<'a> IrLowerer<'a> {
                                         ty: owner.ty,
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
+                                        decl_depth: *d,
                                     }
                                 };
                                 Some((n.clone(), view))

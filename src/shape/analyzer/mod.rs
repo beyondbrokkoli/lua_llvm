@@ -857,9 +857,14 @@ pub fn analyze_with_own(
     // per residual class, so O1's verdicts ride `Analyzed` dead and
     // every dump and lowering stays byte-identical.
     let own_facts = if checker_ran && a.ledger.diagnostics.is_empty() && elems_diags.is_empty() {
-        let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts);
-        let facts = own_build::run(&inputs);
-        own_build::reconcile(&facts, &mut a.own, &mut a.ledger.diagnostics);
+        let param_seeds = {
+            let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts);
+            let facts = own_build::run(&inputs);
+            let seeds = own_build::param_seed_allocs(&facts, &inputs);
+            (facts, seeds)
+        };
+        let (facts, param_seeds) = param_seeds;
+        own_build::reconcile(&facts, &param_seeds, &mut a.own, &mut a.ledger.diagnostics);
         facts
     } else {
         own_facts::OwnFacts::empty()

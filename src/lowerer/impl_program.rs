@@ -17,6 +17,7 @@ impl<'a> IrLowerer<'a> {
                 )),
                 layout: LayoutVerdict::default(),
                 binding_gen: 0,
+                decl_depth: 0,
             },
         );
         self.return_ctxs.push(ReturnCtx {

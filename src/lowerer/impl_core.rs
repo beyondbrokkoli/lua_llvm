@@ -224,13 +224,19 @@ impl<'a> IrLowerer<'a> {
             .unwrap_or(InstanceId::ROOT)
     }
 
-    /// The carrier's reconstituted binding key at the free's site
-    /// (PF-O2-3: the walk's and the lowerer's scope stacks bump depth
-    /// and generation together).
+    /// The carrier's reconstituted binding key at the free's site.
+    /// O2.5 (F1): the key is the DECLARING binding's — `decl_depth`
+    /// stamped at declare time — never the current nesting. The own
+    /// facts key a rebind (and every exit state) at the declaring
+    /// binding's key (the walk's find-map resolves the assignment's
+    /// name by scanning back), so a rebind or an exit free inside a
+    /// nested scope must reconstitute the same key the solve recorded;
+    /// the current walk depth would name a binding that was never
+    /// declared there and the lookup would silently miss.
     fn suppressed_key_of(&self, carrier: &str) -> Option<BindingKey> {
         let local = self.peek_var(carrier).ok()?;
         Some(BindingKey {
-            depth: self.cur_walk_depth(),
+            depth: local.decl_depth,
             name: carrier.into(),
             generation: local.binding_gen,
         })
@@ -644,6 +650,10 @@ impl<'a> IrLowerer<'a> {
     ) -> Result<(), LowerError> {
         let reg = string_repr(&ty, reg);
         let depth = self.scopes.len() - 1;
+        // O2.5 (F1): the declaring walk depth, stamped once here — at
+        // declare time `cur_walk_depth()` IS the declaring depth (the
+        // same key the walk's find-map records for the binding).
+        let decl_depth = self.cur_walk_depth();
         let binding_gen = match self.scopes.last().unwrap().get(&name) {
             Some(old) => {
                 let binding_gen = old.binding_gen + 1;
@@ -656,9 +666,7 @@ impl<'a> IrLowerer<'a> {
         let boxed = matches!(
             ty,
             Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Any | Ty::Closure(_) | Ty::Tbl(_)
-        ) && self
-            .captured
-            .contains(&(self.cur_walk_depth(), name.clone()));
+        ) && self.captured.contains(&(decl_depth, name.clone()));
         // O2-Q2: the owner-cell classification replaces the syntactic
         // `owns_row` verdict for boxed table cells. The lookup key is
         // the current instance + the binding's reconstituted key
@@ -677,7 +685,7 @@ impl<'a> IrLowerer<'a> {
                 .copied()
                 .unwrap_or(InstanceId::ROOT);
             let key = BindingKey {
-                depth: self.cur_walk_depth(),
+                depth: decl_depth,
                 name: name.as_str().into(),
                 generation: binding_gen,
             };
@@ -730,7 +738,7 @@ impl<'a> IrLowerer<'a> {
             self.binding_cells.insert(box_id, Vec::new());
             if !owns && matches!(ty, Ty::Tbl(_)) {
                 self.cell_contents
-                    .insert(box_id, (self.cur_walk_depth(), name.clone(), ty.clone()));
+                    .insert(box_id, (decl_depth, name.clone(), ty.clone()));
             }
             self.scope_cells
                 .last_mut()
@@ -751,6 +759,7 @@ impl<'a> IrLowerer<'a> {
                 ty,
                 layout,
                 binding_gen,
+                decl_depth,
             },
         );
         Ok(())
@@ -764,6 +773,7 @@ impl<'a> IrLowerer<'a> {
         layout: LayoutVerdict,
     ) {
         self.push_dbg_bind(&name, AnyReg::Ptr(cell), None);
+        let decl_depth = self.cur_walk_depth();
         self.scopes.last_mut().unwrap().insert(
             name,
             Local {
@@ -774,6 +784,7 @@ impl<'a> IrLowerer<'a> {
                 ty,
                 layout,
                 binding_gen: 0,
+                decl_depth,
             },
         );
     }
@@ -874,6 +885,7 @@ impl<'a> IrLowerer<'a> {
         let layout = local.layout;
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
+        let decl_depth = local.decl_depth;
         let mut local = Local {
             reg,
             cell: None,
@@ -882,6 +894,7 @@ impl<'a> IrLowerer<'a> {
             ty,
             layout,
             binding_gen,
+            decl_depth,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);
@@ -919,6 +932,7 @@ impl<'a> IrLowerer<'a> {
             ty: local.ty.clone(),
             layout: local.layout,
             binding_gen: local.binding_gen,
+            decl_depth: local.decl_depth,
         }
     }
 
@@ -960,6 +974,7 @@ impl<'a> IrLowerer<'a> {
         let layout = local.layout;
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
+        let decl_depth = local.decl_depth;
         let mut local = Local {
             reg,
             cell: None,
@@ -968,6 +983,7 @@ impl<'a> IrLowerer<'a> {
             ty,
             layout,
             binding_gen,
+            decl_depth,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);

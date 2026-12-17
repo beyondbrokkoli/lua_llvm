@@ -68,6 +68,13 @@ struct Local {
     ty: Ty,
     layout: LayoutVerdict,
     binding_gen: u64,
+    /// O2.5 (F1): the binding's DECLARING walk depth, stamped at
+    /// declare time. The suppression lookups key the carrier at this
+    /// depth — the own facts key a rebind (and every exit state) at
+    /// the declaring binding's key (the walk's find-map), never at
+    /// the current nesting, so a rebind or an exit free inside a
+    /// nested scope must look up the same key the solve recorded.
+    decl_depth: usize,
 }
 
 struct BreakCtx {
