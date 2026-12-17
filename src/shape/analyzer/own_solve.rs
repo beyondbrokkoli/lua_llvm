@@ -1450,10 +1450,16 @@ impl<'a> Solver<'a> {
     }
 
     /// Pass B: the backward borrower liveness over the reachable
-    /// points — `live[p] = reads(p) ∪ captures(p) ∪ ⋃ live[succ(p)]`.
-    /// The captures ride the local component, so a cell captured
-    /// downstream of `p` is live at `p` (the closure may read it at
-    /// any future time).
+    /// points. A8 (O3a) corrected equation:
+    /// `live_out[p] = ⋃ live_in[succ(p)]`,
+    /// `live_in[p] = reads(p) ∪ (live_out[p] \ defs(p))` — the
+    /// def-kill applies to the OUT union BEFORE the reads join, so a
+    /// self-read (`x = x[0]`) survives its own def. The captures ride
+    /// the local component, so a cell captured downstream of `p` is
+    /// live at `p` (the closure may read it at any future time).
+    /// Sound today (an over-approximate `live` feeds nothing yet);
+    /// needed before O3b consumes `live` for the keep precision (a
+    /// killed borrower's stale liveness would mint spurious keeps).
     fn backward_liveness(&self, rpo: &[PointId]) -> BTreeMap<PointId, BTreeSet<CellId>> {
         let mut live: BTreeMap<PointId, BTreeSet<CellId>> = BTreeMap::new();
         for (&node, stmt) in &self.stmts {
@@ -1466,12 +1472,30 @@ impl<'a> Solver<'a> {
         while changed {
             changed = false;
             for point in rpo.iter().rev() {
-                let mut joined = live.get(point).cloned().unwrap_or_default();
+                // live_out: the union over the successors' live_in.
+                let mut out: BTreeSet<CellId> = BTreeSet::new();
                 for succ in self.cfg.successors(*point) {
                     if let Some(succ_live) = live.get(&succ) {
-                        joined.extend(succ_live.iter().copied());
+                        out.extend(succ_live.iter().copied());
                     }
                 }
+                // The def-kill, on the OUT union only: the statement
+                // this point sits before defines its target binding
+                // cells (a `LocalDecl`/`Assignment` target; an
+                // `IndexAssign` defines NOTHING — an index store
+                // mutates a table slot and READS `t`, it never kills
+                // `t`).
+                if let PointKey::Before(node) = self.arena.point_key(*point)
+                    && let Some(stmt) = self.stmts.get(node)
+                {
+                    let mut defs: BTreeSet<CellId> = BTreeSet::new();
+                    self.stmt_def_cells(stmt, &mut defs);
+                    for cell in defs {
+                        out.remove(&cell);
+                    }
+                }
+                let mut joined = live.get(point).cloned().unwrap_or_default();
+                joined.extend(out.iter().copied());
                 let entry = live.entry(*point).or_default();
                 if entry.len() != joined.len() || !entry.iter().eq(joined.iter()) {
                     *entry = joined;
@@ -1480,6 +1504,32 @@ impl<'a> Solver<'a> {
             }
         }
         live
+    }
+
+    /// A8 (O3a): the cells one statement DEFINES — the target binding
+    /// cells of a `LocalDecl`/`Assignment`. An `IndexAssign` defines
+    /// nothing (an index store mutates a table slot and READS `t`;
+    /// it never kills `t`).
+    fn stmt_def_cells(&self, stmt: &Stmt, out: &mut BTreeSet<CellId>) {
+        match stmt {
+            Stmt::LocalDecl { names, id, .. } => {
+                for name in names {
+                    if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
+                        && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
+                    {
+                        out.insert(cell);
+                    }
+                }
+            }
+            Stmt::Assignment { name, id, .. } => {
+                if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
+                    && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
+                {
+                    out.insert(cell);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The cells one statement reads: identifier references and the

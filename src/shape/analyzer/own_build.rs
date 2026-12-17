@@ -298,6 +298,62 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 }
             }
         }
+        // O3a (A6): the live upvalue call seeding — the callee's
+        // captured cells ride the creation snapshot ONCE (routed
+        // through `route()`), so a caller mutation of the captured
+        // rows between calls is invisible to the next call's entry,
+        // and a nested callee's descendant slot tree was invisible
+        // entirely (the entry seeding above is one level deep: only
+        // the slots whose KEY alloc is an argument's). Join the
+        // caller's CURRENT slot states over the transitive closure of
+        // the args' allocs and the callee's captured keys' allocs —
+        // monotone and idempotent (the join is a set union over a
+        // finite lattice; the dirty marking re-solves only on strict
+        // growth). A6's invariant: call 2 of `f(); f()` sees call 1's
+        // mutations to the captured rows, and nested callees see the
+        // full descendant slot tree O3b's keep derivation needs.
+        let mut seeds: BTreeSet<AllocId> = args
+            .iter()
+            .flat_map(|arg| arg.allocs.iter().copied())
+            .collect();
+        let caller = self
+            .solving
+            .borrow()
+            .last()
+            .copied()
+            .unwrap_or(InstanceId::ROOT);
+        if let Some(arena) = self.arenas.get(&caller) {
+            for key in instance_capture_keys(self.inputs, info).values() {
+                if let Some(cell) = arena.cell_id(&CellKey::Binding(key.clone()))
+                    && let Some(val) = caller_state.cells.get(&cell)
+                {
+                    seeds.extend(val.allocs.iter().copied());
+                }
+            }
+        }
+        let mut seen: BTreeSet<AllocId> = seeds.clone();
+        let mut closure: BTreeSet<(AllocId, SlotLane)> = BTreeSet::new();
+        let mut queue: Vec<AllocId> = seeds.iter().copied().collect();
+        while let Some(a) = queue.pop() {
+            for ((alloc, lane), sv) in &caller_state.slots {
+                if *alloc != a {
+                    continue;
+                }
+                closure.insert((*alloc, lane.clone()));
+                for b in &sv.allocs {
+                    if seen.insert(*b) {
+                        queue.push(*b);
+                    }
+                }
+            }
+        }
+        for k in closure {
+            if let Some(sv) = caller_state.slots.get(&k) {
+                let slot = delta.slots.entry(k).or_default();
+                slot.allocs.extend(sv.allocs.iter().copied());
+                slot.displaced_by.extend(sv.displaced_by.iter().copied());
+            }
+        }
         let grew = {
             let mut pending = self.pending.borrow_mut();
             let p = pending.entry(callee).or_default();
@@ -447,6 +503,15 @@ impl<'a, 'u> Oracle<'a, 'u> {
             facts.summaries.insert(*id, output.summary.clone());
             facts.exit_states.insert(*id, output.exit_states.clone());
             facts.exit_allocs.insert(*id, output.exit_allocs.clone());
+            // O3a (A8): the liveness observation window — the
+            // def-killed live_in per reachable point, re-keyed from
+            // the PointIds onto their PointKeys.
+            let arena = self.arenas[id];
+            let mut live_map: BTreeMap<PointKey, BTreeSet<CellId>> = BTreeMap::new();
+            for (point, cells) in &output.live {
+                live_map.insert(*arena.point_key(*point), cells.clone());
+            }
+            facts.live_in.insert(*id, live_map);
             if let Some(state) = &output.exit_state {
                 facts.exit_slots.insert(*id, state.slots.clone());
             }
