@@ -472,7 +472,6 @@ impl Analyzer {
             _ => {}
         }
     }
-
     pub(super) fn ret_base_temp_sites(&self, e: &Expr, out: &mut Vec<usize>) {
         if let Expr::Index { obj, .. } = e {
             match obj.as_ref() {

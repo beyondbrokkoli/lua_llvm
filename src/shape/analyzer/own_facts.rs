@@ -17,7 +17,7 @@
 // AST the builder walked.
 
 use super::BindingKey;
-use super::own::{AllocId, CellId, PointKey, SlotLane};
+use super::own::{AllocId, PointKey, SlotLane};
 use super::own_solve::{InstanceSummary, OwnState, SlotVal};
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
@@ -139,14 +139,10 @@ pub struct OwnFacts {
     /// displaced (routed home from the callee instances) — a borrower
     /// whose housing rode them is no longer housed.
     pub capture_displaced_allocs: BTreeMap<InstanceId, BTreeSet<AllocId>>,
-    /// O3a (A8)'s observation window: the converged backward-borrower
-    /// liveness per reachable point — the def-killed `live_in`
-    /// (`reads(p) ∪ (⋃ succ live_in \ defs(p))`, the def-kill applied
-    /// to the OUT union before the reads join). Never rendered — no
-    /// raw ids anywhere (the `exit_slots` precedent). O3b's store-site
-    /// keep derivation reads it (`live_out = ⋃ live_in[succ]` over
-    /// `cfg.succs`).
-    pub live_in: BTreeMap<InstanceId, BTreeMap<PointKey, BTreeSet<CellId>>>,
+    /// O5: the exit-edge frees — the derived verdicts the arbitration
+    /// accepted, keyed by their edge statement (the merged map the
+    /// lowerer renders; `mod.rs` copies it onto `ShapeFacts`).
+    pub exit_edge_frees: BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
 }
 
 impl OwnFacts {

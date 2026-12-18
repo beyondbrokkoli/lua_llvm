@@ -24,12 +24,21 @@ pub enum Keep {
     // own-lane occupant keep is the borrower-key keep now.)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DoExitFree {
     pub site: usize,
     pub carrier: String,
     pub keeps: Vec<Keep>,
     pub detached: bool,
+    /// O5: the lane the row renders in — the keep lane (the escape
+    /// skip, then the keeps resolution) or the plain lane
+    /// (`emit_frees`). A detached row renders `table_free_detached`
+    /// on both lanes (the lane is IR-inert for it).
+    pub keep_lane: bool,
+    /// O5: the derived rows' exact binding key — the lowerer resolves
+    /// the carrier by key across the active scope stack. The
+    /// arbitrated fallback rows ride the walk-era name (`None`).
+    pub key: Option<BindingKey>,
 }
 
 impl DoExitFree {
@@ -39,6 +48,8 @@ impl DoExitFree {
             carrier,
             keeps,
             detached: false,
+            keep_lane: false,
+            key: None,
         }
     }
 
@@ -48,6 +59,8 @@ impl DoExitFree {
             carrier,
             keeps: Vec::new(),
             detached: true,
+            keep_lane: false,
+            key: None,
         }
     }
 
@@ -57,6 +70,8 @@ impl DoExitFree {
             carrier,
             keeps,
             detached: true,
+            keep_lane: false,
+            key: None,
         }
     }
 }
@@ -234,9 +249,11 @@ pub struct ShapeFacts {
     pub stmt_temp_frees: BTreeMap<NodeId, Vec<TempFree>>,
     pub cond_temp_frees: BTreeMap<NodeId, Vec<usize>>,
     pub arm_temp_frees: BTreeMap<NodeId, Vec<usize>>,
-    pub ret_path_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
-    pub break_path_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
-    pub ret_path_keep_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
+    /// O5: the exit-edge frees — the arbitrated merge of the solve's
+    /// derived verdicts (`OwnFacts::exit_edge_frees`) with the walk's
+    /// rows where the derivation has no cover. The lowerer renders
+    /// this one map at the Return/Break edges.
+    pub exit_edge_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
     pub ret_path_keep_temps: BTreeMap<NodeId, Vec<usize>>,
     pub rebind_frees: BTreeMap<NodeId, BTreeMap<String, Vec<Keep>>>,
     pub join_tags: BTreeMap<NodeId, bool>,

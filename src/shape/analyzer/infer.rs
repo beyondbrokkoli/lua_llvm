@@ -310,80 +310,6 @@ impl Analyzer {
         ))))
     }
 
-    fn refuse_displaced_arg(
-        &self,
-        rec: Gate,
-        callee: &str,
-        param: &str,
-        arg: &str,
-        keys: &BTreeSet<Option<i64>>,
-        fn_ptr: NodeId,
-    ) -> Result<(), ShapeError> {
-        if !rec.on() {
-            return Ok(());
-        }
-        let Ok((_, bind)) = self.resolve(arg) else {
-            return Ok(());
-        };
-        for k in keys {
-            if self
-                .fn_keeps_displace
-                .contains(&(fn_ptr, param.to_string(), *k))
-            {
-                continue;
-            }
-            let (borrowers, _) = self.cell_borrowers(&bind.aliases, [*k], Some(arg));
-            let Some(b) = borrowers.first() else {
-                continue;
-            };
-            return Err(ShapeError(Diagnostic::lifetime(format!(
-                "'{callee}' displaces its parameter '{param}' — the row read into '{b}' is \
-                 housed in the record passed to it and the callee cannot spare it"
-            ))));
-        }
-        Ok(())
-    }
-
-    fn refuse_displaced_upval(
-        &self,
-        rec: Gate,
-        fn_ptr: NodeId,
-        callee: &str,
-        upval: &str,
-        keys: &BTreeSet<Option<i64>>,
-    ) -> Result<(), ShapeError> {
-        if !rec.on() {
-            return Ok(());
-        }
-        let claimed = self
-            .fn_capture_depths
-            .get(&fn_ptr)
-            .and_then(|m| m.get(upval))
-            .and_then(|d| self.walk.scopes.get(*d))
-            .and_then(|s| s.get(upval))
-            .map(|b| b.shape.clone());
-        let Some(shape) = claimed else {
-            return Ok(());
-        };
-        for k in keys {
-            if self
-                .fn_keeps_displace
-                .contains(&(fn_ptr, upval.to_string(), *k))
-            {
-                continue;
-            }
-            let (borrowers, _) = self.cell_borrowers(&shape.aliases, [*k], Some(upval));
-            let Some(b) = borrowers.first() else {
-                continue;
-            };
-            return Err(ShapeError(Diagnostic::lifetime(format!(
-                "'{callee}' displaces cells of '{upval}' — the row read into '{b}' is \
-                 housed there and the callee cannot spare it"
-            ))));
-        }
-        Ok(())
-    }
-
     fn infer_cell_read(
         &mut self,
         rec: Gate,
@@ -1159,16 +1085,6 @@ impl Analyzer {
                                 .or_default()
                                 .extend(hits);
                         }
-                        if let Some(keys) = displaced_keys {
-                            self.refuse_displaced_arg(
-                                rec,
-                                name,
-                                params.get(i).map(|p| p.as_str()).unwrap_or(""),
-                                n,
-                                keys,
-                                fn_ptr,
-                            )?;
-                        }
                         if ret_params.as_ref().is_some_and(|r| r.contains(&i))
                             && let Ok((_, bind)) = self.resolve(n)
                             && bind.aliases.contains(&BOUNDARY_ROOT)
@@ -1205,11 +1121,6 @@ impl Analyzer {
                                 }
                             }
                         }
-                    }
-                }
-                if let Some(upvals) = self.fn_displace_upvals.get(&fn_ptr) {
-                    for (u, keys) in upvals {
-                        self.refuse_displaced_upval(rec, fn_ptr, name, u, keys)?;
                     }
                 }
                 if let Some(shape) = self.fn_ret_shapes.get(&fn_ptr) {

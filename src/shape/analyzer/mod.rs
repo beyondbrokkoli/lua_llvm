@@ -490,7 +490,6 @@ struct Analyzer {
     fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
-    fn_keeps_displace: BTreeSet<(NodeId, String, Option<i64>)>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reach: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reaches: Vec<BTreeSet<usize>>,
@@ -671,7 +670,6 @@ pub fn analyze_with_own(
         fn_ret_reads: BTreeMap::new(),
         fn_ret_read_impure: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
-        fn_keeps_displace: BTreeSet::new(),
         fn_ret_params: BTreeMap::new(),
         fn_ret_reach: BTreeMap::new(),
         fn_ret_reaches: Vec::new(),
@@ -863,7 +861,8 @@ pub fn analyze_with_own(
     // every dump and lowering stays byte-identical.
     let own_facts = if checker_ran && a.ledger.diagnostics.is_empty() && elems_diags.is_empty() {
         let param_seeds = {
-            let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts);
+            let call_callee = own_build::index_call_callees_root(ctx.ast);
+            let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts, &call_callee);
             let facts = own_build::run(&inputs);
             let seeds = own_build::param_seed_allocs(&facts, &inputs);
             (facts, seeds)
@@ -892,6 +891,8 @@ pub fn analyze_with_own(
         .into_facts();
     facts.fn_touched = ctx.fn_touched.clone();
     facts.origins = ctx.origins.clone();
+    // O5: the arbitrated exit-edge rows (the lowerer's one edge map).
+    facts.exit_edge_frees = own_facts.exit_edge_frees.clone();
     facts.check_row_reads();
     (facts, own_facts)
 }
@@ -1154,9 +1155,7 @@ impl Recorded {
             stmt_temp_frees: self.own.stmt_temp_frees,
             cond_temp_frees: self.own.cond_temp_frees,
             arm_temp_frees: self.own.arm_temp_frees,
-            ret_path_frees: self.own.ret_path_frees,
-            break_path_frees: self.own.break_path_frees,
-            ret_path_keep_frees: self.own.ret_path_keep_frees,
+            exit_edge_frees: BTreeMap::new(),
             ret_path_keep_temps: self.own.ret_path_keep_temps,
             rebind_frees: self.own.rebind_grants,
             move_poisons: self.own.move_poisons,

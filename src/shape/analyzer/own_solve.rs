@@ -533,6 +533,14 @@ struct Acc {
     /// doomed set through the caller's EXACT pre-call tree (the same
     /// state the oracle seeded the callee from).
     call_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
+    /// O5 scratch: the return value's rows per Return statement — the
+    /// reach evidence the edge-frees derivation partitions
+    /// keep-lane/plain-lane from.
+    return_allocs: BTreeMap<NodeId, BTreeSet<AllocId>>,
+    /// O5 scratch: the slot map at every Return/Break `Before` point —
+    /// the tree-closure edges the edge-frees derivation partitions
+    /// from.
+    edge_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
 }
 
 impl Default for Acc {
@@ -552,6 +560,8 @@ impl Default for Acc {
             capture_displaced: BTreeMap::new(),
             store_events: BTreeMap::new(),
             call_slots: BTreeMap::new(),
+            return_allocs: BTreeMap::new(),
+            edge_slots: BTreeMap::new(),
         }
     }
 }
@@ -677,8 +687,6 @@ pub struct SolveOutput {
     pub fresh_allocs: BTreeSet<AllocId>,
     /// O2 (C-6): the captured cells' overwrites' displaced rows.
     pub capture_displaced: BTreeMap<BindingKey, BTreeSet<AllocId>>,
-    /// Pass B's borrower liveness per reachable point.
-    pub live: BTreeMap<PointId, BTreeSet<CellId>>,
     /// O3b: the per-store displacement records (the keep derivation's
     /// input — see `StoreEvent`).
     pub store_events: BTreeMap<NodeId, StoreEvent>,
@@ -695,6 +703,11 @@ pub struct SolveOutput {
     /// loaded rows a scalar write already released. Sorted and
     /// deduped.
     pub released_reads: Vec<(u32, BindingKey, BindingKey)>,
+    /// O5 scratch: the return value's rows per Return statement (the
+    /// reach evidence).
+    pub return_allocs: BTreeMap<NodeId, BTreeSet<AllocId>>,
+    /// O5 scratch: the slot map at every Return/Break `Before` point.
+    pub edge_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
 }
 
 impl<'a> Solver<'a> {
@@ -745,11 +758,8 @@ impl<'a> Solver<'a> {
             }
         }
 
-        // --- Pass B: the backward borrower liveness ---
-        let live = self.backward_liveness(&rpo);
-
         // --- the outcome ---
-        self.assemble(exit_point, &out_state, live, acc)
+        self.assemble(exit_point, &out_state, acc)
     }
 
     /// One point's transfer. Identity for every point but the
@@ -985,11 +995,17 @@ impl<'a> Solver<'a> {
             Stmt::Expr { expr, .. } => {
                 self.eval_expr(expr, state, acc, oracle);
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, id, .. } => {
                 let val = match value {
                     Some(e) => self.eval_expr(e, state, acc, oracle),
                     None => ExprVal::scalar(),
                 };
+                // O5 scratch: the per-return value record — the reach
+                // evidence (joined monotonically across re-solves).
+                acc.return_allocs
+                    .entry(*id)
+                    .or_default()
+                    .extend(val.allocs.iter().copied());
                 let effect = self.derive_ret(&val, state);
                 acc.ret = RetEffect::join(&acc.ret, &effect);
             }
@@ -1754,195 +1770,8 @@ impl<'a> Solver<'a> {
         })
     }
 
-    /// Pass B: the backward borrower liveness over the reachable
-    /// points. A8 (O3a) corrected equation:
-    /// `live_out[p] = ⋃ live_in[succ(p)]`,
-    /// `live_in[p] = reads(p) ∪ (live_out[p] \ defs(p))` — the
-    /// def-kill applies to the OUT union BEFORE the reads join, so a
-    /// self-read (`x = x[0]`) survives its own def. The captures ride
-    /// the local component, so a cell captured downstream of `p` is
-    /// live at `p` (the closure may read it at any future time).
-    /// Sound today (an over-approximate `live` feeds nothing yet);
-    /// needed before O3b consumes `live` for the keep precision (a
-    /// killed borrower's stale liveness would mint spurious keeps).
-    fn backward_liveness(&self, rpo: &[PointId]) -> BTreeMap<PointId, BTreeSet<CellId>> {
-        let mut live: BTreeMap<PointId, BTreeSet<CellId>> = BTreeMap::new();
-        for (&node, stmt) in &self.stmts {
-            if let Some(point) = self.arena.point_id(&PointKey::Before(node)) {
-                let set = live.entry(point).or_default();
-                self.stmt_read_cells(stmt, set);
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for point in rpo.iter().rev() {
-                // live_out: the union over the successors' live_in.
-                let mut out: BTreeSet<CellId> = BTreeSet::new();
-                for succ in self.cfg.successors(*point) {
-                    if let Some(succ_live) = live.get(&succ) {
-                        out.extend(succ_live.iter().copied());
-                    }
-                }
-                // The def-kill, on the OUT union only: the statement
-                // this point sits before defines its target binding
-                // cells (a `LocalDecl`/`Assignment` target; an
-                // `IndexAssign` defines NOTHING — an index store
-                // mutates a table slot and READS `t`, it never kills
-                // `t`).
-                if let PointKey::Before(node) = self.arena.point_key(*point)
-                    && let Some(stmt) = self.stmts.get(node)
-                {
-                    let mut defs: BTreeSet<CellId> = BTreeSet::new();
-                    self.stmt_def_cells(stmt, &mut defs);
-                    for cell in defs {
-                        out.remove(&cell);
-                    }
-                }
-                let mut joined = live.get(point).cloned().unwrap_or_default();
-                joined.extend(out.iter().copied());
-                let entry = live.entry(*point).or_default();
-                if entry.len() != joined.len() || !entry.iter().eq(joined.iter()) {
-                    *entry = joined;
-                    changed = true;
-                }
-            }
-        }
-        live
-    }
-
-    /// A8 (O3a): the cells one statement DEFINES — the target binding
-    /// cells of a `LocalDecl`/`Assignment`. An `IndexAssign` defines
-    /// nothing (an index store mutates a table slot and READS `t`;
-    /// it never kills `t`).
-    fn stmt_def_cells(&self, stmt: &Stmt, out: &mut BTreeSet<CellId>) {
-        match stmt {
-            Stmt::LocalDecl { names, id, .. } => {
-                for name in names {
-                    if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
-                        && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
-                    {
-                        out.insert(cell);
-                    }
-                }
-            }
-            Stmt::Assignment { name, id, .. } => {
-                if let Some(key) = self.bind_keys.get(&(*id, name.clone()))
-                    && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
-                {
-                    out.insert(cell);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// The cells one statement reads: identifier references and the
-    /// capture escapes at creation sites (the closure may read its
-    /// captures at any future time).
-    fn stmt_read_cells(&self, stmt: &Stmt, out: &mut BTreeSet<CellId>) {
-        match stmt {
-            Stmt::LocalDecl { exprs, .. } => {
-                for e in exprs {
-                    self.expr_read_cells(e, out);
-                }
-            }
-            Stmt::Assignment { expr, .. } => self.expr_read_cells(expr, out),
-            Stmt::IndexAssign {
-                obj, key, value, ..
-            } => {
-                self.expr_read_cells(obj, out);
-                self.expr_read_cells(key, out);
-                self.expr_read_cells(value, out);
-            }
-            Stmt::While {
-                condition, body, ..
-            } => {
-                self.expr_read_cells(condition, out);
-                for s in body {
-                    self.stmt_read_cells(s, out);
-                }
-            }
-            Stmt::Do { body, .. } => {
-                for s in body {
-                    self.stmt_read_cells(s, out);
-                }
-            }
-            Stmt::If {
-                condition,
-                then_body,
-                else_body,
-                ..
-            } => {
-                self.expr_read_cells(condition, out);
-                for s in then_body {
-                    self.stmt_read_cells(s, out);
-                }
-                for s in else_body {
-                    self.stmt_read_cells(s, out);
-                }
-            }
-            Stmt::Print { exprs, .. } => {
-                for e in exprs {
-                    self.expr_read_cells(e, out);
-                }
-            }
-            Stmt::Expr { expr, .. } => self.expr_read_cells(expr, out),
-            Stmt::Return { value, .. } => {
-                if let Some(e) = value {
-                    self.expr_read_cells(e, out);
-                }
-            }
-            Stmt::Break { .. } => {}
-        }
-    }
-
-    fn expr_read_cells(&self, expr: &Expr, out: &mut BTreeSet<CellId>) {
-        match expr {
-            Expr::Identifier { id, .. } => {
-                if let Some(key) = self.ref_keys.get(id)
-                    && let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone()))
-                {
-                    out.insert(cell);
-                }
-            }
-            Expr::Function { id, .. } => {
-                if let Some(captures) = self.creation_captures.get(id) {
-                    for key in captures.values() {
-                        if let Some(cell) = self.arena.cell_id(&CellKey::Binding(key.clone())) {
-                            out.insert(cell);
-                        }
-                    }
-                }
-            }
-            Expr::TableCtor { entries, .. } => {
-                for (_, e) in entries {
-                    self.expr_read_cells(e, out);
-                }
-            }
-            Expr::Field { obj, .. } => self.expr_read_cells(obj, out),
-            Expr::Index { obj, key, .. } => {
-                self.expr_read_cells(obj, out);
-                self.expr_read_cells(key, out);
-            }
-            Expr::UnaryOp { expr, .. } => self.expr_read_cells(expr, out),
-            Expr::BinaryOp { left, right, .. } => {
-                self.expr_read_cells(left, out);
-                self.expr_read_cells(right, out);
-            }
-            Expr::Call { callee, args, .. } => {
-                self.expr_read_cells(callee, out);
-                for a in args {
-                    self.expr_read_cells(a, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Assembles the outcome: the exit state's per-binding views, the
-    /// summary the accumulator joins into, and Pass B's liveness.
-    /// Records the bindings' joined state at a reachable point (O2's
+    /// Assembles the outcome: the exit state's per-binding views and
+    /// the summary the accumulator joins into. Records the bindings' joined state at a reachable point (O2's
     /// suppression evidence). Joins monotonically: a re-derivation of
     /// the same point may carry a larger state, and the converged
     /// view is what the builder reads.
@@ -1957,15 +1786,24 @@ impl<'a> Solver<'a> {
                 slot.join(val);
             }
         }
+        // O5 scratch: the slot map at the diverting edges (the
+        // tree-closure evidence), joined monotonically across
+        // re-solves.
+        if let PointKey::Before(s) = self.arena.point_key(point)
+            && matches!(
+                self.stmts.get(s),
+                Some(Stmt::Return { .. } | Stmt::Break { .. })
+            )
+        {
+            let slots = acc.edge_slots.entry(*s).or_default();
+            for (k, sv) in &env.slots {
+                let slot = slots.entry(k.clone()).or_default();
+                slot.join(sv);
+            }
+        }
     }
 
-    fn assemble(
-        &self,
-        exit: PointId,
-        out_state: &[PointState],
-        live: BTreeMap<PointId, BTreeSet<CellId>>,
-        acc: Acc,
-    ) -> SolveOutput {
+    fn assemble(&self, exit: PointId, out_state: &[PointState], acc: Acc) -> SolveOutput {
         let exit_state = match &out_state[exit.raw() as usize] {
             PointState::Reachable(state) => Some(state.clone()),
             PointState::Bottom => None,
@@ -2027,7 +1865,8 @@ impl<'a> Solver<'a> {
         output.capture_displaced = acc.capture_displaced;
         output.store_events = acc.store_events;
         output.call_slots = acc.call_slots;
-        output.live = live;
+        output.return_allocs = acc.return_allocs;
+        output.edge_slots = acc.edge_slots;
         output
     }
 }

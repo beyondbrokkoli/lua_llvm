@@ -550,9 +550,7 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
                     }
                 }
             };
-        edge_frees("ret-path-frees", &facts.ret_path_frees);
-        edge_frees("break-path-frees", &facts.break_path_frees);
-        edge_frees("ret-path-keep-frees", &facts.ret_path_keep_frees);
+        edge_frees("exit-edge-frees", &facts.exit_edge_frees);
         let keep_temps: Vec<String> = facts
             .ret_path_keep_temps
             .iter()

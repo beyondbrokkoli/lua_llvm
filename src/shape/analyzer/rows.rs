@@ -491,12 +491,7 @@ impl Analyzer {
             return;
         }
         self.lattice.detached_ghosts.extend(detached);
-        if rec.on()
-            && key_const.is_none()
-            && let Some((fn_ptr, name)) = claimed
-        {
-            self.fn_keeps_displace.insert((fn_ptr, name, None));
-        }
+        let _ = (rec, claimed, key_const);
     }
 
     fn plan_call_kept_displacement(
@@ -573,8 +568,10 @@ impl Analyzer {
             }) {
                 return claimed;
             }
-            self.fn_keeps_displace
-                .insert((fn_ptr, name.clone(), key_val));
+            // O5 (PF-4): the refusal-skip claim retired — the walk no
+            // longer refuses the recorded displacements (the solve's
+            // arm C derives the refusal where no keep covers). The
+            // detached-ghost record stays: the exit planning reads it.
             self.lattice.detached_ghosts.extend(detached);
         }
         claimed

@@ -992,9 +992,11 @@ impl<'a> IrLowerer<'a> {
                 for var in &phi_vars {
                     snap.push(self.read_var(var)?);
                 }
+                // O5: the arbitrated exit-edge rows — the break
+                // edge's frees ride the one map.
                 let frees = self
                     .shape
-                    .break_path_frees
+                    .exit_edge_frees
                     .get(&stmt.id())
                     .cloned()
                     .unwrap_or_default();
@@ -1064,12 +1066,17 @@ impl<'a> IrLowerer<'a> {
                     .unwrap()
                     .args
                     .push((self.current_block, val_reg));
-                let keep_frees = self
+                // O5: the arbitrated exit-edge rows — the keep lane
+                // renders first (the escape skip, then the keeps),
+                // the plain lane rides emit_frees.
+                let (keep_frees, frees): (Vec<crate::shape::DoExitFree>, _) = self
                     .shape
-                    .ret_path_keep_frees
+                    .exit_edge_frees
                     .get(&stmt.id())
                     .cloned()
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .partition(|f| f.keep_lane);
                 let keep_temps = self
                     .shape
                     .ret_path_keep_temps
@@ -1082,7 +1089,10 @@ impl<'a> IrLowerer<'a> {
                 };
                 if !keep_frees.is_empty() {
                     for f in &keep_frees {
-                        let carrier = self.read_var(&f.carrier)?;
+                        let carrier = match &f.key {
+                            Some(key) => self.read_var_key(key),
+                            None => self.read_var(&f.carrier)?,
+                        };
                         let table = ptr_of(carrier.reg)?;
                         if escape.is_some_and(|k| table.id == k.id) {
                             continue;
@@ -1122,12 +1132,6 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
-                let frees = self
-                    .shape
-                    .ret_path_frees
-                    .get(&stmt.id())
-                    .cloned()
-                    .unwrap_or_default();
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 self.null_moves_of(stmt)?;
