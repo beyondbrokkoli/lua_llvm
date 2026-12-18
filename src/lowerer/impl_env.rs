@@ -145,7 +145,26 @@ impl<'a> IrLowerer<'a> {
                 env,
                 TableKey::Str(Reg::new(key)),
             ));
-            self.declare_cell_view(name, cell, ty, LayoutVerdict::default());
+            // O4b (the lift): the verdict lookup keys the CAPTURED
+            // binding (its walk depth + generation), not the frame.
+            let (cap_depth, cap_gen) = self
+                .shape
+                .fn_capture_depths
+                .get(&ptr)
+                .and_then(|depths| depths.iter().find(|(n, _)| n.as_str() == name))
+                .map(|(n, d)| {
+                    (
+                        *d,
+                        self.shape
+                            .fn_capture_gens
+                            .get(&ptr)
+                            .and_then(|g| g.get(n))
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                })
+                .unwrap_or((self.cur_walk_depth(), 0));
+            self.declare_cell_view(name, cell, ty, LayoutVerdict::default(), cap_depth, cap_gen);
         }
         Ok(())
     }

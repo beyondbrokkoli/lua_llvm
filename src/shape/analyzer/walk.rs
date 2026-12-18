@@ -1,6 +1,34 @@
 use super::own::ArmTag;
 use super::*;
 impl Analyzer {
+    pub(super) fn poison_moved(&mut self, depth: usize, name: &str) {
+        let Some(slot) = self.walk.scopes[depth].get_mut(name) else {
+            return;
+        };
+        let severed: BTreeSet<usize> = slot
+            .shape
+            .aliases
+            .iter()
+            .copied()
+            .filter(|s| !is_root(s) && !is_ghost(s))
+            .collect();
+        if !severed.is_empty() {
+            self.holds
+                .moved_severed
+                .entry(name.to_string())
+                .or_default()
+                .extend(severed);
+        }
+        slot.shape = TableShape {
+            ty: Pending,
+            layout: LayoutVerdict::default(),
+            aliases: BTreeSet::from([MOVED_ROOT]),
+            lineage: BTreeMap::new(),
+        };
+        slot.prov = None;
+        // Card 60: the moved-away name carries no key const
+        slot.key_const = None;
+    }
     pub(super) fn note_adopt(&mut self, site: usize, line: usize, kind: AdoptKind) {
         let witness = AdoptWitness { line, kind };
         match self.lattice.adopt_witness.entry(site) {
@@ -638,7 +666,6 @@ impl Analyzer {
                         .shape
                         .clone();
                     self.rebind_death(rec, name, depth, stmt, &old, &bind.aliases)?;
-                    self.own.assign_rebinds.insert(name.clone());
                     self.check_row_ownership(name, depth, &bind, &moved_srcs)?;
                     let prov = self.prov_for_bind(Some(expr), &bind);
                     // Card 60: the assigned expr re-derives the key

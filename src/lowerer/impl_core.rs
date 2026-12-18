@@ -29,7 +29,6 @@ impl<'a> IrLowerer<'a> {
             reg_len_policies: BTreeMap::new(),
             binding_cells: BTreeMap::new(),
             cell_contents: BTreeMap::new(),
-            rebound: shape.assign_rebinds.clone(),
             fn_frames: Vec::new(),
             captured: shape
                 .fn_capture_depths
@@ -145,7 +144,7 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    fn cur_walk_depth(&self) -> usize {
+    pub(super) fn cur_walk_depth(&self) -> usize {
         match self.fn_frames.last() {
             Some(frame) => frame.walk_depth + (self.scopes.len() - 1 - frame.base),
             None => self.scopes.len() - 1,
@@ -1004,17 +1003,19 @@ impl<'a> IrLowerer<'a> {
             ty,
             Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Any | Ty::Closure(_) | Ty::Tbl(_)
         ) && self.captured.contains(&(decl_depth, name.clone()));
-        // O2-Q2: the owner-cell classification replaces the syntactic
-        // `owns_row` verdict for boxed table cells. The lookup key is
-        // the current instance + the binding's reconstituted key
-        // (PF-O2-3: the walk's and the lowerer's scope stacks bump
-        // depth and generation together). `Conflicted` never reaches
-        // here — the reconcile refused the compile (the pipeline
-        // halts at Stage::Analyze). `Unclassified`/miss (the gated-off
-        // `OwnFacts::empty()`, or a non-captured cell) falls back to
-        // the legacy syntactic verdict exactly. The `!rebound` guard
-        // is PRESERVED (A4: rebind-on-owning-box is O4's to lower).
-        let mut owns = owns_row && matches!(ty, Ty::Tbl(_)) && !self.rebound.contains(&name);
+        // O4b (the lift): the classification IS the owns verdict for
+        // boxed table cells — the arms are the solve's verdicts
+        // rendered, never the walk's name set. The lookup key is the
+        // current instance + the binding's reconstituted key (PF-O2-3).
+        // `BoxedOwner` owns outright — a rebound store routes through
+        // the cell and the runtime's store law reclaims the displaced
+        // occupant exactly once. A write-driven `Conflicted` never
+        // owns — the grant's displacement lane frees the pre-epoch row
+        // once; the snapshot-simultaneous conflict never reaches here
+        // (the reconcile refused it at Stage::Analyze).
+        // `Unclassified`/miss (the gated-off `OwnFacts::empty()`, or a
+        // non-captured cell) falls back to the legacy verdict exactly.
+        let mut owns = owns_row && matches!(ty, Ty::Tbl(_));
         if boxed && matches!(ty, Ty::Tbl(_)) {
             let inst = self
                 .instance_chain
@@ -1034,27 +1035,10 @@ impl<'a> IrLowerer<'a> {
             {
                 match class {
                     CellClass::BoxedOwner => {
-                        if !self.rebound.contains(&name) {
-                            owns = true;
-                        }
+                        owns = true;
                     }
-                    CellClass::BoxedBorrower => {
+                    CellClass::BoxedBorrower | CellClass::Conflicted => {
                         owns = false;
-                    }
-                    CellClass::Conflicted => {
-                        // A write-driven (rebind-epoch) conflict reaches
-                        // here with the name rebound: the legacy rebind
-                        // machinery owns those faces until O4 — fall
-                        // back to the legacy verdict. A non-rebound
-                        // Conflicted is unreachable (the reconcile
-                        // refused the compile before any lowering).
-                        if !self.rebound.contains(&name) {
-                            panic!(
-                                "'{name}' is captured with conflicting ownership \
-                                 faces — the reconcile refuses this compile before \
-                                 any lowering runs"
-                            );
-                        }
                     }
                     CellClass::Unclassified | CellClass::StackLocal => {}
                 }
@@ -1126,15 +1110,39 @@ impl<'a> IrLowerer<'a> {
         cell: Reg<Ptr>,
         ty: Ty,
         layout: LayoutVerdict,
+        cap_depth: usize,
+        cap_gen: u64,
     ) {
         self.push_dbg_bind(&name, AnyReg::Ptr(cell), None);
         let decl_depth = self.cur_walk_depth();
+        // O4b (the lift): the view renders the same verdict the box's
+        // declaration did — an owning cell keeps its ownership across
+        // the capture boundary (a borrower stamp under an owning box
+        // double-frees: the grant's explicit free races the store's
+        // runtime reclaim). The lookup is declare_var's, keyed at the
+        // CAPTURED binding's key, under the CURRENT instance.
+        let inst = self
+            .instance_chain
+            .last()
+            .copied()
+            .unwrap_or(InstanceId::ROOT);
+        let key = BindingKey {
+            depth: cap_depth,
+            name: name.as_str().into(),
+            generation: cap_gen,
+        };
+        let cell_owns = self
+            .own_facts
+            .cell_classes
+            .get(&inst)
+            .and_then(|m| m.get(&key))
+            .is_some_and(|class| matches!(class, CellClass::BoxedOwner));
         self.scopes.last_mut().unwrap().insert(
             name,
             Local {
                 reg: AnyReg::Ptr(cell),
                 cell: Some(cell),
-                cell_owns: false,
+                cell_owns,
                 capture: None,
                 ty,
                 layout,
@@ -1151,7 +1159,40 @@ impl<'a> IrLowerer<'a> {
         ty: Ty,
         layout: LayoutVerdict,
     ) -> Result<(), LowerError> {
-        self.update_var_inner(name, reg, ty, layout, true)
+        self.update_var_inner(
+            name,
+            reg,
+            ty,
+            layout,
+            UpdateCtx {
+                emit_dbg: true,
+                keeps: Vec::new(),
+            },
+        )
+    }
+
+    /// O4b (the cutover): the keep-aware store into an owning cell —
+    /// the displaced occupant's reclaim spares the grant's keeps (the
+    /// borrowers the grant planned to survive the displacement). An
+    /// empty keep list degrades to the plain reclaim.
+    pub(super) fn update_var_keep(
+        &mut self,
+        name: &str,
+        reg: AnyReg,
+        ty: Ty,
+        layout: LayoutVerdict,
+        keeps: Vec<Reg<Ptr>>,
+    ) -> Result<(), LowerError> {
+        self.update_var_inner(
+            name,
+            reg,
+            ty,
+            layout,
+            UpdateCtx {
+                emit_dbg: true,
+                keeps,
+            },
+        )
     }
 
     pub(super) fn repoint_var(
@@ -1161,7 +1202,7 @@ impl<'a> IrLowerer<'a> {
         ty: Ty,
         layout: LayoutVerdict,
     ) -> Result<(), LowerError> {
-        self.update_var_inner(name, reg, ty, layout, false)
+        self.update_var_inner(name, reg, ty, layout, UpdateCtx::default())
     }
 
     /// O3.5 Fix #3: the assignment's register-inheritance remap,
@@ -1210,7 +1251,7 @@ impl<'a> IrLowerer<'a> {
         reg: AnyReg,
         ty: Ty,
         layout: LayoutVerdict,
-        emit_dbg: bool,
+        ctx: UpdateCtx,
     ) -> Result<(), LowerError> {
         let reg = string_repr(&ty, reg);
         let target = self
@@ -1222,7 +1263,7 @@ impl<'a> IrLowerer<'a> {
             .get(name)
             .and_then(|l| l.capture)
             .unwrap_or(target);
-        self.update_var_at(name, depth, reg, ty, layout, emit_dbg)?;
+        self.update_var_at(name, depth, reg, ty, layout, ctx)?;
         // O3.5 Fix #3: the assignment's register-inheritance remap —
         // see `rekey_deaths_onto_target`.
         self.rekey_deaths_onto_target(name, depth, reg.id());
@@ -1236,7 +1277,7 @@ impl<'a> IrLowerer<'a> {
         reg: AnyReg,
         ty: Ty,
         layout: LayoutVerdict,
-        emit_dbg: bool,
+        ctx: UpdateCtx,
     ) -> Result<(), LowerError> {
         let Some(scope) = self.scopes.get_mut(depth) else {
             return Ok(());
@@ -1251,20 +1292,33 @@ impl<'a> IrLowerer<'a> {
             let reg = string_repr(&local_ty, reg);
             let idx = self.next_reg();
             self.emit(bridges::load_int(Reg::new(idx), 0));
-            self.table_set(cell, TableKey::Int(Reg::new(idx)), reg, &local_ty)?;
+            if ctx.keeps.is_empty() {
+                self.table_set(cell, TableKey::Int(Reg::new(idx)), reg, &local_ty)?;
+            } else {
+                // O4b (the cutover): the owning box's reclaim spares
+                // the grant's keeps — the borrowers survive the
+                // displacement exactly as the grant planned.
+                self.table_set_keep(
+                    cell,
+                    TableKey::Int(Reg::new(idx)),
+                    reg,
+                    &local_ty,
+                    ctx.keeps,
+                )?;
+            }
             let local = self.scopes[depth].get_mut(name).expect("checked above");
             local.layout = layout;
             return Ok(());
         }
         if let Some(owner) = redirect {
-            return self.update_var_at(name, owner, reg, ty, layout, emit_dbg);
+            return self.update_var_at(name, owner, reg, ty, layout, ctx);
         }
         let reg = string_repr(&ty, reg);
         let local = self.scopes[depth].get_mut(name).expect("checked above");
         local.reg = reg;
         local.ty = ty;
         local.layout = layout;
-        if emit_dbg {
+        if ctx.emit_dbg {
             self.push_dbg_bind(name, reg, None);
         }
         Ok(())

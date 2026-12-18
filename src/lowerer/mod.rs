@@ -59,6 +59,14 @@ struct ReturnCtx {
     args: Vec<(BlockId, AnyReg)>,
 }
 
+/// The update family's mode: the dbg bind re-stamp and the
+/// keep-aware store's keep list (the empty default reclaims plain).
+#[derive(Default)]
+struct UpdateCtx {
+    emit_dbg: bool,
+    keeps: Vec<Reg<Ptr>>,
+}
+
 #[derive(Clone)]
 struct Local {
     reg: AnyReg,
@@ -132,7 +140,6 @@ pub struct IrLowerer<'a> {
     binding_cells: BindingCells,
     fn_frames: Vec<FnFrame>,
     captured: BTreeSet<(usize, String)>,
-    rebound: BTreeSet<String>,
     cell_contents: BTreeMap<RegId, (usize, String, Ty)>,
     scope_cells: Vec<BTreeSet<RegId>>,
     for_latches: BTreeMap<String, (RegId, RegId)>,

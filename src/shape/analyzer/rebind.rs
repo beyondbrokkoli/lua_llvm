@@ -13,35 +13,6 @@ pub(super) enum MixedPlan {
 }
 
 impl Analyzer {
-    pub(super) fn poison_moved(&mut self, depth: usize, name: &str) {
-        let Some(slot) = self.walk.scopes[depth].get_mut(name) else {
-            return;
-        };
-        let severed: BTreeSet<usize> = slot
-            .shape
-            .aliases
-            .iter()
-            .copied()
-            .filter(|s| !is_root(s) && !is_ghost(s))
-            .collect();
-        if !severed.is_empty() {
-            self.holds
-                .moved_severed
-                .entry(name.to_string())
-                .or_default()
-                .extend(severed);
-        }
-        slot.shape = TableShape {
-            ty: Pending,
-            layout: LayoutVerdict::default(),
-            aliases: BTreeSet::from([MOVED_ROOT]),
-            lineage: BTreeMap::new(),
-        };
-        slot.prov = None;
-        // Card 60: the moved-away name carries no key const
-        slot.key_const = None;
-    }
-
     pub(super) fn arm_defers(&self, name: &str, depth: usize, arm: &TableShape) -> bool {
         arm.aliases.iter().any(is_ghost)
             && arm.lineage.keys().any(|o| {
@@ -69,10 +40,6 @@ impl Analyzer {
             depth,
             name,
         )
-    }
-
-    pub(super) fn plan_arm(&self, name: &str, depth: usize, arm: &TableShape) -> bool {
-        self.arm_defers(name, depth, arm)
     }
 
     pub(super) fn plan_mixed(&mut self, name: &str, depth: usize, shape: &TableShape) -> MixedPlan {
@@ -138,7 +105,10 @@ impl Analyzer {
         if arms.is_empty() || union != mine {
             return fallback(self);
         }
-        let defer: Vec<bool> = arms.iter().map(|a| self.plan_arm(name, depth, a)).collect();
+        let defer: Vec<bool> = arms
+            .iter()
+            .map(|a| self.arm_defers(name, depth, a))
+            .collect();
         if defer.iter().all(|&d| d) {
             return MixedPlan::Suppress;
         }

@@ -103,8 +103,6 @@ pub struct OwnFacts {
     pub suppressed_exit_frees: BTreeMap<InstanceId, BTreeMap<PointKey, BTreeSet<BindingKey>>>,
     /// Verified displacement keeps (O3 lights this).
     pub displace_keeps: BTreeMap<InstanceId, BTreeMap<NodeId, Vec<KeepVerdict>>>,
-    /// Move poisons derived interprocedurally (O4 lights this).
-    pub interproc_move_poisons: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>>,
     /// Compile-time refusals the builder derived (O2+; O1 emits
     /// none — behavior stays byte-identical). Two classes land here:
     /// a captured cell whose lifetime join is `Conflicted`, and a

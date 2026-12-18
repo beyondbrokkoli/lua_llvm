@@ -252,6 +252,11 @@ impl<'a> IrLowerer<'a> {
                 // (before the carrier's register is overwritten).
                 self.emit_keep_death_on_rebind(stmt, name);
                 self.emit_rebind_releases(stmt, true)?;
+                // O4b (the cutover): a grant whose carrier's cell OWNS
+                // emits no free — the store's runtime reclaim is the
+                // displaced row's free, and the grant's keeps ride the
+                // store itself so the spared borrowers survive it.
+                let mut owning_store_keeps: Vec<Reg<Ptr>> = Vec::new();
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
                     for (n, keeps) in names {
                         // C-1 (O2): the suppressed carrier's grant is
@@ -262,7 +267,12 @@ impl<'a> IrLowerer<'a> {
                         }
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
-                            if displaced.cell_owns || !matches!(displaced.ty, Ty::Tbl(_)) {
+                            if !matches!(displaced.ty, Ty::Tbl(_)) {
+                                continue;
+                            }
+                            if displaced.cell_owns {
+                                let keep_regs = self.resolve_keeps(keeps)?;
+                                owning_store_keeps.extend(keep_regs);
                                 continue;
                             }
                             let row = self.unbox_cell_row(ptr_of(displaced.reg)?, &displaced.ty)?;
@@ -289,12 +299,13 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
-                if let Some(arms) = self.shape.arm_rebind_frees.get(&stmt.id()) {
-                    for e in arms {
-                        self.emit_arm_free(e)?;
-                    }
+                owning_store_keeps.sort_unstable_by_key(|reg| reg.id);
+                owning_store_keeps.dedup_by_key(|reg| reg.id);
+                if owning_store_keeps.is_empty() {
+                    self.update_var(name, actual_reg, ty, layout)?;
+                } else {
+                    self.update_var_keep(name, actual_reg, ty, layout, owning_store_keeps)?;
                 }
-                self.update_var(name, actual_reg, ty, layout)?;
                 self.null_moves_of(stmt)?;
                 self.emit_stmt_temp_frees(stmt)?;
             }

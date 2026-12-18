@@ -646,48 +646,6 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
     }
 
-    /// O4a fix 1: the interproc move poisons — a callee's
-    /// param-moving store poisons the caller's argument binding at
-    /// the call's statement. The solve's converged `ParamEffect`s
-    /// are the source of truth (the shape side's `fn_moved_params`
-    /// is name-keyed — the exact-key law forbids building this
-    /// family on it); the ancestor walk climbs `parent_of` exactly
-    /// as `derive_displace_keeps` does, and the argument's exact
-    /// `BindingKey` rides the walk's own `ref_keys` resolution.
-    fn derive_interproc_move_poisons(&self, facts: &mut OwnFacts) {
-        let outcomes = self.outcomes.borrow();
-        let call_args = collect_call_args(self.inputs.ast);
-        for (callee, output) in outcomes.iter() {
-            let Some((parent, call)) = self.parent_of.get(callee).copied() else {
-                continue;
-            };
-            let Some(stmt) = self.call_stmt.get(&call).copied() else {
-                continue;
-            };
-            let Some(args) = call_args.get(&call) else {
-                continue;
-            };
-            for (i, effect) in output.summary.param_effects.iter().enumerate() {
-                if effect.moved.is_empty() {
-                    continue;
-                }
-                let Some(arg) = args.get(i) else {
-                    continue;
-                };
-                let Some(key) = self.inputs.ref_keys.get(arg) else {
-                    continue;
-                };
-                facts
-                    .interproc_move_poisons
-                    .entry(parent)
-                    .or_default()
-                    .entry(stmt)
-                    .or_default()
-                    .insert(key.clone());
-            }
-        }
-    }
-
     /// O4a fix 2: the read-time refusals — the solve's verdict
     /// rendered. Arm A: a read of a binding whose cell state is
     /// `Moved` at the read — the interproc twin of the local
@@ -854,10 +812,6 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // and the converged liveness are in; every store's live
         // borrowers become exact `BindingKey` verdicts.
         self.derive_displace_keeps(&mut facts);
-        // O4a fix 1: the interproc move poisons — the solve's
-        // converged param effects name the call sites whose argument
-        // bindings the callee's stores move.
-        self.derive_interproc_move_poisons(&mut facts);
         // O4a fix 2: the read-time refusals — the solve's moved-read
         // and released-housing faces, rendered into the fail-loud
         // set below (the pipeline halts at `Stage::Analyze` — the
@@ -1180,48 +1134,6 @@ fn index_call_stmts(body: &[Stmt], call_stmt: &mut BTreeMap<NodeId, NodeId>) {
     for stmt in body {
         index_call_stmt(stmt, stmt.id(), call_stmt);
     }
-}
-
-/// The call expression → its argument expression ids (one AST walk;
-/// nested functions are other instances' territory — not descended;
-/// the O4a poison derivation resolves the arguments' exact
-/// `BindingKey`s through the walk's `ref_keys`).
-struct CallArgCollector {
-    out: BTreeMap<NodeId, Vec<NodeId>>,
-}
-
-impl crate::visit::Visitor for CallArgCollector {
-    type Break = std::convert::Infallible;
-
-    fn visit_call(
-        &mut self,
-        _callee: &Expr,
-        args: &[Expr],
-        id: NodeId,
-    ) -> Result<(), std::convert::Infallible> {
-        self.out.insert(id, args.iter().map(|a| a.id()).collect());
-        for a in args {
-            crate::visit::walk_expr(self, a)?;
-        }
-        Ok(())
-    }
-
-    fn visit_function(
-        &mut self,
-        _params: &[String],
-        _body: &[Stmt],
-        _id: NodeId,
-    ) -> Result<(), std::convert::Infallible> {
-        Ok(())
-    }
-}
-
-fn collect_call_args(ast: &[Stmt]) -> BTreeMap<NodeId, Vec<NodeId>> {
-    let mut v = CallArgCollector {
-        out: BTreeMap::new(),
-    };
-    let _ = crate::visit::walk_stmts(&mut v, ast);
-    v.out
 }
 
 fn index_call_stmt(stmt: &Stmt, enclosing: NodeId, call_stmt: &mut BTreeMap<NodeId, NodeId>) {
