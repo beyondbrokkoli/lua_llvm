@@ -342,6 +342,14 @@ impl Analyzer {
         if severed.is_empty() {
             return;
         }
+        // O4a fix 3: the safe sever relaxation — a captured binding
+        // that is never rebound anywhere and whose cell is
+        // own-initialized cannot diverge from the closure's cell: the
+        // row is the same, the name's reads ride the same housing,
+        // and the box's free lanes hold without the poison. The
+        // Card-10 leak faces all ride a rebind or a borrower cell and
+        // keep their sever (measured: the eight corpus sever sites).
+        severed.retain(|(_, cap)| !self.sever_relaxable(cap));
         for (d, cap) in &severed {
             if let Ok((_, bind)) = self.resolve(cap) {
                 let sites: BTreeSet<usize> = bind
@@ -366,6 +374,22 @@ impl Analyzer {
                 entry.insert(cap.clone());
             }
         }
+    }
+
+    /// O4a fix 3: is this capture's sever safe to drop? Two gates,
+    /// both conservative: the binding is never rebound anywhere in
+    /// the program (the pre-analysis walk's set), and its cell is
+    /// own-initialized (`prov` is `None` — no call/conditional
+    /// demotion; the borrower-cell faces' env-drain frees ride the
+    /// poison's `poisoned_cell_frees` and must keep it).
+    fn sever_relaxable(&self, cap: &str) -> bool {
+        if self.relax_ever_rebound.contains(cap) {
+            return false;
+        }
+        let Some((_, bind)) = self.walk.binding_at(cap) else {
+            return false;
+        };
+        bind.prov.is_none()
     }
 
     pub(super) fn return_reaches_param(&self, expr: &Expr, params: &[String]) -> BTreeSet<usize> {

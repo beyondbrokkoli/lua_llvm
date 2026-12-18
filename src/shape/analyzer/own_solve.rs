@@ -459,6 +459,24 @@ pub struct Solver<'a> {
     pub ctor_lines: &'a [usize],
     pub index_key_lanes: &'a BTreeMap<NodeId, crate::shape::facts::KeyLane>,
     pub index_base: i64,
+    // O4a: the read-time move policy's recording. `cur_stmt` marks
+    // the statement whose transfer is evaluating (the refusal sites'
+    // anchor). `moved_reads` records reads of bindings whose cell
+    // state is `Moved` at the read (the interproc twin of the local
+    // `check_uses` law). `released_reads` records slot reads loading
+    // rows a scalar write already released (the detached-free class —
+    // the `p5c_u_nil` face), as owner binding → housing binding.
+    // `housed_own` names the rows the instance's own stores and ctor
+    // entries housed (the lowerer sees these — no detached free fires
+    // for them); `released` names the released rows with their owning
+    // binding. All `RefCell`d: the transfer's immutable-self
+    // evaluators record into them, and every set only grows (the
+    // fixpoint's monotone re-derivations re-insert idempotently).
+    pub cur_stmt: std::cell::RefCell<Option<NodeId>>,
+    pub moved_reads: std::cell::RefCell<BTreeMap<NodeId, BTreeSet<BindingKey>>>,
+    pub released_reads: std::cell::RefCell<BTreeMap<NodeId, BTreeSet<(BindingKey, BindingKey)>>>,
+    pub housed_own: std::cell::RefCell<BTreeSet<usize>>,
+    pub released: std::cell::RefCell<BTreeMap<usize, BindingKey>>,
 }
 
 /// The solve's mutable accumulators — the effects that outlive one
@@ -667,6 +685,16 @@ pub struct SolveOutput {
     /// O3b: the pre-call slot maps (the ancestor walk's expansion
     /// input).
     pub call_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
+    /// O4a: the moved-read faces — the `(line, binding key)` of
+    /// every read whose binding's cell state is `Moved` at the read.
+    /// Sorted and deduped; the builder's refusal derivation reads
+    /// them.
+    pub moved_reads: Vec<(u32, BindingKey)>,
+    /// O4a: the released-housing read faces — the
+    /// `(line, owner key, housing key)` of every slot read whose
+    /// loaded rows a scalar write already released. Sorted and
+    /// deduped.
+    pub released_reads: Vec<(u32, BindingKey, BindingKey)>,
 }
 
 impl<'a> Solver<'a> {
@@ -741,6 +769,7 @@ impl<'a> Solver<'a> {
         if let PointKey::Before(id) = self.arena.point_key(point)
             && let Some(stmt) = self.stmts.get(id)
         {
+            *self.cur_stmt.borrow_mut() = Some(*id);
             match stmt {
                 // The branch/loop conditions ride the head's
                 // transfer; the dispatch itself is the `CondExit`
@@ -750,6 +779,7 @@ impl<'a> Solver<'a> {
                 }
                 other => self.apply_stmt(other, point, &mut state, acc, oracle),
             }
+            *self.cur_stmt.borrow_mut() = None;
         }
         PointState::Reachable(state)
     }
@@ -785,6 +815,31 @@ impl<'a> Solver<'a> {
                         && let Some(src) = val.source_cell
                     {
                         self.move_source(src, state, acc);
+                    }
+                    // O4A-SCRATCH: the release probe (a re-declaration
+                    // over a live cell rides the same detached-free
+                    // class).
+                    if let Some(old) = state.cells.get(&cell).cloned()
+                        && !old.allocs.is_empty()
+                        && matches!(val.own, OwnState::Uninit)
+                    {
+                        let mut newly = Vec::new();
+                        {
+                            let housed = self.housed_own.borrow();
+                            let already = self.released.borrow();
+                            for a in &old.allocs {
+                                let idx = a.site_index();
+                                if state.slots.values().any(|sv| sv.allocs.contains(a))
+                                    && !housed.contains(&idx)
+                                    && !already.contains_key(&idx)
+                                {
+                                    newly.push((idx, key.clone()));
+                                }
+                            }
+                        }
+                        for (idx, owner) in newly {
+                            self.released.borrow_mut().insert(idx, owner);
+                        }
                     }
                     state.cells.insert(
                         cell,
@@ -860,6 +915,31 @@ impl<'a> Solver<'a> {
                         && let Some(src) = val.source_cell
                     {
                         self.move_source(src, state, acc);
+                    }
+                    // O4A-SCRATCH: the release probe — a scalar write
+                    // dropping a cell whose rows ride call-routed
+                    // housing releases them (the detached-free class).
+                    if let Some(old) = &old_val
+                        && !old.allocs.is_empty()
+                        && matches!(val.own, OwnState::Uninit)
+                    {
+                        let mut newly = Vec::new();
+                        {
+                            let housed = self.housed_own.borrow();
+                            let already = self.released.borrow();
+                            for a in &old.allocs {
+                                let idx = a.site_index();
+                                if state.slots.values().any(|sv| sv.allocs.contains(a))
+                                    && !housed.contains(&idx)
+                                    && !already.contains_key(&idx)
+                                {
+                                    newly.push((idx, key.clone()));
+                                }
+                            }
+                        }
+                        for (idx, owner) in newly {
+                            self.released.borrow_mut().insert(idx, owner);
+                        }
                     }
                     state.cells.insert(
                         cell,
@@ -1045,6 +1125,11 @@ impl<'a> Solver<'a> {
                     displaced_by: BTreeSet::from([point]),
                 },
             );
+            // O4a: the instance's own stores house their rows (the
+            // lowerer sees these; no release fires for them).
+            self.housed_own
+                .borrow_mut()
+                .extend(val.allocs.iter().map(|x| x.site_index()));
         } else {
             for a in &obj_val.allocs {
                 let entry = state.slots.entry((*a, lane.clone())).or_default();
@@ -1346,6 +1431,20 @@ impl<'a> Solver<'a> {
             };
         }
         let val = state.cells.get(&cell).cloned().unwrap_or_default();
+        // O4a: the moved-read face — the read-time state of the
+        // binding cell itself. Only a definite `Moved` refuses (the
+        // card's measured predicate; a `MaybeMoved` read refuses only
+        // with an upvalue alias on a reaching path — the reconcile's
+        // existing vocabulary owns that class).
+        if matches!(val.own, OwnState::Moved)
+            && let Some(stmt) = *self.cur_stmt.borrow()
+        {
+            self.moved_reads
+                .borrow_mut()
+                .entry(stmt)
+                .or_default()
+                .insert(key.clone());
+        }
         ExprVal {
             own: val.own,
             allocs: val.allocs.clone(),
@@ -1393,6 +1492,11 @@ impl<'a> Solver<'a> {
             if !val.allocs.is_empty() {
                 let entry = state.slots.entry((alloc, lane)).or_default();
                 entry.allocs.extend(val.allocs.iter().copied());
+                // O4a: the ctor's own entry housing (the same
+                // no-release class as the instance's own stores).
+                self.housed_own
+                    .borrow_mut()
+                    .extend(val.allocs.iter().map(|x| x.site_index()));
             }
         }
         let mut allocs = BTreeSet::new();
@@ -1418,6 +1522,36 @@ impl<'a> Solver<'a> {
                 if *alloc == *a && l.may_alias(&lane) {
                     allocs.extend(slot.allocs.iter().copied());
                 }
+            }
+        }
+        // O4a: the released-housing read face — a read whose loaded
+        // rows a scalar write already released (the lowerer's
+        // detached-free class), recorded as owner binding → housing
+        // binding.
+        {
+            let released = self.released.borrow();
+            let mut hits = Vec::new();
+            for a in &allocs {
+                if let Some(owner) = released.get(&a.site_index()) {
+                    let base = base
+                        .source_cell
+                        .and_then(|c| match self.arena.cell_key(c) {
+                            CellKey::Binding(k) => Some(k.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| owner.clone());
+                    hits.push((owner.clone(), base));
+                }
+            }
+            drop(released);
+            if !hits.is_empty()
+                && let Some(stmt) = *self.cur_stmt.borrow()
+            {
+                self.released_reads
+                    .borrow_mut()
+                    .entry(stmt)
+                    .or_default()
+                    .extend(hits);
             }
         }
         ExprVal {
@@ -1853,6 +1987,29 @@ impl<'a> Solver<'a> {
                 *slot = effect;
             }
         }
+        // O4a: the read-policy faces, mapped to lines (the exact
+        // binding keys ride — the builder's refusal derivation asserts
+        // against the solve's own arena with them).
+        let mut moved = Vec::new();
+        for (stmt, keys) in self.moved_reads.borrow().iter() {
+            let line = self.stmts.get(stmt).map(|s| s.loc().line).unwrap_or(0);
+            for key in keys {
+                moved.push((line, key.clone()));
+            }
+        }
+        moved.sort();
+        moved.dedup();
+        let mut released = Vec::new();
+        for (stmt, hits) in self.released_reads.borrow().iter() {
+            let line = self.stmts.get(stmt).map(|s| s.loc().line).unwrap_or(0);
+            for (owner, base) in hits {
+                released.push((line, owner.clone(), base.clone()));
+            }
+        }
+        released.sort();
+        released.dedup();
+        output.moved_reads = moved;
+        output.released_reads = released;
         output.exit_state = exit_state;
         output.summary = InstanceSummary {
             param_effects: param_vec,

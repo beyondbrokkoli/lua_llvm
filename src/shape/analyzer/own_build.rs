@@ -263,6 +263,11 @@ impl<'a, 'u> Oracle<'a, 'u> {
             ctor_lines: self.inputs.ctor_lines,
             index_key_lanes: &self.index_key_lanes,
             index_base: self.inputs.surface.index_base(),
+            cur_stmt: std::cell::RefCell::new(None),
+            moved_reads: std::cell::RefCell::new(BTreeMap::new()),
+            released_reads: std::cell::RefCell::new(BTreeMap::new()),
+            housed_own: std::cell::RefCell::new(BTreeSet::new()),
+            released: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -641,6 +646,98 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
     }
 
+    /// O4a fix 1: the interproc move poisons — a callee's
+    /// param-moving store poisons the caller's argument binding at
+    /// the call's statement. The solve's converged `ParamEffect`s
+    /// are the source of truth (the shape side's `fn_moved_params`
+    /// is name-keyed — the exact-key law forbids building this
+    /// family on it); the ancestor walk climbs `parent_of` exactly
+    /// as `derive_displace_keeps` does, and the argument's exact
+    /// `BindingKey` rides the walk's own `ref_keys` resolution.
+    fn derive_interproc_move_poisons(&self, facts: &mut OwnFacts) {
+        let outcomes = self.outcomes.borrow();
+        let call_args = collect_call_args(self.inputs.ast);
+        for (callee, output) in outcomes.iter() {
+            let Some((parent, call)) = self.parent_of.get(callee).copied() else {
+                continue;
+            };
+            let Some(stmt) = self.call_stmt.get(&call).copied() else {
+                continue;
+            };
+            let Some(args) = call_args.get(&call) else {
+                continue;
+            };
+            for (i, effect) in output.summary.param_effects.iter().enumerate() {
+                if effect.moved.is_empty() {
+                    continue;
+                }
+                let Some(arg) = args.get(i) else {
+                    continue;
+                };
+                let Some(key) = self.inputs.ref_keys.get(arg) else {
+                    continue;
+                };
+                facts
+                    .interproc_move_poisons
+                    .entry(parent)
+                    .or_default()
+                    .entry(stmt)
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+    }
+
+    /// O4a fix 2: the read-time refusals — the solve's verdict
+    /// rendered. Arm A: a read of a binding whose cell state is
+    /// `Moved` at the read — the interproc twin of the local
+    /// `check_uses` law, worded identically (the parity pin). Arm B:
+    /// a slot read whose loaded rows a scalar write already released
+    /// (the detached-free class — the `p5c_u_nil` face). The
+    /// mechanical safety invariant holds by construction and is
+    /// asserted: a refusal may only name a binding whose cell the
+    /// solve's own arena interned — the refusal is the solve's
+    /// verdict rendered, never the walk's guess.
+    fn derive_refusals(&self, out: &mut BTreeSet<(String, usize)>) {
+        let outcomes = self.outcomes.borrow();
+        for (id, output) in outcomes.iter() {
+            let Some(arena) = self.arenas.get(id) else {
+                continue;
+            };
+            for (line, key) in &output.moved_reads {
+                debug_assert!(
+                    arena.cell_id(&CellKey::Binding(key.clone())).is_some(),
+                    "a moved-read refusal named a binding the solve's \
+                     arena never interned",
+                );
+                out.insert((
+                    format!(
+                        "'{}' may be moved here — reads through a \
+                         possibly-moved name are rejected at compile time",
+                        key.name.as_ref()
+                    ),
+                    *line as usize,
+                ));
+            }
+            for (line, owner, _base) in &output.released_reads {
+                debug_assert!(
+                    arena.cell_id(&CellKey::Binding(owner.clone())).is_some(),
+                    "a released-read refusal named a binding the \
+                     solve's arena never interned",
+                );
+                out.insert((
+                    format!(
+                        "load through a released row — '{}' is released \
+                         while this read still loads its row through the \
+                         housing",
+                        owner.name.as_ref()
+                    ),
+                    *line as usize,
+                ));
+            }
+        }
+    }
+
     /// Does the cell borrow a doomed row (its rows hang in the doomed
     /// subtree) or name a blind slot (its row may be the unseen
     /// occupant the store replaces)?
@@ -757,6 +854,16 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // and the converged liveness are in; every store's live
         // borrowers become exact `BindingKey` verdicts.
         self.derive_displace_keeps(&mut facts);
+        // O4a fix 1: the interproc move poisons — the solve's
+        // converged param effects name the call sites whose argument
+        // bindings the callee's stores move.
+        self.derive_interproc_move_poisons(&mut facts);
+        // O4a fix 2: the read-time refusals — the solve's moved-read
+        // and released-housing faces, rendered into the fail-loud
+        // set below (the pipeline halts at `Stage::Analyze` — the
+        // refusing programs never reach the lowerer).
+        let mut refusals: BTreeSet<(String, usize)> = BTreeSet::new();
+        self.derive_refusals(&mut refusals);
         for (id, output) in outcomes.iter() {
             // The owner-cell classification (O2-Q2): the FULL
             // lifetime join (A4/H-2) — the declaration and rebind
@@ -985,10 +1092,9 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
         // The fail-loud refusals: a captured cell whose lifetime join
         // is `Conflicted` (owned on one path, borrowed on another),
-        // and the mixed exits/rebinds above. Deterministic order, one
-        // diagnostic per (text, line) — a body shared across
-        // instances refuses once.
-        let mut refusals: BTreeSet<(String, usize)> = BTreeSet::new();
+        // the O4a read-policy faces above, and the mixed
+        // exits/rebinds. Deterministic order, one diagnostic per
+        // (text, line) — a body shared across instances refuses once.
         for (_, keys) in mixed {
             // O2.5 (B3): each key's diagnostic carries the line ITS
             // exit recorded — the first key's line named every mixed
@@ -1074,6 +1180,48 @@ fn index_call_stmts(body: &[Stmt], call_stmt: &mut BTreeMap<NodeId, NodeId>) {
     for stmt in body {
         index_call_stmt(stmt, stmt.id(), call_stmt);
     }
+}
+
+/// The call expression → its argument expression ids (one AST walk;
+/// nested functions are other instances' territory — not descended;
+/// the O4a poison derivation resolves the arguments' exact
+/// `BindingKey`s through the walk's `ref_keys`).
+struct CallArgCollector {
+    out: BTreeMap<NodeId, Vec<NodeId>>,
+}
+
+impl crate::visit::Visitor for CallArgCollector {
+    type Break = std::convert::Infallible;
+
+    fn visit_call(
+        &mut self,
+        _callee: &Expr,
+        args: &[Expr],
+        id: NodeId,
+    ) -> Result<(), std::convert::Infallible> {
+        self.out.insert(id, args.iter().map(|a| a.id()).collect());
+        for a in args {
+            crate::visit::walk_expr(self, a)?;
+        }
+        Ok(())
+    }
+
+    fn visit_function(
+        &mut self,
+        _params: &[String],
+        _body: &[Stmt],
+        _id: NodeId,
+    ) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+}
+
+fn collect_call_args(ast: &[Stmt]) -> BTreeMap<NodeId, Vec<NodeId>> {
+    let mut v = CallArgCollector {
+        out: BTreeMap::new(),
+    };
+    let _ = crate::visit::walk_stmts(&mut v, ast);
+    v.out
 }
 
 fn index_call_stmt(stmt: &Stmt, enclosing: NodeId, call_stmt: &mut BTreeMap<NodeId, NodeId>) {

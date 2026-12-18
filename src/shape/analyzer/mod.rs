@@ -456,6 +456,14 @@ struct Analyzer {
     surface: Surface,
     pin_derived_exprs: BTreeSet<NodeId>,
     pin_justified_names: BTreeSet<String>,
+    // O4a fix 3: the names any assignment rebinds anywhere in the
+    // program (one pre-analysis AST walk). The sever relaxation
+    // reads it: a captured binding that is never rebound cannot
+    // diverge from the closure's cell, so the sever's poison
+    // protects nothing — the relaxation stops severing exactly
+    // there (the owner-cell gate rides beside it in
+    // `sever_relaxable`).
+    relax_ever_rebound: BTreeSet<String>,
     ctor_lines: Vec<usize>,
     fn_rets: Vec<Option<TableShape>>,
     fn_edge_frames: Vec<Vec<TableShape>>,
@@ -536,6 +544,7 @@ pub fn analyze_with_own(
         surface: *surface,
         pin_derived_exprs: BTreeSet::new(),
         pin_justified_names: BTreeSet::new(),
+        relax_ever_rebound: ever_rebound_names(ctx.ast),
         walk: WalkState {
             scopes: vec![boundary_root_scope()],
             changed: false,
@@ -1358,4 +1367,38 @@ pub(super) fn calls_through_fn_var_msg() -> Diagnostic {
         "calls go through a macro's name — only macros \
      assigned directly to variables are callable",
     )
+}
+
+/// O4a fix 3: the names any assignment rebinds anywhere in the
+/// program — one AST walk before the fixpoint, so pass 1's sever
+/// decisions already carry the whole program's rebind surface (the
+/// fixpoint's forward-only walk cannot see a rebind after the
+/// severing statement; this pre-pass is the cross-statement view).
+/// Conservative by shape: a same-name shadow elsewhere only ever
+/// keeps a sever, never drops one.
+struct ReboundNames {
+    out: BTreeSet<String>,
+}
+
+impl crate::visit::Visitor for ReboundNames {
+    type Break = std::convert::Infallible;
+
+    fn visit_assignment(
+        &mut self,
+        name: &str,
+        _expr: &crate::ast::Expr,
+        _loc: crate::ast::Loc,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), std::convert::Infallible> {
+        self.out.insert(name.to_string());
+        Ok(())
+    }
+}
+
+fn ever_rebound_names(ast: &[crate::ast::Stmt]) -> BTreeSet<String> {
+    let mut v = ReboundNames {
+        out: BTreeSet::new(),
+    };
+    let _ = crate::visit::walk_stmts(&mut v, ast);
+    v.out
 }
