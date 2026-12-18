@@ -13,7 +13,6 @@ use super::BindingKey;
 use crate::ast::NodeId;
 use crate::shape::facts::{InstanceId, InstanceInfo, KeyLane};
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// An allocation's identity — the pass-local typed wrapper over the
@@ -60,18 +59,6 @@ pub struct PointId(u32);
 
 impl PointId {
     /// The point's raw number — for census and debug messages.
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-}
-
-/// A borrow relationship, minted by the derivation machinery — two
-/// keeps are two loans, never one number reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LoanId(u32);
-
-impl LoanId {
-    /// The loan's raw number — for census and debug messages.
     pub const fn raw(self) -> u32 {
         self.0
     }
@@ -177,7 +164,6 @@ pub struct OwnArena {
     cell_keys: Vec<CellKey>,
     points: BTreeMap<PointKey, PointId>,
     point_keys: Vec<PointKey>,
-    next_loan: u32,
 }
 
 impl OwnArena {
@@ -188,7 +174,6 @@ impl OwnArena {
             cell_keys: Vec::new(),
             points: BTreeMap::new(),
             point_keys: Vec::new(),
-            next_loan: 0,
         }
     }
 
@@ -219,13 +204,6 @@ impl OwnArena {
         self.point_keys.push(key);
         self.points.insert(key, id);
         id
-    }
-
-    /// Mints a fresh loan id — fails loud on overflow.
-    pub fn mint_loan(&mut self) -> LoanId {
-        let id = self.next_loan;
-        self.next_loan = self.next_loan.checked_add(1).expect("LoanId overflow");
-        LoanId(id)
     }
 
     /// The key a cell was interned from (out-of-range is a loud index
@@ -320,172 +298,4 @@ pub fn ctor_alloc_of(
         sites.get(&origin).copied()
     })?;
     Some(AllocId::from_site(site))
-}
-
-/// Why a claim dies — the typed kill vocabulary (Card 46's
-/// discipline: kills are named at the kill site, never inferred back).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnKill {
-    Rebound,
-    EscapedToClosure,
-    DynamicAlias,
-    ConditionalMerge,
-    Moved,
-    OutlivesScope,
-}
-
-/// Claim states: `Open` accumulates kills; `Sealed` is a live claim;
-/// `Killed` carries the exact kill set. The markers carry `Debug` so
-/// the phased claims themselves stay `Debug`/expect-able without
-/// bounding the generic impls.
-#[derive(Debug)]
-pub struct Open;
-#[derive(Debug)]
-pub struct Sealed;
-#[derive(Debug)]
-pub struct Killed;
-
-/// A claim on a cell, phased in the type: `Open` seals into `Sealed`
-/// only when unkilled — a killed claim is `Killed`, and the type
-/// system refuses to mistake one for the other. The states are the
-/// MACHINERY's (who may call what when); the lattice's data states
-/// stay plain values (the typestate split the pack ruled).
-#[derive(Debug, Clone)]
-pub struct OwnClaim<S> {
-    cell: CellId,
-    origin_point: PointId,
-    kills: Vec<OwnKill>,
-    _state: PhantomData<S>,
-}
-
-impl OwnClaim<Open> {
-    pub fn new(cell: CellId, origin_point: PointId) -> Self {
-        OwnClaim {
-            cell,
-            origin_point,
-            kills: Vec::new(),
-            _state: PhantomData,
-        }
-    }
-
-    pub fn record_kill(&mut self, reason: OwnKill) {
-        self.kills.push(reason);
-    }
-
-    /// Seals the claim: `Ok` only when nothing killed it — a killed
-    /// claim cannot become a live fact, and the kills ride the
-    /// `Err` half instead of being dropped.
-    pub fn seal(self) -> Result<OwnClaim<Sealed>, OwnClaim<Killed>> {
-        let OwnClaim {
-            cell,
-            origin_point,
-            kills,
-            ..
-        } = self;
-        if kills.is_empty() {
-            Ok(OwnClaim {
-                cell,
-                origin_point,
-                kills: Vec::new(),
-                _state: PhantomData,
-            })
-        } else {
-            Err(OwnClaim {
-                cell,
-                origin_point,
-                kills,
-                _state: PhantomData,
-            })
-        }
-    }
-}
-
-impl OwnClaim<Sealed> {
-    pub fn cell(&self) -> CellId {
-        self.cell
-    }
-
-    pub fn origin_point(&self) -> PointId {
-        self.origin_point
-    }
-}
-
-impl OwnClaim<Killed> {
-    pub fn cell(&self) -> CellId {
-        self.cell
-    }
-
-    pub fn origin_point(&self) -> PointId {
-        self.origin_point
-    }
-
-    pub fn kills(&self) -> &[OwnKill] {
-        &self.kills
-    }
-}
-
-/// Displacement states: `PendingDisplace` is claimed-but-unconfirmed;
-/// `Displaced` is confirmed against an allocation.
-#[derive(Debug)]
-pub struct PendingDisplace;
-#[derive(Debug)]
-pub struct Displaced;
-
-/// A displacement of a slot's content, phased in the type: only a
-/// confirmed displacement mints a keep — impossible to keep what was
-/// never displaced.
-#[derive(Debug, Clone)]
-pub struct Displacement<S> {
-    slot: CellId,
-    at: PointId,
-    alloc: Option<AllocId>,
-    _state: PhantomData<S>,
-}
-
-impl Displacement<PendingDisplace> {
-    pub fn at(slot: CellId, at: PointId) -> Self {
-        Displacement {
-            slot,
-            at,
-            alloc: None,
-            _state: PhantomData,
-        }
-    }
-
-    /// Confirms the displacement against the allocation the slot's
-    /// content came from — the transition `PendingDisplace →
-    /// Displaced` is the only road to a keep.
-    pub fn confirm_displaced(self, alloc: AllocId) -> Displacement<Displaced> {
-        Displacement {
-            slot: self.slot,
-            at: self.at,
-            alloc: Some(alloc),
-            _state: PhantomData,
-        }
-    }
-}
-
-impl Displacement<Displaced> {
-    /// Mints the keep the displacement owes — a fresh `LoanId` from
-    /// the arena, so every keep is a distinct borrow relationship.
-    pub fn mint_keep(&self, arena: &mut OwnArena) -> OwnKeep {
-        OwnKeep {
-            loan: arena.mint_loan(),
-            slot: self.slot,
-            alloc: self
-                .alloc
-                .expect("a confirmed displacement carries its alloc"),
-            at: self.at,
-        }
-    }
-}
-
-/// A keep the pass records for a displaced slot: which loan, which
-/// cell, which allocation, at which point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OwnKeep {
-    pub loan: LoanId,
-    pub slot: CellId,
-    pub alloc: AllocId,
-    pub at: PointId,
 }

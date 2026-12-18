@@ -12,7 +12,7 @@ use crate::ir::{
 };
 use crate::shape::BindingKey;
 use crate::shape::own::{ArmTag, PointKey};
-use crate::shape::own_facts::{CellClass, OwnFacts};
+use crate::shape::own_facts::{CellClass, KeepShape, KeepVerdict, OwnFacts};
 use crate::shape::{
     ArmFreeEntry, BuiltinVerb, DoExitFree, FfiMint, FfiVerb, InstanceId, Keep, KeyLane,
     LayoutVerdict, ReservePlan, ShapeFacts, TagSrc, Ty, pinned_scalar,
@@ -128,6 +128,20 @@ pub struct IrLowerer<'a> {
     scope_cells: Vec<BTreeSet<RegId>>,
     for_latches: BTreeMap<String, (RegId, RegId)>,
     shadowed: BTreeMap<(usize, String, u64), Local>,
+    /// O3b: the derived keeps' pending deaths — each `KeepShape::Name`
+    /// keep spares a detached row whose only remaining free is its
+    /// borrower's own death; the legacy exit planning is frozen before
+    /// the solve runs, so the keep registers the death here and the
+    /// scope-pop hooks emit `alm_tbl_free_detached` exactly where the
+    /// carrier's register dies. Keyed by the binding's declaring scope
+    /// (the walk depth the scope stack mirrors), name and generation;
+    /// the value is the register that held the kept row at the store.
+    keep_deaths: BTreeMap<(usize, String, u64), Reg<Ptr>>,
+    /// O3b: the carriers whose death frees the legacy already plans
+    /// (any free family naming the carrier) — a pending death for one
+    /// of these would double-free the row, so registration skips them
+    /// and the legacy's own entry frees the row.
+    death_planned: BTreeSet<String>,
     cur_stmt: Option<NodeId>,
 }
 

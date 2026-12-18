@@ -71,7 +71,10 @@ impl CellClass {
 /// The keep shape a derived displacement would lower to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepShape {
-    /// `Keep::Slot` — the store's own lane keeps the displaced row.
+    /// The boxed carrier's keep: the row sits in the env-box slot 0,
+    /// and the lowerer unboxes it (`read_var_key` already loads the
+    /// row register). The legacy `Keep::Slot` — the store's own-lane
+    /// occupant keep — retired with the planner that minted it.
     Slot,
     /// `Keep::Name` — a named borrower's register is passed as the
     /// store's keep.
@@ -81,10 +84,10 @@ pub enum KeepShape {
 /// One derived keep: where it would lower and what it keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepVerdict {
-    /// The store statement the keep rides.
-    pub stmt: NodeId,
-    /// The allocation the keep spares.
-    pub alloc: AllocId,
+    /// The borrower's exact binding — the lowerer resolves it by
+    /// `(decl_depth, name, generation)` across the active scope stack,
+    /// so a callee's shadowing local cannot grab the wrong register.
+    pub key: BindingKey,
     pub shape: KeepShape,
 }
 
@@ -342,12 +345,16 @@ pub fn render_own(
             let _ = writeln!(out, "  displace keeps:");
             for (stmt, verdicts) in keeps {
                 for verdict in verdicts {
+                    let shape = match verdict.shape {
+                        KeepShape::Slot => "slot",
+                        KeepShape::Name(_) => "name",
+                    };
                     let _ = writeln!(
                         out,
-                        "    @line {} keeps ctor@line {} {:?}",
+                        "    @line {} keep {} {}",
                         line_of(*stmt),
-                        ctor_line(&verdict.alloc, ctor_lines),
-                        verdict.shape,
+                        render_key(&verdict.key),
+                        shape
                     );
                 }
             }

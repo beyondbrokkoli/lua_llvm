@@ -319,7 +319,6 @@ impl Analyzer {
                         spared.insert(b);
                     }
                 }
-                super::facts::Keep::Slot => {}
             }
         }
         for g in claim {
@@ -474,6 +473,15 @@ impl Analyzer {
         key: &Expr,
         obj_sites: &BTreeSet<usize>,
     ) {
+        // O3b: the KEEP planning moved to the ownership solve — the
+        // per-store derivation on `OwnFacts::displace_keeps` reads the
+        // converged `AllocId` + slot-borrow graph directly. What
+        // remains here is the walk-era bookkeeping the rest of the
+        // legacy machine still consumes: the DISPLACEMENT CLAIM (the
+        // refusal machinery's skip evidence at the call sites — those
+        // run during this walk, before any solve exists) and the
+        // detached-ghost record the exit planning reads to plan the
+        // kept borrowers' own death frees.
         let claimed = self.plan_call_kept_displacement(rec, stmt, obj, key);
         let key_const = const_key_value(key, self.surface.index_base());
         let base_name = get_base_identifier(obj);
@@ -483,19 +491,11 @@ impl Analyzer {
             return;
         }
         self.lattice.detached_ghosts.extend(detached);
-        if rec.on() {
-            self.own.displace_keeps.insert(
-                stmt.id(),
-                borrowers
-                    .into_iter()
-                    .map(super::facts::Keep::Name)
-                    .collect(),
-            );
-            if key_const.is_none()
-                && let Some((fn_ptr, name)) = claimed
-            {
-                self.fn_keeps_displace.insert((fn_ptr, name, None));
-            }
+        if rec.on()
+            && key_const.is_none()
+            && let Some((fn_ptr, name)) = claimed
+        {
+            self.fn_keeps_displace.insert((fn_ptr, name, None));
         }
     }
 
@@ -573,9 +573,6 @@ impl Analyzer {
             }) {
                 return claimed;
             }
-            self.own
-                .displace_keeps
-                .insert(stmt.id(), vec![super::facts::Keep::Slot]);
             self.fn_keeps_displace
                 .insert((fn_ptr, name.clone(), key_val));
             self.lattice.detached_ghosts.extend(detached);

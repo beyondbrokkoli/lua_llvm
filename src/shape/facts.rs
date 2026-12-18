@@ -18,7 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Keep {
     Name(String),
     Ghost(usize),
-    Slot,
+    // (O3b retired the `Slot` variant with the legacy cross-frame keep
+    // planner: the derived verdicts carry `KeepShape::Slot` on
+    // `OwnFacts` — the boxed carrier's slot-0 row — and the store's
+    // own-lane occupant keep is the borrower-key keep now.)
 }
 
 #[derive(Clone)]
@@ -240,7 +243,6 @@ pub struct ShapeFacts {
     pub call_tags: BTreeMap<NodeId, Vec<bool>>,
     pub store_ghost_keeps: BTreeMap<NodeId, Vec<usize>>,
     pub ctor_ghost_keeps: BTreeMap<NodeId, Vec<(usize, usize)>>,
-    pub displace_keeps: BTreeMap<NodeId, Vec<Keep>>,
     pub release_sites: BTreeSet<NodeId>,
     pub release_keeps: BTreeMap<NodeId, Vec<Keep>>,
     pub rebind_releases: BTreeMap<NodeId, BTreeSet<String>>,

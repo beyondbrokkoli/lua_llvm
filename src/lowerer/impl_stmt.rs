@@ -91,6 +91,13 @@ impl<'a> IrLowerer<'a> {
                             .insert("for$limit".to_string(), (lim, reg.id()));
                     }
                 }
+                // O3b: a kept borrower's redeclaration — the detached
+                // row's release rides the legacy grant when one is
+                // planned, otherwise the keep's own pending death frees
+                // it before the name is redeclared.
+                for name in names {
+                    self.emit_keep_death_on_rebind(stmt, name);
+                }
                 self.emit_rebind_releases(stmt, false)?;
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
                     for (n, keeps) in names {
@@ -138,6 +145,11 @@ impl<'a> IrLowerer<'a> {
                 }
                 if matches!(expr, Expr::Nil { .. }) {
                     let local = self.peek_var(name)?;
+                    // O3b: a kept borrower's nil-rebind — the detached
+                    // row's release rides the legacy grant when one is
+                    // planned, otherwise the keep's own pending death
+                    // frees it before the register is overwritten.
+                    self.emit_keep_death_on_rebind(stmt, name);
                     // C-1 (O2): a carrier whose pre-rebind state
                     // borrowed an upvalue releases nothing here — the
                     // creator's box or the outer owner frees the row
@@ -234,6 +246,11 @@ impl<'a> IrLowerer<'a> {
                     ty,
                 } = self.lower_expr(expr, Some(new_reg))?;
                 let layout = self.lookup_layout_for(expr)?;
+                // O3b: a kept borrower's rebind — the detached row's
+                // release rides the legacy grant when one is planned,
+                // otherwise the keep's own pending death frees it here
+                // (before the carrier's register is overwritten).
+                self.emit_keep_death_on_rebind(stmt, name);
                 self.emit_rebind_releases(stmt, true)?;
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
                     for (n, keeps) in names {
@@ -303,7 +320,14 @@ impl<'a> IrLowerer<'a> {
                     .copied()
                     .unwrap_or(fallback);
                 let lane = choose_store_lane(self.shape, stmt.id(), target_policy);
-                let displace_keeps = self.shape.displace_keeps.get(&stmt.id());
+                // O3b: the derived keeps — the solve's per-store
+                // verdicts for THIS instance's store are the only keep
+                // source; the legacy planner is retired.
+                let displace_keeps = self
+                    .own_facts
+                    .displace_keeps
+                    .get(&self.current_instance())
+                    .and_then(|m| m.get(&stmt.id()));
                 let lane = if displace_keeps.is_some_and(|k| !k.is_empty()) {
                     StoreLane::Checked
                 } else {
@@ -372,19 +396,8 @@ impl<'a> IrLowerer<'a> {
                         self.table_set_fast(t_reg, k, v_reg, &store_elem, layout, !sealed)?;
                     }
                     StoreLane::Checked => match displace_keeps.filter(|k| !k.is_empty()) {
-                        Some(keeps) if keeps.iter().any(|k| matches!(k, Keep::Slot)) => {
-                            let old = self.next_reg();
-                            self.emit(bridges::table_get::<Ptr>(Reg::new(old), t_reg, key));
-                            self.table_set_keep(
-                                t_reg,
-                                key,
-                                v_reg,
-                                &store_elem,
-                                vec![Reg::new(old)],
-                            )?;
-                        }
-                        Some(keeps) => {
-                            let keep_regs = self.resolve_keeps(keeps)?;
+                        Some(verdicts) => {
+                            let keep_regs = self.resolve_own_keeps(verdicts)?;
                             self.table_set_keep(t_reg, key, v_reg, &store_elem, keep_regs)?;
                         }
                         None => self.table_set(t_reg, key, v_reg, &store_elem)?,
@@ -953,6 +966,11 @@ impl<'a> IrLowerer<'a> {
                 self.emit_stmt_temp_frees(stmt)?;
                 let scope_base = self.break_ctxs.last().expect("checked above").scope_base;
                 self.emit_break_edge_cell_frees(scope_base);
+                // O3b: the derived keeps' pending deaths on the break
+                // edge — the crossed scopes' borrowers die here too
+                // (each edge is its own path; the natural pop emits the
+                // fall-through's free).
+                self.emit_keep_deaths_from(scope_base);
                 let ctx = self.break_ctxs.last_mut().expect("checked above");
                 let exit_block = ctx.exit_block;
                 ctx.breaks.push((self.current_block, snap));
@@ -1075,6 +1093,11 @@ impl<'a> IrLowerer<'a> {
                 } else {
                     self.emit_crossed_cell_frees();
                 }
+                // O3b: the derived keeps' pending deaths on the return
+                // edge — every scope this return crosses loses its
+                // borrowers here (the fall-through pop emits its own).
+                let crossed_base = self.fn_frames.last().map(|&(base, _)| base).unwrap_or(0);
+                self.emit_keep_deaths_from(crossed_base);
                 self.terminate(Terminator::Jump(exit));
                 self.current_block = self.new_block();
             }

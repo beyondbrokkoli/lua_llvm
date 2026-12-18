@@ -505,6 +505,16 @@ struct Acc {
     /// rode it is no longer housed). A body-local's rebind does NOT
     /// detach anything (the row stays in its owner's tree).
     capture_displaced: BTreeMap<BindingKey, BTreeSet<AllocId>>,
+    /// O3b: the per-store displacement records the builder's keep
+    /// derivation reads (the pre-store faces, captured at the store's
+    /// own point — see `StoreEvent`). Joined monotonically across
+    /// re-solves: the converged record is the fixpoint's own.
+    store_events: BTreeMap<NodeId, StoreEvent>,
+    /// O3b: the pre-call slot maps, captured at each call's evaluation
+    /// inside the transfer — the ancestor walk expands the callee's
+    /// doomed set through the caller's EXACT pre-call tree (the same
+    /// state the oracle seeded the callee from).
+    call_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
 }
 
 impl Default for Acc {
@@ -522,6 +532,8 @@ impl Default for Acc {
             displaced_slots: BTreeSet::new(),
             fresh_allocs: BTreeSet::new(),
             capture_displaced: BTreeMap::new(),
+            store_events: BTreeMap::new(),
+            call_slots: BTreeMap::new(),
         }
     }
 }
@@ -535,6 +547,75 @@ struct StoreInput<'v> {
     obj_val: &'v ExprVal,
     lane: SlotLane,
     val: &'v ExprVal,
+}
+
+/// O3b's per-store record: everything the builder's keep derivation
+/// needs about ONE `obj[key] = value` statement, captured at the
+/// store's own `Before` point inside the transfer (never from the
+/// exit views — later stores overwrite those). Three faces:
+///
+/// * `displaced_allocs` — the rows the store's may-aliasing slots
+///   are KNOWN to hold pre-store (the direct doomed set);
+/// * `doomed` — the transitive closure of those rows over the
+///   pre-store `state.slots` (the whole subtree the runtime's
+///   reclaim would free);
+/// * `blind_slots` — the slots the store replaces at runtime whose
+///   contents the model has NEVER seen (the call-through return's
+///   housing gap: the callee's exit slots ride no `RetEffect`, so a
+///   caller's row read through a call-fresh base names the slot
+///   while its contents stay invisible). A borrower whose borrow
+///   SOURCE names a blind slot may be the runtime occupant — the
+///   derivation keeps it (the runtime's `mark_detached` makes the
+///   keep exact: a kept row that was never the occupant detaches
+///   nothing).
+///
+/// `obj_source` is the base expression's binding cell, if it named
+/// one — the exact overwritten root binding the derivation excludes
+/// (unless it also borrows a strict descendant of the doomed set).
+#[derive(Debug, Clone)]
+pub struct StoreEvent {
+    pub pre_point: PointId,
+    pub displaced_allocs: BTreeSet<AllocId>,
+    pub doomed: BTreeSet<AllocId>,
+    pub blind_slots: BTreeSet<(AllocId, SlotLane)>,
+    pub obj_source: Option<BindingKey>,
+    /// Card 7's law, restated for the derivation: a dynamic-key store
+    /// is keepable only where the legacy ghost chain reached — the
+    /// upvalue/local-alias route, whose captured-cell chain carries the
+    /// borrower's ghost. A PARAM-routed dynamic store (the store's base
+    /// is a parameter cell) never matched that chain: the cell ghost is
+    /// a fiction with no row bases, so the standing may-displace fatal
+    /// stands there (measured `param_displace_cond_dyn_key`: the
+    /// shift-routing arbitration splits on the keep, the fatal stands
+    /// until a card can see through the arm).
+    pub dyn_lane: bool,
+    pub param_routed: bool,
+    /// The RHS value's binding cell, if the value came from one — the
+    /// PF-O3-SELF face: a borrower whose rows are the store's own new
+    /// occupant is spared by the runtime's `old == new` guard
+    /// (`reclaim_displaced_child` returns before the keeps are
+    /// consulted), so the derivation excludes it when every one of its
+    /// doomed rows is among the DIRECTLY displaced allocs. A strict
+    /// descendant (a row hanging under a displaced row) still keeps.
+    pub rhs_source: Option<BindingKey>,
+}
+
+impl StoreEvent {
+    /// The monotone join across re-solves: every face only grows.
+    fn join(&mut self, other: &StoreEvent) {
+        self.displaced_allocs
+            .extend(other.displaced_allocs.iter().copied());
+        self.doomed.extend(other.doomed.iter().copied());
+        self.blind_slots.extend(other.blind_slots.iter().cloned());
+        if self.obj_source.is_none() {
+            self.obj_source = other.obj_source.clone();
+        }
+        self.dyn_lane = self.dyn_lane || other.dyn_lane;
+        self.param_routed = self.param_routed && other.param_routed;
+        if self.rhs_source.is_none() {
+            self.rhs_source = other.rhs_source.clone();
+        }
+    }
 }
 
 /// The per-instance solve output: everything the driver needs to
@@ -580,6 +661,12 @@ pub struct SolveOutput {
     pub capture_displaced: BTreeMap<BindingKey, BTreeSet<AllocId>>,
     /// Pass B's borrower liveness per reachable point.
     pub live: BTreeMap<PointId, BTreeSet<CellId>>,
+    /// O3b: the per-store displacement records (the keep derivation's
+    /// input — see `StoreEvent`).
+    pub store_events: BTreeMap<NodeId, StoreEvent>,
+    /// O3b: the pre-call slot maps (the ancestor walk's expansion
+    /// input).
+    pub call_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
 }
 
 impl<'a> Solver<'a> {
@@ -868,6 +955,80 @@ impl<'a> Solver<'a> {
             .collect();
         let includes_fresh_unborrowed = displaced.iter().any(|x| !borrowed.contains(x));
 
+        // O3b: the per-store record — captured BEFORE the slot update
+        // below mutates `state.slots` (the pre-store faces; the exit
+        // views are already too late). The doomed closure walks the
+        // pre-store slots down from the known displaced rows; the
+        // blind face names the slots the store replaces at runtime
+        // whose contents the model has never seen (the strong-store
+        // lane is enumerable; a dynamic lane aliases anything, so the
+        // blind face stays empty there and the known contents carry
+        // the record).
+        if !obj_val.allocs.is_empty() {
+            // The blind face exists only where the runtime can actually
+            // reclaim: a store whose value carries no row lands on the
+            // scalar/any lanes (`alm_tbl_set`/`alm_tbl_set_any` —
+            // BorrowedHandle, no reclaim), so its absent slot's
+            // occupant is a scalar no keep can spare.
+            let mut blind_slots: BTreeSet<(AllocId, SlotLane)> = BTreeSet::new();
+            if !val.allocs.is_empty() && !matches!(lane, SlotLane::Dyn(_)) {
+                // A constant-lane store replaces exactly `(a, lane)` at
+                // runtime — an absent slot is the model's blind spot.
+                for a in &obj_val.allocs {
+                    if !state.slots.contains_key(&(*a, lane.clone())) {
+                        blind_slots.insert((*a, lane.clone()));
+                    }
+                }
+            }
+            let mut doomed: BTreeSet<AllocId> = displaced.clone();
+            let mut queue: Vec<AllocId> = displaced.iter().copied().collect();
+            while let Some(a) = queue.pop() {
+                for ((alloc, _), sv) in &state.slots {
+                    if *alloc != a {
+                        continue;
+                    }
+                    for b in &sv.allocs {
+                        if doomed.insert(*b) {
+                            queue.push(*b);
+                        }
+                    }
+                }
+            }
+            let obj_source = obj_val
+                .source_cell
+                .map(|cell| self.arena.cell_key(cell))
+                .and_then(|key| match key {
+                    CellKey::Binding(key) => Some(key.clone()),
+                    _ => None,
+                });
+            let event = StoreEvent {
+                pre_point: point,
+                displaced_allocs: displaced.clone(),
+                doomed,
+                blind_slots,
+                obj_source,
+                dyn_lane: matches!(lane, SlotLane::Dyn(_)),
+                param_routed: obj_val
+                    .source_cell
+                    .is_some_and(|cell| self.param_cells.contains_key(&cell)),
+                rhs_source: val
+                    .source_cell
+                    .map(|cell| self.arena.cell_key(cell))
+                    .and_then(|key| match key {
+                        CellKey::Binding(key) => Some(key.clone()),
+                        _ => None,
+                    }),
+            };
+            match acc.store_events.entry(stmt) {
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().join(&event);
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(event);
+                }
+            }
+        }
+
         // Strong vs weak (Gemini's rule): a strong update replaces
         // the slot only for a singleton non-summary allocation at a
         // constant lane.
@@ -1130,6 +1291,16 @@ impl<'a> Solver<'a> {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(self.eval_expr(a, state, acc, oracle));
+                }
+                // O3b: the pre-call slot map — the caller's exact slot
+                // tree at this call's evaluation. The ancestor walk
+                // expands a callee's doomed set through it (the same
+                // state the oracle seeds the callee's entry from).
+                // Joined monotonically across re-solves.
+                let entry = acc.call_slots.entry(*id).or_default();
+                for (k, v) in &state.slots {
+                    let slot = entry.entry(k.clone()).or_default();
+                    slot.join(v);
                 }
                 let effects = oracle.effects_for(*id, &arg_vals, state);
                 self.apply_call_effects(&effects, &arg_vals, state, acc);
@@ -1697,6 +1868,8 @@ impl<'a> Solver<'a> {
         output.displaced_slots = acc.displaced_slots;
         output.fresh_allocs = acc.fresh_allocs;
         output.capture_displaced = acc.capture_displaced;
+        output.store_events = acc.store_events;
+        output.call_slots = acc.call_slots;
         output.live = live;
         output
     }

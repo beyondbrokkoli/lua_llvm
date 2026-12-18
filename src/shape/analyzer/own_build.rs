@@ -20,7 +20,7 @@ use super::BindingKey;
 use super::own::{AllocId, CellId, CellKey, OwnArena, OwnUniverse, PointKey, SlotLane};
 use super::own_cfg::OwnCfg;
 use super::own_cfg::build_cfgs;
-use super::own_facts::{CellClass, OwnFacts};
+use super::own_facts::{CellClass, KeepShape, KeepVerdict, OwnFacts};
 use super::own_solve::{
     BorrowSource, CallEffects, CalleeOracle, CellVal, DisplaceSite, EnvState, ExprVal,
     InstanceSummary, OwnState, ParamEffect, RetEffect, SlotVal, SolveOutput, Solver, UpvalSeed,
@@ -131,6 +131,22 @@ struct Oracle<'a, 'u> {
     /// O2 (C-6): the captured cells' overwrite-displaced rows, routed
     /// home to the keys' owners.
     routed_capture_displaced: RefCell<BTreeMap<InstanceId, BTreeSet<AllocId>>>,
+    /// O3b: the instance → (parent instance, call node) index — the
+    /// ancestor walk climbs it to reach each caller's live borrowers
+    /// (the parent instance's `children` map is keyed by the call node
+    /// the kid was minted at; every kid is minted once, so the parent
+    /// pair is unique).
+    parent_of: BTreeMap<InstanceId, (InstanceId, NodeId)>,
+    /// O3b: the call expression → its enclosing statement — the
+    /// ancestor walk's live/point-state lookup point (`Before(stmt)`;
+    /// the CFG's points are statement-grained).
+    call_stmt: BTreeMap<NodeId, NodeId>,
+    /// O3b: per instance, per statement, the bindings IN SCOPE there —
+    /// the solve's environment model is flat (a cell's state rides
+    /// every later point even after its binding's scope died), so the
+    /// keep derivation filters the stale states through this map. The
+    /// parameters and the captures are in scope for the whole body.
+    in_scope: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>>,
 }
 
 impl<'a, 'u> Oracle<'a, 'u> {
@@ -480,6 +496,216 @@ impl<'a, 'u> Oracle<'a, 'u> {
             .and_then(|p| p.param_cells.get(&index))
             .copied()
     }
+
+    /// O3b: the derived `displace_keeps` — per instance, per
+    /// displacing store, the LIVE borrowers the store's runtime
+    /// reclaim would free, each an exact `BindingKey` verdict the
+    /// lowerer resolves across the active scope stack (a callee's
+    /// shadowing local cannot grab the wrong register).
+    ///
+    /// Two match faces, per borrower cell:
+    /// * the KNOWN doomed set — the cell's rows hang in the transitive
+    ///   closure of the store's known displaced rows (the pre-store
+    ///   slot tree, closed at the store's own point);
+    /// * the BLIND slots — the cell's borrow SOURCE names a slot the
+    ///   store replaces whose contents the model has never seen (the
+    ///   call-through return's housing gap). The runtime's
+    ///   `mark_detached` makes such a keep exact: a kept row that was
+    ///   never the occupant detaches nothing.
+    ///
+    /// The store's own base binding is excluded (the overwritten root
+    /// — the container is stored INTO, not freed) unless it also
+    /// borrows a strict descendant of the doomed set (a row beyond the
+    /// directly displaced ones — a cycle the store really does free).
+    /// The walks climb the parent chain to ROOT, expanding the doomed
+    /// set through each ancestor's exact pre-call slot map, so a
+    /// caller's borrower of a row displaced deep inside a callee is
+    /// kept at the callee's store.
+    fn derive_displace_keeps(&self, facts: &mut OwnFacts) {
+        let outcomes = self.outcomes.borrow();
+        for (id, output) in outcomes.iter() {
+            let Some(arena) = self.arenas.get(id) else {
+                continue;
+            };
+            for (stmt, event) in &output.store_events {
+                // Card 7's law: a dynamic-key store is keepable only
+                // through the ghost-chain route (the upvalue and
+                // local-alias bases whose captured-cell chain carries
+                // the borrower's ghost). A param-routed dynamic store
+                // never matched that chain — the standing may-displace
+                // fatal stays there until a card can see through the
+                // arm.
+                if event.dyn_lane && event.param_routed {
+                    continue;
+                }
+                let mut keeps: BTreeMap<BindingKey, KeepShape> = BTreeMap::new();
+                let mut doomed = event.doomed.clone();
+                let mut blind = event.blind_slots.clone();
+                // --- the in-instance borrowers ---
+                //
+                // The match rides the PRE-STORE point states alone —
+                // deliberately flow-INSENSITIVE. The legacy frees
+                // (the rebind releases, the exit releases, the temp
+                // frees) were planned against the legacy planner's
+                // flow-insensitive borrower domain, and they assume
+                // every borrower of a doomed row is kept: a borrower
+                // the liveness would kill (`outer = nil` right after
+                // the store) still owns the release that frees its
+                // row — killing its keep freed the row under that
+                // release (measured `row_descendant_outlive_panic`
+                // rc 134: "a borrower's death reached a row its
+                // housing freed first"). The rebind precision the
+                // liveness was meant to buy rides the ALLOCS test
+                // instead: a rebound borrower's pre-store rows are
+                // the new value's, never the doomed ones.
+                if let Some(before) = arena.point_id(&PointKey::Before(*stmt)) {
+                    let scoped = self.in_scope.get(id).and_then(|m| m.get(stmt));
+                    if let Some(states) = output.point_states.get(&before) {
+                        for (key, val) in states {
+                            if !scoped.is_some_and(|set| set.contains(key)) {
+                                continue;
+                            }
+                            if !self.borrows_doomed(val, &doomed, &blind) {
+                                continue;
+                            }
+                            if self.is_overwritten_root(event, key, val) {
+                                continue;
+                            }
+                            // PF-O3-SELF: the RHS's own borrower is
+                            // spared by the runtime's `old == new`
+                            // guard when its rows are the occupants
+                            // the store replaces; only a strict
+                            // descendant of a displaced row keeps.
+                            if event.rhs_source.as_ref() == Some(key)
+                                && val.allocs.iter().all(|a| {
+                                    !doomed.contains(a) || event.displaced_allocs.contains(a)
+                                })
+                            {
+                                continue;
+                            }
+                            keeps.insert(key.clone(), self.keep_shape(*id, key));
+                        }
+                    }
+                }
+                // --- the ancestor (caller-chain) live borrowers ---
+                let mut anc = *id;
+                while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                    let Some(parent_out) = outcomes.get(&parent) else {
+                        break;
+                    };
+                    if let Some(slots) = parent_out.call_slots.get(&call) {
+                        doomed = closure_over_slots(&doomed, slots);
+                        blind.retain(|k| !slots.contains_key(k));
+                    }
+                    let Some(parent_arena) = self.arenas.get(&parent) else {
+                        break;
+                    };
+                    let Some(enclosing) = self.call_stmt.get(&call).copied() else {
+                        anc = parent;
+                        continue;
+                    };
+                    let Some(before) = parent_arena.point_id(&PointKey::Before(enclosing)) else {
+                        anc = parent;
+                        continue;
+                    };
+                    // The ancestor match rides the pre-call point
+                    // states alone (the same flow-insensitive
+                    // coordination as the in-instance match above),
+                    // filtered to the bindings in scope at the call.
+                    if let Some(states) = parent_out.point_states.get(&before) {
+                        let scoped = self.in_scope.get(&parent).and_then(|m| m.get(&enclosing));
+                        for (key, val) in states {
+                            if !scoped.is_some_and(|set| set.contains(key)) {
+                                continue;
+                            }
+                            if !self.borrows_doomed(val, &doomed, &blind) {
+                                continue;
+                            }
+                            keeps.insert(key.clone(), self.keep_shape(parent, key));
+                        }
+                    }
+                    anc = parent;
+                }
+                if !keeps.is_empty() {
+                    let verdicts = keeps
+                        .into_iter()
+                        .map(|(key, shape)| KeepVerdict { key, shape })
+                        .collect();
+                    facts
+                        .displace_keeps
+                        .entry(*id)
+                        .or_default()
+                        .insert(*stmt, verdicts);
+                }
+            }
+        }
+    }
+
+    /// Does the cell borrow a doomed row (its rows hang in the doomed
+    /// subtree) or name a blind slot (its row may be the unseen
+    /// occupant the store replaces)?
+    fn borrows_doomed(
+        &self,
+        val: &CellVal,
+        doomed: &BTreeSet<AllocId>,
+        blind: &BTreeSet<(AllocId, SlotLane)>,
+    ) -> bool {
+        if val.allocs.iter().any(|a| doomed.contains(a)) {
+            return true;
+        }
+        matches!(&val.own, OwnState::Borrowed(sources) if sources
+            .iter()
+            .any(|s| matches!(s, BorrowSource::Slot { alloc, lane } if blind.contains(&(*alloc, lane.clone())))))
+    }
+
+    /// The exact overwritten root binding: the store's own base
+    /// binding, unless it also borrows a strict descendant of the
+    /// doomed set (a doomed row beyond the directly displaced ones).
+    fn is_overwritten_root(
+        &self,
+        event: &super::own_solve::StoreEvent,
+        key: &BindingKey,
+        val: &CellVal,
+    ) -> bool {
+        event.obj_source.as_ref() == Some(key)
+            && !val
+                .allocs
+                .iter()
+                .any(|a| event.doomed.contains(a) && !event.displaced_allocs.contains(a))
+    }
+
+    /// The keep's shape: a key captured by a closure created at the
+    /// carrying instance's walk depth lowers as the boxed cell's
+    /// slot-0 row; every other binding lowers as its own register.
+    /// The capture record is keyed by the capturing fn node with the
+    /// CREATOR's walk depth — ROOT (no fn node) carries depth 0, so
+    /// the ROOT-level capture cells are found through the same map.
+    fn keep_shape(&self, inst: InstanceId, key: &BindingKey) -> KeepShape {
+        let depth = self
+            .inputs
+            .instances
+            .get(&inst)
+            .and_then(|info| info.fn_node)
+            .map(|f| self.inputs.fn_body_depths.get(&f).copied().unwrap_or(0))
+            .unwrap_or(0);
+        let boxed = self.inputs.fn_capture_depths.iter().any(|(f, caps)| {
+            caps.get(key.name.as_ref())
+                .is_some_and(|&d| d == depth && d == key.depth)
+                && self
+                    .inputs
+                    .fn_capture_gens
+                    .get(f)
+                    .and_then(|g| g.get(key.name.as_ref()))
+                    .copied()
+                    .unwrap_or(0)
+                    == key.generation
+        });
+        if boxed {
+            KeepShape::Slot
+        } else {
+            KeepShape::Name(key.name.to_string())
+        }
+    }
     /// Assembles the transport facts from the converged outcomes.
     fn assemble(&self) -> OwnFacts {
         let mut facts = OwnFacts::empty();
@@ -527,6 +753,10 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 facts.capture_displaced_allocs.insert(*id, routed.clone());
             }
         }
+        // O3b: the derived keeps — the per-store displacement records
+        // and the converged liveness are in; every store's live
+        // borrowers become exact `BindingKey` verdicts.
+        self.derive_displace_keeps(&mut facts);
         for (id, output) in outcomes.iter() {
             // The owner-cell classification (O2-Q2): the FULL
             // lifetime join (A4/H-2) — the declaration and rebind
@@ -814,6 +1044,207 @@ impl<'a, 'u> Oracle<'a, 'u> {
     }
 }
 
+/// The transitive closure of `seeds` over `slots`' housing edges: a
+/// row housed in a seeded row's slots is doomed with it.
+fn closure_over_slots(
+    seeds: &BTreeSet<AllocId>,
+    slots: &BTreeMap<(AllocId, SlotLane), SlotVal>,
+) -> BTreeSet<AllocId> {
+    let mut out = seeds.clone();
+    let mut queue: Vec<AllocId> = seeds.iter().copied().collect();
+    while let Some(a) = queue.pop() {
+        for ((alloc, _), sv) in slots {
+            if *alloc != a {
+                continue;
+            }
+            for b in &sv.allocs {
+                if out.insert(*b) {
+                    queue.push(*b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Indexes a body: every call expression → its enclosing statement
+/// (nested fn bodies are other instances' territory — their calls map
+/// in their own instance's walk).
+fn index_call_stmts(body: &[Stmt], call_stmt: &mut BTreeMap<NodeId, NodeId>) {
+    for stmt in body {
+        index_call_stmt(stmt, stmt.id(), call_stmt);
+    }
+}
+
+fn index_call_stmt(stmt: &Stmt, enclosing: NodeId, call_stmt: &mut BTreeMap<NodeId, NodeId>) {
+    match stmt {
+        Stmt::LocalDecl { exprs, .. } => {
+            for e in exprs {
+                index_call_expr(e, enclosing, call_stmt);
+            }
+        }
+        Stmt::Assignment { expr, .. } => index_call_expr(expr, enclosing, call_stmt),
+        Stmt::IndexAssign {
+            obj, key, value, ..
+        } => {
+            index_call_expr(obj, enclosing, call_stmt);
+            index_call_expr(key, enclosing, call_stmt);
+            index_call_expr(value, enclosing, call_stmt);
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            index_call_expr(condition, enclosing, call_stmt);
+            index_call_stmts(body, call_stmt);
+        }
+        Stmt::Do { body, .. } => index_call_stmts(body, call_stmt),
+        Stmt::If {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } => {
+            index_call_expr(condition, enclosing, call_stmt);
+            index_call_stmts(then_body, call_stmt);
+            index_call_stmts(else_body, call_stmt);
+        }
+        Stmt::Print { exprs, .. } => {
+            for e in exprs {
+                index_call_expr(e, enclosing, call_stmt);
+            }
+        }
+        Stmt::Expr { expr, .. } => index_call_expr(expr, enclosing, call_stmt),
+        Stmt::Return { value, .. } => {
+            if let Some(e) = value {
+                index_call_expr(e, enclosing, call_stmt);
+            }
+        }
+        Stmt::Break { .. } => {}
+    }
+}
+
+fn index_call_expr(expr: &Expr, enclosing: NodeId, call_stmt: &mut BTreeMap<NodeId, NodeId>) {
+    match expr {
+        Expr::Call {
+            id, callee, args, ..
+        } => {
+            call_stmt.insert(*id, enclosing);
+            index_call_expr(callee, enclosing, call_stmt);
+            for a in args {
+                index_call_expr(a, enclosing, call_stmt);
+            }
+        }
+        Expr::TableCtor { entries, .. } => {
+            for (_, e) in entries {
+                index_call_expr(e, enclosing, call_stmt);
+            }
+        }
+        Expr::Field { obj, .. } => index_call_expr(obj, enclosing, call_stmt),
+        Expr::Index { obj, key, .. } => {
+            index_call_expr(obj, enclosing, call_stmt);
+            index_call_expr(key, enclosing, call_stmt);
+        }
+        Expr::UnaryOp { expr, .. } => index_call_expr(expr, enclosing, call_stmt),
+        Expr::BinaryOp { left, right, .. } => {
+            index_call_expr(left, enclosing, call_stmt);
+            index_call_expr(right, enclosing, call_stmt);
+        }
+        // A nested fn body is another instance's territory.
+        Expr::Function { .. } => {}
+        _ => {}
+    }
+}
+
+/// Per instance, per statement: the bindings in scope there. The
+/// parameters and the captures ride the whole body; a declared binding
+/// joins its block's scope from its declaration onward; the block
+/// bodies (do/while/if arms) each scope their own declarations. The
+/// nested fn bodies are other instances' territory (their statements
+/// never appear in this body).
+fn scope_map_of(
+    inputs: &OwnInputs<'_>,
+    info: &InstanceInfo,
+    body: &[Stmt],
+) -> BTreeMap<NodeId, BTreeSet<BindingKey>> {
+    let mut base: BTreeSet<BindingKey> =
+        instance_capture_keys(inputs, info).into_values().collect();
+    if let Some(f) = info.fn_node {
+        let depth = inputs.fn_body_depths.get(&f).copied().unwrap_or(0);
+        for p in &info.params {
+            base.insert(BindingKey {
+                depth,
+                name: p.as_str().into(),
+                generation: 0,
+            });
+        }
+    }
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<BTreeSet<BindingKey>> = vec![base];
+    walk_scope_stmts(inputs, body, &mut stack, &mut out);
+    out
+}
+
+fn walk_scope_stmts(
+    inputs: &OwnInputs<'_>,
+    body: &[Stmt],
+    stack: &mut Vec<BTreeSet<BindingKey>>,
+    out: &mut BTreeMap<NodeId, BTreeSet<BindingKey>>,
+) {
+    for stmt in body {
+        let mut set: BTreeSet<BindingKey> = BTreeSet::new();
+        for scope in stack.iter() {
+            set.extend(scope.iter().cloned());
+        }
+        out.insert(stmt.id(), set);
+        match stmt {
+            Stmt::LocalDecl { names, id, .. } => {
+                for name in names {
+                    if let Some(key) = inputs.bind_keys.get(&(*id, name.clone())) {
+                        stack
+                            .last_mut()
+                            .expect("the body's scope is always stacked")
+                            .insert(key.clone());
+                    }
+                }
+            }
+            Stmt::Assignment { name, id, .. } => {
+                if let Some(key) = inputs.bind_keys.get(&(*id, name.clone())) {
+                    stack
+                        .last_mut()
+                        .expect("the body's scope is always stacked")
+                        .insert(key.clone());
+                }
+            }
+            _ => {}
+        }
+        match stmt {
+            Stmt::While { body: inner, .. } => {
+                stack.push(BTreeSet::new());
+                walk_scope_stmts(inputs, inner, stack, out);
+                stack.pop();
+            }
+            Stmt::Do { body: inner, .. } => {
+                stack.push(BTreeSet::new());
+                walk_scope_stmts(inputs, inner, stack, out);
+                stack.pop();
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                stack.push(BTreeSet::new());
+                walk_scope_stmts(inputs, then_body, stack, out);
+                stack.pop();
+                stack.push(BTreeSet::new());
+                walk_scope_stmts(inputs, else_body, stack, out);
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
 impl CalleeOracle for Oracle<'_, '_> {
     /// The call's joined effects over its callee instances: seed each
     /// callee's entry, solve it demand-driven, join its summary.
@@ -995,6 +1426,30 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
         .map(|(id, info)| (*id, build_prep(inputs, info, &param_cells[id])))
         .collect();
 
+    // O3b: the ancestor-walk indexes — every kid's (parent, call node)
+    // pair (each kid is minted once, so the pair is unique) and every
+    // call expression's enclosing statement (the CFG's points are
+    // statement-grained; the walk keys the live/state lookups on it).
+    let mut parent_of: BTreeMap<InstanceId, (InstanceId, NodeId)> = BTreeMap::new();
+    for (parent, info) in inputs.instances {
+        for (call, kids) in &info.children {
+            for kid in kids {
+                parent_of.insert(*kid, (*parent, *call));
+            }
+        }
+    }
+    let mut call_stmt: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+    let mut in_scope: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>> =
+        BTreeMap::new();
+    for (id, info) in inputs.instances {
+        let body: &[Stmt] = match info.fn_node {
+            None => inputs.ast,
+            Some(_) => &info.body,
+        };
+        index_call_stmts(body, &mut call_stmt);
+        in_scope.insert(*id, scope_map_of(inputs, info, body));
+    }
+
     let oracle = Oracle {
         inputs,
         arenas,
@@ -1016,6 +1471,9 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
         routed_displaced: RefCell::new(BTreeMap::new()),
         caller_displaced: RefCell::new(BTreeMap::new()),
         routed_capture_displaced: RefCell::new(BTreeMap::new()),
+        parent_of,
+        call_stmt,
+        in_scope,
     };
 
     let mut round = 0usize;

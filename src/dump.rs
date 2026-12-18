@@ -601,17 +601,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
         }
     }
 
-    if !facts.displace_keeps.is_empty() {
-        emitf("displace-keeps:".into());
-        for (stmt, keeps) in &facts.displace_keeps {
-            emitf(format!(
-                "  @line {} keeps: {}",
-                line_of(*stmt),
-                render_keeps(keeps)
-            ));
-        }
-    }
-
     if !facts.rebind_releases.is_empty() {
         emitf("rebind-releases:".into());
         for (stmt, names) in &facts.rebind_releases {
@@ -1116,7 +1105,6 @@ fn render_keeps(keeps: &[crate::shape::Keep]) -> String {
         .map(|k| match k {
             crate::shape::Keep::Name(n) => n.clone(),
             crate::shape::Keep::Ghost(g) => format!("ghost {g}"),
-            crate::shape::Keep::Slot => "slot".to_string(),
         })
         .collect::<Vec<_>>()
         .join(", ")
