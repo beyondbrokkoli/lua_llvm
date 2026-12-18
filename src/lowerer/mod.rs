@@ -84,6 +84,15 @@ struct BreakCtx {
     scope_base: usize,
 }
 
+/// One inlined call's frame: the body scopes' raw base, the body's
+/// declaring walk depth, and the deaths the return edges rematched onto
+/// the returned register (Fix #2a).
+struct FnFrame {
+    base: usize,
+    walk_depth: usize,
+    return_deaths: Vec<((usize, String, u64), RegId)>,
+}
+
 struct FreeHandles {
     site_regs: BTreeMap<usize, (Reg<Ptr>, u32)>,
 }
@@ -121,13 +130,21 @@ pub struct IrLowerer<'a> {
     env_regs: Vec<Reg<Ptr>>,
     reg_len_policies: BTreeMap<u32, LenPolicy>,
     binding_cells: BindingCells,
-    fn_frames: Vec<(usize, usize)>,
+    fn_frames: Vec<FnFrame>,
     captured: BTreeSet<(usize, String)>,
     rebound: BTreeSet<String>,
     cell_contents: BTreeMap<RegId, (usize, String, Ty)>,
     scope_cells: Vec<BTreeSet<RegId>>,
     for_latches: BTreeMap<String, (RegId, RegId)>,
     shadowed: BTreeMap<(usize, String, u64), Local>,
+    /// O3.5 Fix #3: the moves' provenance (target → source) — the
+    /// assignment remap matches a kept row's death through the move the
+    /// expression lowering minted.
+    move_srcs: BTreeMap<RegId, RegId>,
+    /// O3.5 Fix #1: the scope-pop death hook's coverage — the plain
+    /// exit-free families `emit_scope_frees` just emitted; a pop whose
+    /// closure emitted none takes an empty set and fires all.
+    exit_cover_stash: BTreeSet<String>,
     /// O3b: the derived keeps' pending deaths — each `KeepShape::Name`
     /// keep spares a detached row whose only remaining free is its
     /// borrower's own death; the legacy exit planning is frozen before
@@ -136,12 +153,14 @@ pub struct IrLowerer<'a> {
     /// carrier's register dies. Keyed by the binding's declaring scope
     /// (the walk depth the scope stack mirrors), name and generation;
     /// the value is the register that held the kept row at the store.
+    /// O3.5: the `death_planned` name-skip retired — the exact
+    /// per-exit-site coverage dedup (Fix #1) decides at each hook, so a
+    /// shadowing name no longer silences a death that is owed.
     keep_deaths: BTreeMap<(usize, String, u64), Reg<Ptr>>,
-    /// O3b: the carriers whose death frees the legacy already plans
-    /// (any free family naming the carrier) — a pending death for one
-    /// of these would double-free the row, so registration skips them
-    /// and the legacy's own entry frees the row.
-    death_planned: BTreeSet<String>,
+    /// O3.5 Fix #2a: the rematched deaths awaiting their statement's
+    /// end — (original key, result register); the resolution drops the
+    /// covered and emits the rest (a binding consumer re-keys first).
+    pending_return_deaths: Vec<((usize, String, u64), RegId)>,
     cur_stmt: Option<NodeId>,
 }
 

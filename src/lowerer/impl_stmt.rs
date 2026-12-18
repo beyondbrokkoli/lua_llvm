@@ -355,6 +355,10 @@ impl<'a> IrLowerer<'a> {
 
                 let store_elem = self.elem_face_of(obj)?;
                 let v_reg = self.lower_expr(value, None)?.reg;
+                // O3.5 Fix #2b: the row register captured BEFORE the Any
+                // repack — the packed register id differs from the
+                // row's.
+                let stored_row = v_reg;
                 let v_reg = if matches!(store_elem, Ty::Any) {
                     self.pack_any(v_reg)?
                 } else {
@@ -402,6 +406,28 @@ impl<'a> IrLowerer<'a> {
                         }
                         None => self.table_set(t_reg, key, v_reg, &store_elem)?,
                     },
+                }
+
+                // O3.5 Fix #2b: the store took ownership — the housing
+                // table is now the stored row's sole owning parent (its
+                // teardown frees the row regardless of the detached
+                // flag), so every pending death riding the stored row's
+                // register drops here: a fired death would free the
+                // re-housed row on its stale detached flag and the
+                // housing's sweep would free the poisoned header again
+                // (PF-O35-DETACH). Row-valued stores only — the guard is
+                // the value register's own kind; all three store lanes
+                // (the fast envelope included) take the row in.
+                if let AnyReg::Ptr(row) = stored_row {
+                    let housed: Vec<(usize, String, u64)> = self
+                        .keep_deaths
+                        .iter()
+                        .filter(|(_, r)| r.id == row.id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in housed {
+                        self.keep_deaths.remove(&key);
+                    }
                 }
 
                 self.null_moves_of(stmt)?;
@@ -912,7 +938,6 @@ impl<'a> IrLowerer<'a> {
                     },
                 )
             })?,
-
             Stmt::Print { exprs, .. } => {
                 let mut operands = Vec::new();
                 for e in exprs {
@@ -969,8 +994,11 @@ impl<'a> IrLowerer<'a> {
                 // O3b: the derived keeps' pending deaths on the break
                 // edge — the crossed scopes' borrowers die here too
                 // (each edge is its own path; the natural pop emits the
-                // fall-through's free).
-                self.emit_keep_deaths_from(scope_base);
+                // fall-through's free). O3.5 Fix #1: the edge's coverage
+                // is the frees it just emitted — a covered carrier skips
+                // without removal.
+                let cov = self.exit_covered_carriers(&frees, &PointKey::Before(stmt.id()));
+                self.emit_keep_deaths_from(scope_base, &cov, None);
                 let ctx = self.break_ctxs.last_mut().expect("checked above");
                 let exit_block = ctx.exit_block;
                 ctx.breaks.push((self.current_block, snap));
@@ -982,6 +1010,7 @@ impl<'a> IrLowerer<'a> {
                     self.return_ctxs.last().map(|ctx| &ctx.kind),
                     Some(ReturnKind::Boundary)
                 );
+                let mut val_ty: Option<Ty> = None;
                 let val_reg = if boundary {
                     match value {
                         None | Some(Expr::Nil { .. }) => {
@@ -990,14 +1019,17 @@ impl<'a> IrLowerer<'a> {
                             AnyReg::Ptr(Reg::new(r))
                         }
                         Some(expr) => {
-                            let TypedReg { reg, .. } = self.lower_expr(expr, None)?;
+                            let TypedReg { reg, ty } = self.lower_expr(expr, None)?;
+                            val_ty = Some(ty);
                             AnyReg::Ptr(ptr_of(reg)?)
                         }
                     }
                 } else {
                     match value {
                         Some(expr) if !matches!(expr, Expr::Nil { .. }) => {
-                            self.lower_expr(expr, None)?.reg
+                            let TypedReg { reg, ty } = self.lower_expr(expr, None)?;
+                            val_ty = Some(ty);
+                            reg
                         }
                         _ => {
                             panic!(
@@ -1096,8 +1128,38 @@ impl<'a> IrLowerer<'a> {
                 // O3b: the derived keeps' pending deaths on the return
                 // edge — every scope this return crosses loses its
                 // borrowers here (the fall-through pop emits its own).
-                let crossed_base = self.fn_frames.last().map(|&(base, _)| base).unwrap_or(0);
-                self.emit_keep_deaths_from(crossed_base);
+                // O3.5 Fix #1: the edge's coverage is the frees it just
+                // emitted (the keep frees and the ret-path frees) — a
+                // covered carrier skips without removal. O3.5 Fix #2a:
+                // an entry whose register IS the returned register
+                // rematches onto the frame's return channel instead of
+                // firing — the returned register is the call phi's
+                // input, and freeing it here would free the row before
+                // the phi carried it (the measured A3/A7a faces).
+                let crossed_base = self.fn_frames.last().map(|f| f.base).unwrap_or(0);
+                let mut cov = self.exit_covered_carriers(&keep_frees, &PointKey::Before(stmt.id()));
+                cov.extend(self.exit_covered_carriers(&frees, &PointKey::Before(stmt.id())));
+                // O3.5 Fix #4: the closure-escape guard — a returned
+                // closure takes its captured carriers' rows along, so
+                // their pending deaths drop (conservative: a
+                // non-escaping closure of the same name loses its death
+                // too; the residual is the catalogued A5/O6 leak class,
+                // never a UAF).
+                if matches!(val_ty, Some(Ty::Closure(_))) {
+                    let escaped: Vec<(usize, String, u64)> = self
+                        .keep_deaths
+                        .keys()
+                        .filter(|(depth, name, _)| self.captured.contains(&(*depth, name.clone())))
+                        .cloned()
+                        .collect();
+                    for key in escaped {
+                        self.keep_deaths.remove(&key);
+                    }
+                }
+                let rematched = self.emit_keep_deaths_from(crossed_base, &cov, escape);
+                if let Some(frame) = self.fn_frames.last_mut() {
+                    frame.return_deaths.extend(rematched);
+                }
                 self.terminate(Terminator::Jump(exit));
                 self.current_block = self.new_block();
             }
@@ -1226,6 +1288,12 @@ impl<'a> IrLowerer<'a> {
                 }
             }
         }
+        // O3.5 Fix #2a: the enclosing statement's end resolves the
+        // rematched return-edge deaths no binding claimed — after the
+        // caller's last read of the result, and after the statement's
+        // own death hooks (a `return h()` chain's rematch has already
+        // taken its entry, so the lookup misses there).
+        self.resolve_unclaimed_return_deaths(stmt)?;
         Ok(())
     }
 }

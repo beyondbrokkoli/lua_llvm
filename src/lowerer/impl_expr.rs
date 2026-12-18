@@ -187,7 +187,11 @@ impl<'a> IrLowerer<'a> {
                      — the walk stamps every fn literal it accepts: a \
                      structural desync, not a program error",
                 );
-                self.fn_frames.push((frame_base, frame_depth));
+                self.fn_frames.push(FnFrame {
+                    base: frame_base,
+                    walk_depth: frame_depth,
+                    return_deaths: Vec::new(),
+                });
                 self.in_block(|an| {
                     for (p, (tr, layout)) in def.params.iter().zip(arg_regs) {
                         an.declare_var(p.clone(), tr.reg, tr.ty, layout, false)?;
@@ -251,10 +255,35 @@ impl<'a> IrLowerer<'a> {
                         None => Ok(()),
                     }
                 })?;
-                self.fn_frames.pop();
+                let frame = self
+                    .fn_frames
+                    .pop()
+                    .expect("the expansion's frame is on the stack");
                 let result = self.finalize_return_ctx()?.expect(
                     "an inline call produced no value — the minted body \
                      carries a valued return (the checker's R15 gate)",
+                );
+                // O3.5 Fix #2a: the frame's return-edge rematched deaths
+                // ride the call's result register — re-keyed by the
+                // ORIGINAL binding key while holding the result register
+                // id, so the register-inheritance remaps (declare_var's
+                // and update_var's) hand the death to the caller's
+                // receiving binding automatically (`local res = h()` /
+                // `res = h()`) and the death fires at the receiving
+                // binding's scope exit. The unclaimed ones ride
+                // `pending_return_deaths` to the enclosing statement's
+                // end, which drops the ones a planned free covers and
+                // emits the rest.
+                let result_id = result.id();
+                for ((depth, name, generation), _) in &frame.return_deaths {
+                    self.keep_deaths
+                        .insert((*depth, name.clone(), *generation), Reg::new(result_id));
+                }
+                self.pending_return_deaths.extend(
+                    frame
+                        .return_deaths
+                        .iter()
+                        .map(|(k, _)| (k.clone(), result_id)),
                 );
                 if let Some(classes) = self.shape.call_tags.get(&expr.id()).cloned() {
                     let exit = self.current_block;

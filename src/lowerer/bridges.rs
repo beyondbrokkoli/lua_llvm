@@ -184,6 +184,12 @@ impl IrLowerer<'_> {
     }
 
     pub(super) fn emit_move_into(&mut self, target: crate::ir::RegId, source: AnyReg) -> AnyReg {
+        // O3.5 Fix #3: the move's provenance — the assignment lowering
+        // reads a name INTO a fresh hint register, so the incoming
+        // register of an assignment is the move's target while a kept
+        // row's pending death holds the move's source. The remap in
+        // `update_var_inner` follows this chain to match the death.
+        self.move_srcs.insert(target, source.id());
         self.emit(mint::r#move(target, source));
         source.at(target)
     }
