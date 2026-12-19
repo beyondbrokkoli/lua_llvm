@@ -130,14 +130,11 @@ impl Analyzer {
                     keeps,
                 }
             }
-            Prov::Call(expr) => {
-                self.call_tags.insert(expr, defer.clone());
-                MixedPlan::ArmSplit {
-                    tag: TagSrc::Call(expr),
-                    nothing_on: true,
-                    keeps,
-                }
-            }
+            Prov::Call(expr) => MixedPlan::ArmSplit {
+                tag: TagSrc::Call(expr),
+                nothing_on: true,
+                keeps,
+            },
         }
     }
 
@@ -415,21 +412,7 @@ impl Analyzer {
                     );
                     return Ok(());
                 }
-                MixedPlan::ArmSplit {
-                    tag,
-                    nothing_on,
-                    keeps,
-                } => {
-                    self.own
-                        .arm_rebind_frees
-                        .entry(stmt.id())
-                        .or_default()
-                        .push(super::facts::ArmFreeEntry {
-                            carrier: name.to_string(),
-                            tag,
-                            nothing_on,
-                            keeps: keeps.into_iter().map(super::facts::Keep::Name).collect(),
-                        });
+                MixedPlan::ArmSplit { .. } => {
                     mint_release(self);
                     return Ok(());
                 }

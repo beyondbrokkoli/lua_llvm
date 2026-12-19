@@ -652,11 +652,6 @@ impl<'a> IrLowerer<'a> {
                 .rebind_frees
                 .get(&stmt.id())
                 .is_some_and(|names| names.contains_key(name))
-            || self
-                .shape
-                .arm_rebind_frees
-                .get(&stmt.id())
-                .is_some_and(|arms| arms.iter().any(|e| e.carrier == name))
             || self.shape.is_free(stmt)
             || self.shape.release_sites.contains(&stmt.id());
         let suppressed = self.is_suppressed_rebind(stmt.id(), name);

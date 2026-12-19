@@ -123,11 +123,6 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
-                if let Some(arms) = self.shape.arm_rebind_frees.get(&stmt.id()) {
-                    for e in arms {
-                        self.emit_arm_free(e)?;
-                    }
-                }
                 for (i, (name, (reg, ty, layout))) in names.iter().zip(bindings).enumerate() {
                     let owns = matches!(exprs.get(i), Some(Expr::TableCtor { .. }));
                     self.declare_var(name.clone(), reg, ty, layout, owns)?;

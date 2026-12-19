@@ -604,22 +604,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
         }
     }
 
-    if !facts.arm_rebind_frees.is_empty() {
-        emitf("arm-rebind-frees:".into());
-        for (stmt, entries) in &facts.arm_rebind_frees {
-            for e in entries {
-                emitf(format!(
-                    "  @line {} {} tag {} nothing_on={} keeps: {}",
-                    line_of(*stmt),
-                    e.carrier,
-                    render_tag(&e.tag, &line_of),
-                    e.nothing_on,
-                    render_keeps(&e.keeps)
-                ));
-            }
-        }
-    }
-
     {
         let arm_do_exit: Vec<String> = facts
             .arm_do_exit_frees
@@ -662,18 +646,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
         emitf("join-tags:".into());
         for (stmt, defer) in &facts.join_tags {
             emitf(format!("  @line {} -> {defer}", line_of(*stmt)));
-        }
-    }
-
-    if !facts.call_tags.is_empty() {
-        emitf("call-tags:".into());
-        for (expr, defers) in &facts.call_tags {
-            let list = defers
-                .iter()
-                .map(|d| d.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            emitf(format!("  @line {} -> [{list}]", line_of(*expr)));
         }
     }
 

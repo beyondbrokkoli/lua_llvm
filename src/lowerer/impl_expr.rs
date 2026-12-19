@@ -285,35 +285,6 @@ impl<'a> IrLowerer<'a> {
                         .iter()
                         .map(|(k, _)| (k.clone(), result_id)),
                 );
-                if let Some(classes) = self.shape.call_tags.get(&expr.id()).cloned() {
-                    let exit = self.current_block;
-                    let edge_blocks: Vec<BlockId> = self.blocks[exit]
-                        .instrs
-                        .iter()
-                        .find_map(|i| match i.view() {
-                            Instr::Phi(p) => Some(p.arg_blocks().to_vec()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    if edge_blocks.len() < classes.len() {
-                        panic!(
-                            "a tagged call's return edges went missing — the \
-                             phi carries one edge per tag class"
-                        );
-                    }
-                    let mut tag_args: Vec<(BlockId, AnyReg)> = Vec::new();
-                    for (i, &b) in edge_blocks.iter().enumerate() {
-                        let class = classes.get(i).copied().unwrap_or(false);
-                        let r = self.next_reg();
-                        let block = &mut self.blocks[b];
-                        block.locs.push(self.cur_loc);
-                        block.instrs.push(bridges::load_bool(Reg::new(r), class));
-                        tag_args.push((b, AnyReg::Bool(Reg::new(r))));
-                    }
-                    let tag_reg = self.next_reg();
-                    self.emit(bridges::phi(RegKind::Bool, tag_reg, tag_args));
-                    self.call_tag_regs.insert(expr.id(), Reg::new(tag_reg));
-                }
                 self.instance_chain.pop();
                 Ok(TypedReg {
                     reg: result,
