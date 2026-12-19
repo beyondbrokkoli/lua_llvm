@@ -440,7 +440,14 @@ impl Analyzer {
                     }
                     self.holds.nil_severed.remove(name);
                     self.holds.moved_severed.remove(name);
-                    self.check_row_ownership(name, depth, &set, &moved_srcs)?;
+                    self.check_row_ownership(
+                        name,
+                        depth,
+                        &set,
+                        &moved_srcs,
+                        stmt.id(),
+                        stmt.loc().line as usize,
+                    )?;
                     let prov = self.prov_for_bind(exprs.get(idx), &set);
                     // Card 60: the declaration's init expr pins the
                     // binding's key const (a literal, or a copy of
@@ -666,7 +673,14 @@ impl Analyzer {
                         .shape
                         .clone();
                     self.rebind_death(rec, name, depth, stmt, &old, &bind.aliases)?;
-                    self.check_row_ownership(name, depth, &bind, &moved_srcs)?;
+                    self.check_row_ownership(
+                        name,
+                        depth,
+                        &bind,
+                        &moved_srcs,
+                        stmt.id(),
+                        stmt.loc().line as usize,
+                    )?;
                     let prov = self.prov_for_bind(Some(expr), &bind);
                     // Card 60: the assigned expr re-derives the key
                     // const — a literal pins it, anything else frees it

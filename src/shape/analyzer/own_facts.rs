@@ -31,6 +31,28 @@ use std::fmt::Write as _;
 /// verdict that replaces the lowerer's syntactic
 /// `matches!(expr, TableCtor)` (Gemini Finding 3), derived from the
 /// cell's actual ownership state at the capture point.
+/// O7: the Step-4 deferral — the would-be `check_row_ownership`
+/// refusal the walk recorded instead of rendering (the single-owner
+/// pair, the statement anchor, and the two ghost identities). The
+/// builder adjudicates: the solve's displacement evidence (a recorded
+/// store displaced the owner's row before the re-read) retracts the
+/// face — the re-read names the store's fresh occupant, a disjoint
+/// row — and the upheld faces render the walk-era wording
+/// byte-identically through reconcile.
+#[derive(Clone, Debug)]
+pub struct Step4Deferral {
+    pub stmt: crate::ast::NodeId,
+    pub line: usize,
+    pub name: String,
+    pub owner: String,
+    pub new_ghost: usize,
+    pub owner_ghost: usize,
+}
+
+/// The owner/borrower classification of a captured cell — the
+/// verdict that replaces the lowerer's syntactic
+/// `matches!(expr, TableCtor)` (Gemini Finding 3), derived from the
+/// cell's actual ownership state at the capture point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CellClass {
     /// The capture was never seen converged (an empty join).

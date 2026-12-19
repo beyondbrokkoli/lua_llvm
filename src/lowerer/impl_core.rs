@@ -601,9 +601,12 @@ impl<'a> IrLowerer<'a> {
                 }
             }
         }
-        if let Some(sites) = self.shape.ret_path_keep_temps.get(&stmt.id()) {
-            for site in sites {
-                if let Some(&(reg, _)) = self.handles.site_regs.get(site) {
+        // O7: the derived keep-temps rows (the by_site bases at the
+        // return edge) — the rpkt transport's successor in the
+        // rematched-death cover.
+        if let Some(rows) = self.shape.exit_edge_frees.get(&stmt.id()) {
+            for f in rows.iter().filter(|f| f.by_site) {
+                if let Some(&(reg, _)) = self.handles.site_regs.get(&f.site) {
                     out.insert(reg.id);
                 }
             }

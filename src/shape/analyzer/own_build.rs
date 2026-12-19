@@ -67,6 +67,11 @@ pub struct OwnInputs<'a> {
     pub site_names: &'a BTreeMap<usize, String>,
     /// O5 (PF-4): the call expression → its callee's name.
     pub call_callee: &'a BTreeMap<NodeId, String>,
+    /// O7: the Step-4 deferrals (the walk's recorded would-be
+    /// refusals — the adjudication's inputs).
+    pub step4_deferrals: &'a [super::own_facts::Step4Deferral],
+    /// O7: the ghost→site bridge (the owner row's site evidence).
+    pub ghost_site: &'a BTreeMap<usize, usize>,
 }
 
 impl<'a> OwnInputs<'a> {
@@ -108,6 +113,8 @@ impl<'a> OwnInputs<'a> {
             legacy_ret_keep_frees: &a.own.ret_path_keep_frees,
             site_names: &chk.site_names,
             call_callee,
+            step4_deferrals: &a.step4_deferrals,
+            ghost_site: &a.lattice.ghost_site,
         }
     }
 }
@@ -881,6 +888,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                 detached: true,
                                 keep_lane: false,
                                 key: Some((*key).clone()),
+                                by_site: false,
                             });
                         }
                         continue;
@@ -1008,6 +1016,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             detached: false,
                             keep_lane,
                             key: Some((*key).clone()),
+                            by_site: false,
                         });
                         if escape_detach {
                             derived_only_eligible
@@ -1015,6 +1024,68 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                 .or_default()
                                 .insert((a.site_index(), key.name.to_string()));
                         }
+                    }
+                }
+                // O7: the derived keep-temps lane — the returned
+                // rows' orphan ctor bases (the E5 class, rpkt's
+                // successor). The returned row's ancestor chain in the
+                // EXIT state's slot trees names the base: an alloc the
+                // frame minted (local or Fresh), that no in-scope
+                // binding names at the edge (a binding-owned base dies
+                // at the binding's own edge row), and that is not a
+                // returned row itself. The base frees with the
+                // returned row as the keep — free_except, the
+                // skeleton rpkt rendered. The slot trees read the
+                // EXIT state (the point-semantics law: a ctor return
+                // evaluates during the transfer — the Before point
+                // predates it, the measured O6 dead end).
+                if *is_ret
+                    && !reach.is_empty()
+                    && let Some(exit_state) = &output.exit_state
+                {
+                    let bound: BTreeSet<AllocId> = states
+                        .iter()
+                        .filter(|(k2, _)| scoped.contains(*k2))
+                        .flat_map(|(_, v2)| v2.allocs.iter().copied())
+                        .collect();
+                    let mut bases: BTreeSet<AllocId> = BTreeSet::new();
+                    for (b, _) in exit_state.slots.keys() {
+                        if !ownable.contains(b) && !output.fresh_allocs.contains(b) {
+                            continue;
+                        }
+                        if reach.contains(b) || bound.contains(b) {
+                            continue;
+                        }
+                        let below = closure_over_slots(&BTreeSet::from([*b]), &exit_state.slots);
+                        if below.iter().any(|x| reach.contains(x)) {
+                            bases.insert(*b);
+                        }
+                    }
+                    // The maximal bases only: the outermost ancestor's
+                    // free covers its subtree (the deepfree rule rpkt
+                    // pruned by).
+                    let maximal: BTreeSet<AllocId> = bases
+                        .iter()
+                        .filter(|b| {
+                            !bases.iter().any(|o| {
+                                o != *b
+                                    && closure_over_slots(&BTreeSet::from([*o]), &exit_state.slots)
+                                        .contains(b)
+                            })
+                        })
+                        .copied()
+                        .collect();
+                    bases = maximal;
+                    for b in bases {
+                        entries.push(DoExitFree {
+                            site: b.site_index(),
+                            carrier: String::new(),
+                            keeps: Vec::new(),
+                            detached: false,
+                            keep_lane: true,
+                            key: None,
+                            by_site: true,
+                        });
                     }
                 }
                 entries.sort_by_key(|f| (f.site, f.carrier.clone()));
@@ -1065,8 +1136,14 @@ impl<'a, 'u> Oracle<'a, 'u> {
             {
                 legacy.push((true, f));
             }
-            let dv = derived.get(&stmt).cloned().unwrap_or_default();
-            if legacy.is_empty() && !dv.is_empty() {
+            // O7: the derived by_site extras (the keep-temps bases)
+            // ride every path — the match grades the binding-keyed
+            // rows only, so every O6 verdict is preserved verbatim.
+            let dv_all = derived.get(&stmt).cloned().unwrap_or_default();
+            let any_derived = !dv_all.is_empty();
+            let extras: Vec<DoExitFree> = dv_all.iter().filter(|f| f.by_site).cloned().collect();
+            let dv: Vec<DoExitFree> = dv_all.into_iter().filter(|f| !f.by_site).collect();
+            if legacy.is_empty() && any_derived {
                 // O6: the derived-only edge lane. Where the walk
                 // planned no rows (the escape design: the row's
                 // death rides the pending-death seam), the derived
@@ -1078,7 +1155,9 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 // without the evidence (the rebind overwrites'
                 // mint-owned frees, the joined-path displacement)
                 // stay unrendered — the mint or the conservative
-                // suppression owns them.
+                // suppression owns them. The by_site extras (the
+                // O7 keep-temps bases) carry their own evidence —
+                // the ancestor chain the derivation computed.
                 let elig = derived_only_eligible
                     .get(&stmt)
                     .cloned()
@@ -1087,12 +1166,14 @@ impl<'a, 'u> Oracle<'a, 'u> {
                     .into_iter()
                     .filter(|f| elig.contains(&(f.site, f.carrier.clone())))
                     .collect();
+                rows.extend(extras);
                 rows.sort_by_key(|f| (f.site, f.carrier.clone()));
                 if !rows.is_empty() {
                     merged.insert(stmt, rows);
                 }
             } else if self.edge_rows_match(&legacy, &dv) {
                 let mut rows = dv;
+                rows.extend(extras);
                 rows.sort_by_key(|f| (f.site, f.carrier.clone()));
                 merged.insert(stmt, rows);
             } else {
@@ -1104,6 +1185,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                     r.keep_lane = *lane;
                     rows.push(r);
                 }
+                rows.extend(extras);
 
                 rows.sort_by_key(|f| (f.site, f.carrier.clone()));
                 if !rows.is_empty() {
@@ -1387,6 +1469,56 @@ impl<'a, 'u> Oracle<'a, 'u> {
             KeepShape::Name(key.name.to_string())
         }
     }
+    /// The owns-flip's evidence (O7): true when no parent binding —
+    /// allocs or slot trees, in scope at the call — names any of
+    /// `allocs`. Such a row has no outer owner once the caller's temp
+    /// lane steps aside (the capture filter): the captured cell is the
+    /// row's only owner, so the env box's teardown frees it — the
+    /// row lives exactly as long as the closure that reads it.
+    fn parent_unowned(
+        &self,
+        outcomes: &BTreeMap<InstanceId, super::own_solve::SolveOutput>,
+        id: &InstanceId,
+        allocs: &BTreeSet<AllocId>,
+    ) -> bool {
+        let Some((parent, call)) = self.parent_of.get(id).copied() else {
+            return false;
+        };
+        let Some(pout) = outcomes.get(&parent) else {
+            return false;
+        };
+        let Some(stmt) = self.call_stmt.get(&call).copied() else {
+            return false;
+        };
+        let Some(parent_arena) = self.arenas.get(&parent) else {
+            return false;
+        };
+        let Some(pbefore) = parent_arena.point_id(&PointKey::Before(stmt)) else {
+            return false;
+        };
+        let Some(states) = pout.point_states.get(&pbefore) else {
+            return false;
+        };
+        let scoped = self.in_scope.get(&parent).and_then(|m| m.get(&stmt));
+        let slots = pout.edge_slots.get(&stmt);
+        for (key, val) in states {
+            if !scoped.is_some_and(|set| set.contains(key)) {
+                continue;
+            }
+            if val.allocs.iter().any(|a| allocs.contains(a)) {
+                return false;
+            }
+            if let Some(slots) = slots {
+                for t in closure_over_slots(&val.allocs, slots) {
+                    if allocs.contains(&t) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Assembles the transport facts from the converged outcomes.
     fn assemble(&self) -> OwnFacts {
         let mut facts = OwnFacts::empty();
@@ -1482,7 +1614,23 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         .any(|a| !ownable.contains(a) && !output.fresh_allocs.contains(a));
                     match (any_ownable, any_foreign) {
                         (true, true) => CellClass::Conflicted,
-                        (false, true) => CellClass::BoxedBorrower,
+                        (false, true) => {
+                            // O7: the owns-flip — a foreign-only
+                            // captured cell whose rows no parent
+                            // binding names (allocs or slot trees at
+                            // the call) is the row's only owner once
+                            // the capture filter drops the caller's
+                            // temp free: it renders BoxedOwner so the
+                            // env box's teardown frees the row. A row
+                            // some binding still names stays
+                            // BoxedBorrower (the outer owner frees
+                            // it — the O2 provenance rule verbatim).
+                            if self.parent_unowned(&outcomes, id, allocs) {
+                                CellClass::BoxedOwner
+                            } else {
+                                CellClass::BoxedBorrower
+                            }
+                        }
                         _ => CellClass::BoxedOwner,
                     }
                 } else {
@@ -1720,6 +1868,41 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         key.name.as_ref()
                     ),
                     line as usize,
+                ));
+            }
+        }
+        // O7: the Step-4 deferred adjudication — the walk's recorded
+        // would-be refusals render only where the solve's own
+        // displacement evidence cannot retract them. The retract: the
+        // owner's row maps through the ghost→site bridge AND a
+        // recorded store displaced (or doomed) that row before the
+        // re-read's line — the slot's occupant changed, so the
+        // re-read names the store's fresh row and no single-owner
+        // violation exists. The upheld faces render the walk-era
+        // wording byte-identically (the guard face: no store, no
+        // mapping — no evidence, the law stands).
+        for d in self.inputs.step4_deferrals {
+            let owner_site = self.inputs.ghost_site.get(&d.owner_ghost).copied();
+            let retracted = owner_site.is_some_and(|o| {
+                let owner_alloc = AllocId::from_site(o);
+                outcomes.iter().any(|(_, output)| {
+                    output.store_events.iter().any(|(ev_stmt, ev)| {
+                        lines.get(ev_stmt).copied().unwrap_or(0) < d.line as u32
+                            && (ev.displaced_allocs.contains(&owner_alloc)
+                                || ev.doomed.contains(&owner_alloc))
+                    })
+                })
+            });
+            if !retracted {
+                refusals.insert((
+                    format!(
+                        "the row read into '{n}' is already owned by '{o}' — one \
+                         row has exactly one owning binding; read it through \
+                         '{o}' instead",
+                        n = d.name,
+                        o = d.owner
+                    ),
+                    d.line,
                 ));
             }
         }

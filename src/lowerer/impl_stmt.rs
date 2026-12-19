@@ -1077,23 +1077,27 @@ impl<'a> IrLowerer<'a> {
                     .unwrap_or_default()
                     .into_iter()
                     .partition(|f| f.keep_lane);
-                let keep_temps = self
-                    .shape
-                    .ret_path_keep_temps
-                    .get(&stmt.id())
-                    .cloned()
-                    .unwrap_or_default();
                 let escape = match &val_reg {
                     crate::ir::AnyReg::Ptr(r) => Some(*r),
                     _ => None,
                 };
                 if !keep_frees.is_empty() {
                     for f in &keep_frees {
-                        let carrier = match &f.key {
-                            Some(key) => self.read_var_key(key),
-                            None => self.read_var(&f.carrier)?,
+                        // O7: the by_site rows (the derived keep-temps
+                        // bases) resolve through the site registers —
+                        // an anonymous base has no carrier to read.
+                        let table = if f.by_site {
+                            let Some(&(reg, _)) = self.handles.site_regs.get(&f.site) else {
+                                continue;
+                            };
+                            reg
+                        } else {
+                            let carrier = match &f.key {
+                                Some(key) => self.read_var_key(key),
+                                None => self.read_var(&f.carrier)?,
+                            };
+                            ptr_of(carrier.reg)?
                         };
-                        let table = ptr_of(carrier.reg)?;
                         if escape.is_some_and(|k| table.id == k.id) {
                             continue;
                         }
@@ -1112,23 +1116,6 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::table_free(table));
                         } else {
                             self.emit(bridges::table_free_except(table, keeps));
-                        }
-                    }
-                }
-                if !keep_temps.is_empty() {
-                    let mut regs: Vec<Reg<Ptr>> = keep_temps
-                        .iter()
-                        .filter_map(|site| self.handles.site_regs.get(site).map(|(reg, _)| *reg))
-                        .collect();
-                    regs.sort_unstable_by_key(|reg| reg.id);
-                    regs.dedup_by_key(|reg| reg.id);
-                    if let Some(keep) = escape {
-                        for reg in regs.into_iter().rev() {
-                            self.emit(bridges::table_free_except(reg, vec![keep]));
-                        }
-                    } else {
-                        for reg in regs.into_iter().rev() {
-                            self.emit(bridges::table_free(reg));
                         }
                     }
                 }

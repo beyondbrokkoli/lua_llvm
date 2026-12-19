@@ -287,23 +287,10 @@ impl Analyzer {
         if !keeps.is_empty() {
             self.own.ret_path_keep_frees.insert(stmt, keeps);
         }
-        // O5: the keep-temps lane stays — the Phase 0 sweep measured
-        // it dead across both FILE corpora, but the pin corpus carries
-        // a live face (E5's `return ({{1}})[0]`, whose returned-index
-        // base is a binding-less ctor row no binding-keyed derivation
-        // can name), so the family rides O6 with the temp-row model.
-        if let Some((v, ty)) = value
-            && matches!(ty, Tbl(_) | Pending)
-        {
-            let mut keep_temps = Vec::new();
-            self.ret_base_temp_sites(v, &mut keep_temps);
-            keep_temps.sort_unstable();
-            keep_temps.dedup();
-            self.prune_deepfree_children(&mut keep_temps);
-            if !keep_temps.is_empty() {
-                self.own.ret_path_keep_temps.insert(stmt, keep_temps);
-            }
-        }
+        // O7: the keep-temps lane is the DERIVED surface now — the
+        // returned rows' orphan bases render at the arbitration (the
+        // exit_edge_frees by_site rows); rpkt and ret_base_temp_sites
+        // retired with it.
         if let Some((v, ty)) = value
             && !matches!(ty, Tbl(_) | Pending)
         {

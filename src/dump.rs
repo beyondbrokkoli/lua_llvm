@@ -551,25 +551,6 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
                 }
             };
         edge_frees("exit-edge-frees", &facts.exit_edge_frees);
-        let keep_temps: Vec<String> = facts
-            .ret_path_keep_temps
-            .iter()
-            .filter(|(_, sites)| !sites.is_empty())
-            .map(|(stmt, sites)| {
-                let list = sites
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("  @line {} sites [{list}]", line_of(*stmt))
-            })
-            .collect();
-        if !keep_temps.is_empty() {
-            emitf("ret-path-keep-temps:".into());
-            for entry in keep_temps {
-                emitf(entry);
-            }
-        }
     }
 
     if !facts.rebind_frees.is_empty() {

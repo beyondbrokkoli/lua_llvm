@@ -39,6 +39,13 @@ pub struct DoExitFree {
     /// the carrier by key across the active scope stack. The
     /// arbitrated fallback rows ride the walk-era name (`None`).
     pub key: Option<BindingKey>,
+    /// O7: the derived keep-temps row — the site IS the row's
+    /// register (an anonymous ctor base no binding-keyed carrier can
+    /// name); the lowerer resolves it through the site registers, not
+    /// a carrier. The keep is the return's escape (the lowerer adds
+    /// it): the base frees except the returned row — the skeleton
+    /// rpkt rendered, now the solve's own record.
+    pub by_site: bool,
 }
 
 impl DoExitFree {
@@ -50,6 +57,7 @@ impl DoExitFree {
             detached: false,
             keep_lane: false,
             key: None,
+            by_site: false,
         }
     }
 
@@ -61,6 +69,7 @@ impl DoExitFree {
             detached: true,
             keep_lane: false,
             key: None,
+            by_site: false,
         }
     }
 
@@ -72,6 +81,7 @@ impl DoExitFree {
             detached: true,
             keep_lane: false,
             key: None,
+            by_site: false,
         }
     }
 }
@@ -254,7 +264,6 @@ pub struct ShapeFacts {
     /// rows where the derivation has no cover. The lowerer renders
     /// this one map at the Return/Break edges.
     pub exit_edge_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
-    pub ret_path_keep_temps: BTreeMap<NodeId, Vec<usize>>,
     pub rebind_frees: BTreeMap<NodeId, BTreeMap<String, Vec<Keep>>>,
     pub join_tags: BTreeMap<NodeId, bool>,
     pub call_tags: BTreeMap<NodeId, Vec<bool>>,

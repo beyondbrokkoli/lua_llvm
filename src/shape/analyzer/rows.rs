@@ -578,11 +578,13 @@ impl Analyzer {
     }
 
     pub(super) fn check_row_ownership(
-        &self,
+        &mut self,
         name: &str,
         depth: usize,
         shape: &TableShape,
         moved_srcs: &[(usize, String)],
+        stmt: NodeId,
+        line: usize,
     ) -> Result<(), ShapeError> {
         let new_ghosts: Vec<usize> = shape
             .aliases
@@ -603,17 +605,31 @@ impl Analyzer {
                     continue;
                 }
                 for &old in &new_ghosts {
-                    if ts
+                    // O7: the Step-4 deferral — the walk records the
+                    // would-be refusal (the pair and the ghost
+                    // identities) and CONTINUES; the builder
+                    // adjudicates on the solve's displacement evidence
+                    // (a recorded store displaced the owner's row
+                    // before the re-read retracts — the re-read names
+                    // the store's fresh occupant, a disjoint row) and
+                    // renders the upheld faces byte-identically
+                    // through reconcile.
+                    let owner_hit = ts
                         .shape
                         .aliases
                         .iter()
-                        .any(|&g| is_ghost(&g) && self.same_row(old, g))
-                    {
-                        return Err(ShapeError(Diagnostic::lifetime(format!(
-                            "the row read into '{name}' is already owned by \
-                             '{n}' — one row has exactly one owning binding; read it through \
-                             '{n}' instead"
-                        ))));
+                        .copied()
+                        .find(|&g| is_ghost(&g) && self.same_row(old, g));
+                    if let Some(owner_ghost) = owner_hit {
+                        self.step4_deferrals.push(super::own_facts::Step4Deferral {
+                            stmt,
+                            line,
+                            name: name.to_string(),
+                            owner: n.clone(),
+                            new_ghost: old,
+                            owner_ghost,
+                        });
+                        return Ok(());
                     }
                 }
             }

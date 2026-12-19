@@ -247,7 +247,6 @@ struct OwnershipState {
     ret_path_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     break_path_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     ret_path_keep_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
-    ret_path_keep_temps: BTreeMap<NodeId, Vec<usize>>,
     rebind_grants: BTreeMap<NodeId, BTreeMap<String, Vec<super::facts::Keep>>>,
     stored_ctor_parents: BTreeSet<usize>,
     row_value_stores: BTreeSet<NodeId>,
@@ -497,6 +496,10 @@ struct Analyzer {
     fn_scope_entries: Vec<usize>,
     fn_def_sites: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     fn_captures: BTreeMap<NodeId, BTreeSet<String>>,
+    /// O7: the Step-4 deferrals — the would-be `check_row_ownership`
+    /// refusals the walk records and continues past; the builder
+    /// adjudicates on the solve's displacement evidence.
+    step4_deferrals: Vec<super::own_facts::Step4Deferral>,
     fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     fn_body_depths: BTreeMap<NodeId, usize>,
@@ -581,7 +584,6 @@ pub fn analyze_with_own(
             ret_path_frees: BTreeMap::new(),
             break_path_frees: BTreeMap::new(),
             ret_path_keep_frees: BTreeMap::new(),
-            ret_path_keep_temps: BTreeMap::new(),
             rebind_grants: BTreeMap::new(),
             stored_ctor_parents: BTreeSet::new(),
             row_value_stores: BTreeSet::new(),
@@ -677,6 +679,7 @@ pub fn analyze_with_own(
         fn_scope_entries: Vec::new(),
         fn_def_sites: BTreeMap::new(),
         fn_captures: BTreeMap::new(),
+        step4_deferrals: Vec::new(),
         fn_capture_depths: BTreeMap::new(),
         fn_capture_gens: BTreeMap::new(),
         fn_body_depths: BTreeMap::new(),
@@ -695,6 +698,7 @@ pub fn analyze_with_own(
         a.walk.scopes = vec![boundary_root_scope()];
         a.fn_def_sites.clear();
         a.fn_captures.clear();
+        a.step4_deferrals.clear();
         a.fn_capture_depths.clear();
         a.fn_capture_gens.clear();
         a.walk_stmts(None, ctx.ast);
@@ -868,6 +872,53 @@ pub fn analyze_with_own(
             (facts, seeds)
         };
         let (facts, param_seeds) = param_seeds;
+        // O7: the capture filter — the temp-row model's builder half.
+        // A planned temp (any of the three lanes) whose row a CAPTURED
+        // cell houses at its exit dies with that cell's env box, not
+        // at the enclosing statement: the free would fire under the
+        // box while the closure that reads the row still lives (the
+        // S2/S2b released-row fatal). The verdict is the solve's own
+        // record rendered — cell_classes name the capture, exit_allocs
+        // name the row — never the walk's guess. The owns-flip (the
+        // coupled half, in `assemble`) flips exactly such cells when
+        // no parent binding names the row, so the pair is causal: the
+        // filter alone leaks (the box spares its borrower), the flip
+        // alone double-frees.
+        let mut captured_sites: BTreeSet<usize> = BTreeSet::new();
+        for (id, keys) in &facts.cell_classes {
+            for (key, class) in keys {
+                if matches!(
+                    class,
+                    own_facts::CellClass::BoxedOwner | own_facts::CellClass::BoxedBorrower
+                ) && let Some(allocs) = facts.exit_allocs.get(id).and_then(|m| m.get(key))
+                {
+                    captured_sites.extend(allocs.iter().map(|a| a.site_index()));
+                }
+            }
+        }
+        for temps in a.own.stmt_temp_frees.values_mut() {
+            temps.retain(|t| !captured_sites.contains(&t.site));
+        }
+        for sites in a.own.cond_temp_frees.values_mut() {
+            sites.retain(|s| !captured_sites.contains(s));
+        }
+        for sites in a.own.arm_temp_frees.values_mut() {
+            sites.retain(|s| !captured_sites.contains(s));
+        }
+        // The mechanical safety invariant: no walk-planned temp dies
+        // under a captured cell — the flip's rows are a subset of the
+        // filtered rows, so a teardown free can never race a planned
+        // temp free.
+        debug_assert!(
+            a.own
+                .stmt_temp_frees
+                .values()
+                .flat_map(|t| t.iter().map(|t| t.site))
+                .chain(a.own.cond_temp_frees.values().flatten().copied())
+                .chain(a.own.arm_temp_frees.values().flatten().copied())
+                .all(|s| !captured_sites.contains(&s)),
+            "a planned temp still dies under a captured cell"
+        );
         own_build::reconcile(&facts, &param_seeds, &mut a.own, &mut a.ledger.diagnostics);
         facts
     } else {
@@ -1156,7 +1207,6 @@ impl Recorded {
             cond_temp_frees: self.own.cond_temp_frees,
             arm_temp_frees: self.own.arm_temp_frees,
             exit_edge_frees: BTreeMap::new(),
-            ret_path_keep_temps: self.own.ret_path_keep_temps,
             rebind_frees: self.own.rebind_grants,
             move_poisons: self.own.move_poisons,
             fast_stores: self.layout.fast_stores,
