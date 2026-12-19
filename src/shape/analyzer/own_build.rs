@@ -1077,10 +1077,88 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         .collect();
                     bases = maximal;
                     for b in bases {
+                        // The surviving borrowers strictly below the
+                        // base: a live in-scope binding's row inside
+                        // the subtree survives the deep free — the
+                        // base's free_except spares it and the
+                        // binding's own edge row (or the root drain)
+                        // gives the row its one free. This is the
+                        // binding-keyed lane's keeps rule mirrored:
+                        // the keeps = the surviving borrowers strictly
+                        // below the freed alloc. The keep lane renders
+                        // BEFORE the plain lane, so the spare precedes
+                        // a dying binding's own edge free (a spared
+                        // row freed exactly once by the binding's own
+                        // row), and the returned row rides the escape
+                        // keep. Without this the maximal-base deep
+                        // free swept a live borrower's row inside the
+                        // orphan ctor — the measured E1 face (the
+                        // presence-test fatal on a legal program).
+                        let below = closure_over_slots(&BTreeSet::from([b]), &exit_state.slots);
+                        let mut keeps: BTreeSet<String> = BTreeSet::new();
+                        for (k2, v2) in states {
+                            if !scoped.contains(k2) {
+                                continue;
+                            }
+                            if v2
+                                .allocs
+                                .iter()
+                                .any(|x| below.contains(x) && !reach.contains(x))
+                            {
+                                keeps.insert(k2.name.to_string());
+                            }
+                        }
+                        // The ancestor chain: the upvalue bindings the
+                        // local states may not name — the creator's
+                        // cell holds the row through the pre-call slot
+                        // maps (the binding-keyed lane's ancestor
+                        // walk, expanded through each ancestor's
+                        // pre-call slots).
+                        let mut anc = *id;
+                        let mut anc_tree = below.clone();
+                        while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                            let Some(parent_out) = outcomes.get(&parent) else {
+                                break;
+                            };
+                            if let Some(pslots) = parent_out.call_slots.get(&call) {
+                                anc_tree = closure_over_slots(&anc_tree, pslots);
+                            }
+                            let Some(parent_arena) = self.arenas.get(&parent) else {
+                                break;
+                            };
+                            let Some(enclosing) = self.call_stmt.get(&call).copied() else {
+                                anc = parent;
+                                continue;
+                            };
+                            let Some(pbefore) = parent_arena.point_id(&PointKey::Before(enclosing))
+                            else {
+                                anc = parent;
+                                continue;
+                            };
+                            let anc_below: BTreeSet<AllocId> =
+                                anc_tree.difference(&BTreeSet::from([b])).copied().collect();
+                            if let Some(pstates) = parent_out.point_states.get(&pbefore) {
+                                let pscoped =
+                                    self.in_scope.get(&parent).and_then(|m| m.get(&enclosing));
+                                for (k2, v2) in pstates {
+                                    if !pscoped.is_some_and(|set| set.contains(k2)) {
+                                        continue;
+                                    }
+                                    if v2
+                                        .allocs
+                                        .iter()
+                                        .any(|x| anc_below.contains(x) && !reach.contains(x))
+                                    {
+                                        keeps.insert(k2.name.to_string());
+                                    }
+                                }
+                            }
+                            anc = parent;
+                        }
                         entries.push(DoExitFree {
                             site: b.site_index(),
                             carrier: String::new(),
-                            keeps: Vec::new(),
+                            keeps: keeps.into_iter().map(Keep::Name).collect(),
                             detached: false,
                             keep_lane: true,
                             key: None,
