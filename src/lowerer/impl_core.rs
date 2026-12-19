@@ -1392,17 +1392,28 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
+    /// Resolves a planned binding by IDENTITY (name + declaring walk
+    /// depth + generation), innermost scope first. No raw-index lookup:
+    /// a callee's scopes ride the caller's inlined stack, so indexing
+    /// `self.scopes` by the walk depth lands on whichever binding
+    /// happens to sit at that merged position — a caller's same-name
+    /// do-local once captured a callee's parameter through it
+    /// (O7b's s4_shadow face). `decl_depth` is stamped from
+    /// `cur_walk_depth()` at declare time, so the match is in the same
+    /// coordinates as the walk's BindingKey.
     pub(super) fn capture_owner(
         &self,
         name: &str,
         depth: usize,
         binding_gen: u64,
     ) -> Option<Local> {
-        let scope = self.scopes.get(depth)?;
-        if let Some(local) = scope.get(name)
-            && local.binding_gen == binding_gen
-        {
-            return Some(local.clone());
+        for scope in self.scopes.iter().rev() {
+            if let Some(local) = scope.get(name)
+                && local.binding_gen == binding_gen
+                && local.decl_depth == depth
+            {
+                return Some(local.clone());
+            }
         }
         self.shadowed
             .get(&(depth, name.to_string(), binding_gen))
