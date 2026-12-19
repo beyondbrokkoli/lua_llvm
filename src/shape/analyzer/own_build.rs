@@ -201,10 +201,32 @@ impl<'a, 'u> Oracle<'a, 'u> {
         let output = solver.solve(&entry, self);
         self.solving.borrow_mut().pop();
 
+        // O6 scratch (the un-blinding measurement): the caller-visible
+        // surface of the previous solve — what effects_for consumed.
+        let prev: Option<(InstanceSummary, BTreeSet<(AllocId, SlotLane)>)> = self
+            .outcomes
+            .borrow()
+            .get(&id)
+            .map(|o| (o.summary.clone(), o.displaced_slots.clone()));
         self.route(id, &output);
         let summary = output.summary.clone();
+        let displaced = output.displaced_slots.clone();
         self.outcomes.borrow_mut().insert(id, output);
-        self.summaries.borrow_mut().insert(id, summary);
+        self.summaries.borrow_mut().insert(id, summary.clone());
+        // O6: the callee's growth dirties its callers — the
+        // convergence-completeness half of the alias-call
+        // un-blinding. A caller's transfer consumed the callee's
+        // then-current surface (`effects_for` reads summary +
+        // `displaced_slots`); a grown surface without a re-solve
+        // would freeze stale evidence into the caller's states. All
+        // joins are monotone, so the round loop converges (the
+        // measured corpus A/B is byte-identical with the edge in).
+        if let Some((old_s, old_d)) = &prev
+            && (*old_s != summary || *old_d != displaced)
+            && let Some(&(parent, _call)) = self.parent_of.get(&id)
+        {
+            self.dirty.borrow_mut().insert(parent);
+        }
         let solved_with = {
             let pending = self.pending.borrow();
             let p = pending
@@ -714,6 +736,12 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // that lower the statement (each inlined copy consults the
         // same rows; the walk's planner was single-pass the same way).
         let mut derived: BTreeMap<NodeId, Vec<DoExitFree>> = BTreeMap::new();
+        // O6: the derived-only edge lane's eligibility — per statement,
+        // the (site, carrier) rows the two-gate escape-detach evidence
+        // admits (read at the arbitration where the walk planned no
+        // rows; see the gates at the entry build).
+        let mut derived_only_eligible: BTreeMap<NodeId, BTreeSet<(usize, String)>> =
+            BTreeMap::new();
         for (id, output) in outcomes.iter() {
             let Some(arena) = self.arenas.get(id) else {
                 continue;
@@ -812,14 +840,22 @@ impl<'a, 'u> Oracle<'a, 'u> {
                     // rows loses its edge frees — the cross-scope
                     // borrowed-row escape family's conservative leak,
                     // reproduced (the row's death is the pending-death
-                    // seam's there).
+                    // seam's there). O6: the escaped row must still
+                    // RIDE the housing at this edge (its alloc in the
+                    // key's slot tree) — a row the binding's own store
+                    // displaced-with-keep no longer does, and the
+                    // housing free cannot touch it (the pd trio's
+                    // heal; the two-gate lane renders those).
                     let escape_housed = output.store_events.values().any(|event| {
                         event.obj_source.as_ref() == Some(*key)
                             && event
                                 .doomed
                                 .iter()
                                 .chain(event.displaced_allocs.iter())
-                                .any(|a| reach.contains(a))
+                                .any(|a| {
+                                    reach.contains(a)
+                                        && trees.get(*key).is_some_and(|t| t.contains(a))
+                                })
                     });
                     if escape_housed {
                         continue;
@@ -871,6 +907,30 @@ impl<'a, 'u> Oracle<'a, 'u> {
                     if covered {
                         continue;
                     }
+                    // O6: the derived-only edge lane's two gates
+                    // (measured on the pd trio). The lane renders at
+                    // the arbitration only where the walk planned no
+                    // rows AND the escape-detach evidence holds:
+                    // gate 1 — the return's row does not ride the
+                    // housing's swept set (the free cannot touch the
+                    // escaped row); gate 2 — an ungated recorded
+                    // store displaced contents on a slot housed by
+                    // this binding (the walk's absence is the escape
+                    // design: the contents the sweep reaches are
+                    // post-displacement, and the escaped content was
+                    // detached-with-keep at the store).
+                    let gated_set = self.gated.get(id);
+                    let escape_detach = trees
+                        .get(*key)
+                        .is_some_and(|t| t.iter().all(|a| !reach.contains(a)))
+                        && output
+                            .displaced_slots
+                            .iter()
+                            .any(|(a, _)| val.allocs.contains(a))
+                        && output.store_events.iter().any(|(ev_stmt, ev)| {
+                            !gated_set.is_some_and(|g| g.contains(ev_stmt))
+                                && (!ev.displaced_allocs.is_empty() || !ev.doomed.is_empty())
+                        });
                     for a in &val.allocs {
                         if detached_rows.contains(a) {
                             continue;
@@ -949,6 +1009,12 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             keep_lane,
                             key: Some((*key).clone()),
                         });
+                        if escape_detach {
+                            derived_only_eligible
+                                .entry(*stmt)
+                                .or_default()
+                                .insert((a.site_index(), key.name.to_string()));
+                        }
                     }
                 }
                 entries.sort_by_key(|f| (f.site, f.carrier.clone()));
@@ -1000,7 +1066,32 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 legacy.push((true, f));
             }
             let dv = derived.get(&stmt).cloned().unwrap_or_default();
-            if self.edge_rows_match(&legacy, &dv) {
+            if legacy.is_empty() && !dv.is_empty() {
+                // O6: the derived-only edge lane. Where the walk
+                // planned no rows (the escape design: the row's
+                // death rides the pending-death seam), the derived
+                // rows render under the two-gate escape-detach
+                // evidence — the housing free fires where the
+                // escaped content was detached-with-keep (the sweep
+                // reaches only post-displacement contents, and the
+                // return's row does not ride the housing). Rows
+                // without the evidence (the rebind overwrites'
+                // mint-owned frees, the joined-path displacement)
+                // stay unrendered — the mint or the conservative
+                // suppression owns them.
+                let elig = derived_only_eligible
+                    .get(&stmt)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut rows: Vec<DoExitFree> = dv
+                    .into_iter()
+                    .filter(|f| elig.contains(&(f.site, f.carrier.clone())))
+                    .collect();
+                rows.sort_by_key(|f| (f.site, f.carrier.clone()));
+                if !rows.is_empty() {
+                    merged.insert(stmt, rows);
+                }
+            } else if self.edge_rows_match(&legacy, &dv) {
                 let mut rows = dv;
                 rows.sort_by_key(|f| (f.site, f.carrier.clone()));
                 merged.insert(stmt, rows);
@@ -2047,6 +2138,7 @@ impl CalleeOracle for Oracle<'_, '_> {
                 param_effects: Vec::new(),
                 ret: RetEffect::NonTable,
                 ret_allocs: BTreeSet::new(),
+                exit_slots: BTreeMap::new(),
                 upval_displaced: BTreeMap::new(),
             };
         }
@@ -2054,9 +2146,29 @@ impl CalleeOracle for Oracle<'_, '_> {
         let mut ret = RetEffect::NonTable;
         let mut ret_allocs: BTreeSet<AllocId> = BTreeSet::new();
         let mut upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>> = BTreeMap::new();
+        // O6 (the alias-call un-blinding): the Fresh callees' exit
+        // slot contents — the housing gap's heal (see CallEffects).
+        let mut exit_slots: BTreeMap<(AllocId, SlotLane), SlotVal> = BTreeMap::new();
         for callee in children {
             self.seed_callee(callee, args, state);
             let summary = self.ensure_solved(callee);
+            if let RetEffect::Fresh(set) = &summary.ret {
+                let outcomes = self.outcomes.borrow();
+                if let Some(out) = outcomes.get(&callee)
+                    && let Some(exit) = &out.exit_state
+                {
+                    // The callee's EXIT state — the return value's
+                    // slots exist only there (a ctor return evaluates
+                    // during the return's transfer; the Before point
+                    // predates it).
+                    for ((alloc, lane), sv) in &exit.slots {
+                        if set.contains(alloc) {
+                            let slot = exit_slots.entry((*alloc, lane.clone())).or_default();
+                            slot.join(sv);
+                        }
+                    }
+                }
+            }
             let callee_slots = self
                 .outcomes
                 .borrow()
@@ -2157,6 +2269,7 @@ impl CalleeOracle for Oracle<'_, '_> {
             param_effects,
             ret,
             ret_allocs,
+            exit_slots,
             upval_displaced,
         }
     }

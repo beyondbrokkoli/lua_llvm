@@ -226,7 +226,7 @@ impl CellVal {
 }
 
 impl SlotVal {
-    fn join(&mut self, other: &SlotVal) {
+    pub(super) fn join(&mut self, other: &SlotVal) {
         self.allocs.extend(other.allocs.iter().copied());
         self.displaced_by.extend(other.displaced_by.iter().copied());
     }
@@ -418,6 +418,16 @@ pub struct CallEffects {
     pub param_effects: Vec<ParamEffect>,
     pub ret: RetEffect,
     pub ret_allocs: BTreeSet<AllocId>,
+    /// O6 (the alias-call un-blinding): the callee's exit slot
+    /// contents for the rows it returns Fresh — the housing gap's
+    /// heal. The callee's exit slots rode no `RetEffect`, so a
+    /// caller's store through a call-fresh base named the slot while
+    /// its contents stayed invisible (the blind event: displaced=0,
+    /// only `blind_slots` recorded). Fresh rows have no caller-side
+    /// prior contents, so the callee's exit map is the definitive
+    /// one. Alias returns ride the caller's own slots — no
+    /// inheritance there.
+    pub exit_slots: BTreeMap<(AllocId, SlotLane), SlotVal>,
     /// Upvalue cells the callee displaced. The solver applies the
     /// keys it owns itself; the rest ride back to the driver, which
     /// routes them into the creator's next solve.
@@ -1624,6 +1634,18 @@ impl<'a> Solver<'a> {
         state: &mut EnvState,
         acc: &mut Acc,
     ) {
+        // O6 (the alias-call un-blinding): the callee's exit slot
+        // contents for the Fresh rows it returned inherit the
+        // caller's slot map — the housing gap's heal. The rows are
+        // fresh (no caller-side prior contents), so the callee's
+        // exit map is the definitive one; the join is the monotone
+        // vocabulary across re-solves.
+        if matches!(effects.ret, RetEffect::Fresh(_)) {
+            for ((alloc, lane), sv) in &effects.exit_slots {
+                let slot = state.slots.entry((*alloc, lane.clone())).or_default();
+                slot.join(sv);
+            }
+        }
         for (i, effect) in effects.param_effects.iter().enumerate() {
             // O2 (C-6): the callee's displaced slots displace the
             // CALLER's borrowers' housing — record them (the caller's
