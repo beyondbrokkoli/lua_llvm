@@ -29,9 +29,12 @@ mod lattice;
 mod nil;
 mod omni;
 pub mod own;
+// O7c (the location-law amendment): own_build.rs is now three siblings — own_inputs.rs (the seam) + own_build.rs (the driver) + own_derive.rs (the derivations).
 pub mod own_build;
 pub mod own_cfg;
+mod own_derive;
 pub mod own_facts;
+mod own_inputs;
 pub mod own_solve;
 mod pins;
 mod rebind;
