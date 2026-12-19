@@ -251,6 +251,14 @@ struct OwnershipState {
     break_path_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     ret_path_keep_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     rebind_grants: BTreeMap<NodeId, BTreeMap<String, Vec<super::facts::Keep>>>,
+    /// Card P1: the self-returning call rebinds — per statement, the
+    /// rebound names whose RHS is a call returning strictly that
+    /// argument's position back (the row hands itself to the same
+    /// name). The strict faces skip the rebind-death claim and keep
+    /// their sites; the mixed faces ride the lowerer's returned-row
+    /// keep. Read by the solve's assignment transfer and the lowerer's
+    /// rebind-grant emitter.
+    self_rebinds: BTreeMap<NodeId, BTreeSet<String>>,
     stored_ctor_parents: BTreeSet<usize>,
     row_value_stores: BTreeSet<NodeId>,
     move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
@@ -491,6 +499,11 @@ struct Analyzer {
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
+    /// Card P1: the functions carrying at least one table return that
+    /// reaches NO parameter (a fresh ctor or a slot read) — the
+    /// strict-alias detection's negative half: a function here never
+    /// hands its parameter back verbatim.
+    fn_ret_fresh: BTreeSet<NodeId>,
     fn_ret_reach: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reaches: Vec<BTreeSet<usize>>,
     fn_walk: Vec<(NodeId, Vec<String>)>,
@@ -586,6 +599,7 @@ pub fn analyze_with_own(
             break_path_frees: BTreeMap::new(),
             ret_path_keep_frees: BTreeMap::new(),
             rebind_grants: BTreeMap::new(),
+            self_rebinds: BTreeMap::new(),
             stored_ctor_parents: BTreeSet::new(),
             row_value_stores: BTreeSet::new(),
             move_poisons: BTreeMap::new(),
@@ -672,6 +686,7 @@ pub fn analyze_with_own(
         fn_ret_read_impure: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
         fn_ret_params: BTreeMap::new(),
+        fn_ret_fresh: BTreeSet::new(),
         fn_ret_reach: BTreeMap::new(),
         fn_ret_reaches: Vec::new(),
         fn_walk: Vec::new(),
@@ -1205,6 +1220,7 @@ impl Recorded {
             arm_temp_frees: self.own.arm_temp_frees,
             exit_edge_frees: BTreeMap::new(),
             rebind_frees: self.own.rebind_grants,
+            self_rebind_frees: self.own.self_rebinds,
             move_poisons: self.own.move_poisons,
             fast_stores: self.layout.fast_stores,
             reserve_plans: self.layout.reserve_plans,

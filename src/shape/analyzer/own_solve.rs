@@ -464,6 +464,10 @@ pub struct Solver<'a> {
     pub conditional: BTreeSet<NodeId>,
     pub ref_keys: &'a BTreeMap<NodeId, BindingKey>,
     pub bind_keys: &'a BTreeMap<(NodeId, String), BindingKey>,
+    /// Card P1: the self-returning call rebinds (the walk's flag) —
+    /// the strict face's ownership conservation reads this at the
+    /// assignment transfer.
+    pub self_rebinds: &'a BTreeMap<NodeId, BTreeSet<String>>,
     pub sites: &'a BTreeMap<NodeId, usize>,
     pub origins: &'a BTreeMap<NodeId, NodeId>,
     pub ctor_lines: &'a [usize],
@@ -961,10 +965,31 @@ impl<'a> Solver<'a> {
                             self.released.borrow_mut().insert(idx, owner);
                         }
                     }
+                    // Card P1: the strict self-rebind — the callee
+                    // handed this cell's own row back (ret
+                    // alias-of-param i, arg[i] is this name). The call
+                    // moved the cell and the return brought the row
+                    // home: conserve ownership instead of the demoted
+                    // borrow. Only the strict face takes the restore —
+                    // its value face is the demoted `Borrowed(∅)`;
+                    // the mixed face's `MaybeMoved` join already
+                    // carries both arms honestly, and a borrowed
+                    // donor (never flagged — the flag needs a real
+                    // site) keeps the value's own face.
+                    let self_strict = self.self_rebinds.get(id).is_some_and(|s| s.contains(name))
+                        && matches!(&val.own, OwnState::Borrowed(s) if s.is_empty());
+                    let write_own = if self_strict {
+                        match old_val.as_ref().map(|o| &o.own) {
+                            Some(OwnState::Moved) | Some(OwnState::Owned) => OwnState::Owned,
+                            _ => val.own.clone(),
+                        }
+                    } else {
+                        val.own.clone()
+                    };
                     state.cells.insert(
                         cell,
                         CellVal {
-                            own: val.own.clone(),
+                            own: write_own.clone(),
                             allocs: val.allocs.clone(),
                         },
                     );
@@ -972,7 +997,7 @@ impl<'a> Solver<'a> {
                     // classification (A4/H-2).
                     let joined = acc.writes.entry(key.clone()).or_default();
                     joined.join(&CellVal {
-                        own: val.own.clone(),
+                        own: write_own,
                         allocs: val.allocs.clone(),
                     });
                 }

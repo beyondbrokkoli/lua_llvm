@@ -672,7 +672,36 @@ impl Analyzer {
                         .expect("just checked")
                         .shape
                         .clone();
-                    self.rebind_death(rec, name, depth, stmt, &old, &bind.aliases)?;
+                    // Card P1: the self-returning call rebind — the
+                    // RHS hands this very name's row back. STRICT
+                    // face (one ret position, no fresh return):
+                    // nothing dies here — no claim, no grant — and
+                    // the name keeps its prior sites so the scope-exit
+                    // planner frees the row exactly once at exit. MIXED
+                    // face (the fresh twin): the grant stays, and the
+                    // flag alone tells the lowerer to spare the
+                    // returned row in the grant's keeps.
+                    // The face needs the donor to hold a REAL site
+                    // (a ctor or a read-owned row): a ghost-only donor
+                    // (a slot borrower like `r = pass(r)` with r read
+                    // from a[0]) rides the housing's own reclaim and
+                    // must keep the walk-era grant untouched.
+                    let call_self = self.self_returning_call(expr, name)
+                        && old.aliases.iter().any(|s| !is_root(s) && !is_ghost(s));
+                    let call_strict = call_self
+                        && self
+                            .expr_call_fn(expr)
+                            .is_some_and(|fp| !self.fn_ret_fresh.contains(&fp));
+                    if call_self {
+                        self.own
+                            .self_rebinds
+                            .entry(stmt.id())
+                            .or_default()
+                            .insert(name.clone());
+                    }
+                    if !call_strict {
+                        self.rebind_death(rec, name, depth, stmt, &old, &bind.aliases)?;
+                    }
                     self.check_row_ownership(
                         name,
                         depth,
@@ -688,6 +717,14 @@ impl Analyzer {
                     let key_const = self.key_const_of(expr);
                     let slot = self.walk.scopes[depth].get_mut(name).expect("just checked");
                     slot.shape = bind;
+                    // Card P1 (strict): the row is the same one the
+                    // name already held — conserve its prior sites so
+                    // the exit planner owns the row and frees it once.
+                    if call_strict {
+                        for s in old.aliases.iter().copied().filter(|s| !is_root(s)) {
+                            slot.shape.aliases.insert(s);
+                        }
+                    }
                     slot.prov = prov;
                     slot.key_const = key_const;
                     if let Some((fn_ptr, params)) = self.fn_walk.last()
@@ -1332,6 +1369,15 @@ impl Analyzer {
                     let frame = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()));
                     if let Some((fn_ptr, params)) = frame {
                         let reaches = self.return_reaches_param(v, &params);
+                        // Card P1: a table return that reaches NO
+                        // parameter is a fresh row leaving the
+                        // function (a ctor, a slot read, an outer
+                        // value). The strict-alias detection reads
+                        // this as the negative half: a function here
+                        // never hands its parameter back verbatim.
+                        if matches!(ty, Tbl(_) | Pending) && reaches.is_empty() {
+                            self.fn_ret_fresh.insert(fn_ptr);
+                        }
                         if !reaches.is_empty() {
                             self.fn_ret_params
                                 .entry(fn_ptr)

@@ -54,6 +54,10 @@ pub struct OwnInputs<'a> {
     pub step4_deferrals: &'a [super::own_facts::Step4Deferral],
     /// O7: the ghost→site bridge (the owner row's site evidence).
     pub ghost_site: &'a BTreeMap<usize, usize>,
+    /// Card P1: the self-returning call rebinds (per statement, the
+    /// rebound names) — the assignment transfer reads this to conserve
+    /// the strict face's ownership instead of the demoted borrow.
+    pub self_rebinds: &'a BTreeMap<NodeId, BTreeSet<String>>,
 }
 
 impl<'a> OwnInputs<'a> {
@@ -97,6 +101,7 @@ impl<'a> OwnInputs<'a> {
             call_callee,
             step4_deferrals: &a.step4_deferrals,
             ghost_site: &a.lattice.ghost_site,
+            self_rebinds: &a.own.self_rebinds,
         }
     }
 }

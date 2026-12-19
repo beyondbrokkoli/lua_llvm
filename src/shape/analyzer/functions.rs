@@ -419,6 +419,43 @@ impl Analyzer {
         }
     }
 
+    /// Card P1: the call expression's mono callee fn node, when the
+    /// callee is a plain name resolving to exactly one.
+    pub(super) fn expr_call_fn(&self, expr: &Expr) -> Option<NodeId> {
+        match expr {
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Identifier { name, .. } => self.resolve_fn(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Card P1: the self-returning call rebind face — the call
+    /// returns exactly ONE parameter position (its fn's ret-reaches
+    /// set is that single position) and that position's argument is
+    /// the very name being rebound. Whether the face is strict (no
+    /// fresh return) or mixed rides `fn_ret_fresh` at the caller.
+    pub(super) fn self_returning_call(&self, expr: &Expr, name: &str) -> bool {
+        let Some(fn_ptr) = self.expr_call_fn(expr) else {
+            return false;
+        };
+        let Some(ret) = self.fn_ret_params.get(&fn_ptr) else {
+            return false;
+        };
+        if ret.len() != 1 {
+            return false;
+        }
+        let i = *ret.iter().next().expect("the single ret position");
+        match expr {
+            Expr::Call { args, .. } => matches!(
+                args.get(i),
+                Some(Expr::Identifier { name: n, .. }) if n == name
+            ),
+            _ => false,
+        }
+    }
+
     pub(super) fn record_moved_param(&mut self, name: &str) {
         if let Some((fn_ptr, params)) = self.fn_walk.last()
             && params.iter().any(|p| p == name)

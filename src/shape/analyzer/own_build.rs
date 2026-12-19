@@ -232,6 +232,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
             conditional: prep.conditional.clone(),
             ref_keys: self.inputs.ref_keys,
             bind_keys: self.inputs.bind_keys,
+            self_rebinds: self.inputs.self_rebinds,
             sites: self.inputs.sites,
             origins: self.inputs.origins,
             ctor_lines: self.inputs.ctor_lines,

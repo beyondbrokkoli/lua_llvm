@@ -265,6 +265,12 @@ pub struct ShapeFacts {
     /// this one map at the Return/Break edges.
     pub exit_edge_frees: BTreeMap<NodeId, Vec<DoExitFree>>,
     pub rebind_frees: BTreeMap<NodeId, BTreeMap<String, Vec<Keep>>>,
+    /// Card P1: the self-returning call rebinds — per statement, the
+    /// rebound names whose RHS is a call handing that name's own row
+    /// back (strictly param i, arg[i] the name). The lowerer spares
+    /// the returned row in these grants' keep lists; not rendered in
+    /// any dump section.
+    pub self_rebind_frees: BTreeMap<NodeId, BTreeSet<String>>,
     pub join_tags: BTreeMap<NodeId, bool>,
     pub store_ghost_keeps: BTreeMap<NodeId, Vec<usize>>,
     pub ctor_ghost_keeps: BTreeMap<NodeId, Vec<(usize, usize)>>,

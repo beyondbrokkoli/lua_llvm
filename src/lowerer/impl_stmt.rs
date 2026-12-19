@@ -260,6 +260,19 @@ impl<'a> IrLowerer<'a> {
                         if self.is_suppressed_rebind(stmt.id(), n) {
                             continue;
                         }
+                        // Card P1: the self-returning call rebind —
+                        // the RHS may BE the displaced row itself (a
+                        // call returning its parameter hands the row
+                        // back to the same name). The returned
+                        // register rides the keep list: the runtime's
+                        // root self-spare no-ops the free when the
+                        // pointers meet, and a fresh-return arm keeps
+                        // its exact displaced-row free.
+                        let self_face = self
+                            .shape
+                            .self_rebind_frees
+                            .get(&stmt.id())
+                            .is_some_and(|s| s.contains(n));
                         let displaced = self.peek_var(n)?;
                         if displaced.cell.is_some() {
                             if !matches!(displaced.ty, Ty::Tbl(_)) {
@@ -271,7 +284,10 @@ impl<'a> IrLowerer<'a> {
                                 continue;
                             }
                             let row = self.unbox_cell_row(ptr_of(displaced.reg)?, &displaced.ty)?;
-                            let keep_regs = self.resolve_keeps(keeps)?;
+                            let mut keep_regs = self.resolve_keeps(keeps)?;
+                            if self_face {
+                                keep_regs.push(ptr_of(actual_reg)?);
+                            }
                             if keep_regs.iter().any(|k| k.id == row.id) {
                                 continue;
                             }
@@ -283,7 +299,10 @@ impl<'a> IrLowerer<'a> {
                             continue;
                         }
                         let table = ptr_of(displaced.reg)?;
-                        let keep_regs = self.resolve_keeps(keeps)?;
+                        let mut keep_regs = self.resolve_keeps(keeps)?;
+                        if self_face {
+                            keep_regs.push(ptr_of(actual_reg)?);
+                        }
                         if keep_regs.iter().any(|k| k.id == table.id) {
                             continue;
                         }
