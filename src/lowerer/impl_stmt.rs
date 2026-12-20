@@ -447,7 +447,7 @@ impl<'a> IrLowerer<'a> {
                     let housed: Vec<(usize, String, u64)> = self
                         .keep_deaths
                         .iter()
-                        .filter(|(_, r)| r.id == row.id)
+                        .filter(|(_, death)| death.reg.id == row.id)
                         .map(|(k, _)| k.clone())
                         .collect();
                     for key in housed {
@@ -1104,7 +1104,44 @@ impl<'a> IrLowerer<'a> {
                     crate::ir::AnyReg::Ptr(r) => Some(*r),
                     _ => None,
                 };
+                // Card P2c: is the returned row ORPHANED at this edge —
+                // kept only by the return's own escape keep, with no
+                // facts-known co-owner keep on any edge row? The
+                // rematched store-displace-keep death then owes the row
+                // its single free with no other claimant left (the
+                // compile-accepted language refuses a surviving second
+                // housing: storing a foreign row into a local table is
+                // the release-with-housing refusal, and moving a
+                // borrower into an outer slot is the move refusal), so
+                // the deferred statement-end free may be unconditional.
+                // A co-housed row renders a facts keep on some edge row
+                // and stays on the conditional detached free. The plain
+                // lane's facts keeps are scanned here; the keep lane's
+                // are detected at its emission below.
+                let mut escape_facts_kept = false;
+                if let Some(e) = escape {
+                    for f in frees.iter() {
+                        if f.detached {
+                            continue;
+                        }
+                        let facts_keeps = self.resolve_keeps(&f.keeps)?;
+                        if facts_keeps.iter().any(|k| k.id == e.id) {
+                            escape_facts_kept = true;
+                        }
+                    }
+                }
                 if !keep_frees.is_empty() {
+                    // Card P2e: the keep lane needs the captured
+                    // carriers' content-row keeps too — a dying housing
+                    // riding the keep lane sweeps its tree exactly like
+                    // a plain-lane one, and the returned register alone
+                    // (the closure env) does not name the captured rows.
+                    let escape_keeps: Vec<Reg<Ptr>> =
+                        if escape_return && keep_frees.iter().any(|f| !f.detached) {
+                            self.closure_escape_keeps()
+                        } else {
+                            Vec::new()
+                        };
                     for f in &keep_frees {
                         // O7: the by_site rows (the derived keep-temps
                         // bases) resolve through the site registers —
@@ -1134,10 +1171,19 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::table_free_detached(table));
                             continue;
                         }
+                        let facts_keeps = self.resolve_keeps(&f.keeps)?;
+                        if let Some(e) = escape
+                            && facts_keeps.iter().any(|k| k.id == e.id)
+                        {
+                            escape_facts_kept = true;
+                        }
                         let mut keeps: Vec<Reg<Ptr>> = escape.iter().copied().collect();
-                        keeps.extend(self.resolve_keeps(&f.keeps)?);
-                        keeps.sort_unstable_by_key(|k| k.id);
-                        keeps.dedup_by_key(|k| k.id);
+                        keeps.extend(facts_keeps);
+                        if !escape_keeps.is_empty() {
+                            keeps.extend(escape_keeps.iter().copied());
+                            keeps.sort_unstable_by_key(|k| k.id);
+                            keeps.dedup_by_key(|k| k.id);
+                        }
                         if keeps.iter().any(|k| k.id == table.id) {
                             continue;
                         }
@@ -1188,8 +1234,53 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
                 let rematched = self.emit_keep_deaths_from(crossed_base, &cov, escape);
+                // Card P2c: the rematched entries carry their verdict's
+                // orphan flag plus the displaced rows' origin sites. The
+                // upgrade fires only when every origin site sits inside
+                // a dying housing's cell tree on THIS edge (the store
+                // the taken arm owns may not execute on the untaken
+                // path — the origin's presence in the dying sweep is
+                // what makes the orphan claim runtime-true), and no
+                // edge row's facts keeps name the escape register (a
+                // facts-known co-owner overrides back to the
+                // conditional detached free).
+                let edge_sites: BTreeSet<usize> = keep_frees
+                    .iter()
+                    .chain(frees.iter())
+                    .filter(|f| !f.detached)
+                    .map(|f| f.site)
+                    .collect();
+                let in_dying_sweep = |origin: &usize| -> bool {
+                    let mut stack: Vec<usize> = edge_sites.iter().copied().collect();
+                    let mut seen: BTreeSet<usize> = edge_sites.clone();
+                    while let Some(site) = stack.pop() {
+                        if site == *origin {
+                            return true;
+                        }
+                        for child in self.shape.cell_children.get(&site).into_iter().flatten() {
+                            if seen.insert(*child) {
+                                stack.push(*child);
+                            }
+                        }
+                    }
+                    false
+                };
+                let tagged: Vec<CarriedDeath> = rematched
+                    .into_iter()
+                    .map(|(k, r, orphaned, allocs)| {
+                        (
+                            k,
+                            r,
+                            orphaned
+                                && !allocs.is_empty()
+                                && allocs.iter().all(|a| in_dying_sweep(&a.site_index()))
+                                && !escape_facts_kept,
+                            allocs,
+                        )
+                    })
+                    .collect();
                 if let Some(frame) = self.fn_frames.last_mut() {
-                    frame.return_deaths.extend(rematched);
+                    frame.return_deaths.extend(tagged);
                 }
                 self.terminate(Terminator::Jump(exit));
                 self.current_block = self.new_block();

@@ -488,16 +488,38 @@ impl CalleeOracle for Oracle<'_, '_> {
     /// The call's joined effects over its callee instances: seed each
     /// callee's entry, solve it demand-driven, join its summary.
     fn effects_for(&self, call_id: NodeId, args: &[ExprVal], state: &EnvState) -> CallEffects {
+        // Card P2e: the children map records each expanded call under
+        // the OUTERMOST expansion frame of its episode — the checker's
+        // `instance_stack.first()` (expand_call's registration), which
+        // the lowerer's record view (impl_expr's `instance_chain
+        // .first()`) reads the same way. This solve's body's call sites
+        // therefore live under this instance's TOPMOST expansion
+        // ancestor (the chain walk stops at the ROOT boundary), not
+        // under the solving instance itself: a nested solve's calls
+        // belong to its outermost expansion ancestor, and reading the
+        // direct parent here found no children for a doubly-nested
+        // expansion's inner calls (`RetEffect::NonTable`, empty allocs —
+        // the slot evidence never landed and the store's displace-keep
+        // went unplanned; the pinned `own_p2e_nested_return_*` faces'
+        // UAF). The walk (not the solving stack) is the reliable mirror:
+        // the round loop re-solves each instance on a fresh stack.
         let caller = self
             .solving
             .borrow()
             .last()
             .copied()
             .unwrap_or(InstanceId::ROOT);
+        let mut owner = caller;
+        while let Some(&(parent, _)) = self.parent_of.get(&owner) {
+            if parent == InstanceId::ROOT {
+                break;
+            }
+            owner = parent;
+        }
         let children: Vec<InstanceId> = self
             .inputs
             .instances
-            .get(&caller)
+            .get(&owner)
             .and_then(|info| info.children.get(&call_id))
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default();

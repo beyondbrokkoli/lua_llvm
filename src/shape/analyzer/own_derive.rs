@@ -61,7 +61,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 if event.dyn_lane && event.param_routed {
                     continue;
                 }
-                let mut keeps: BTreeMap<BindingKey, KeepShape> = BTreeMap::new();
+                let mut keeps: BTreeMap<BindingKey, KeepVerdict> = BTreeMap::new();
                 let mut doomed = event.doomed.clone();
                 let mut blind = event.blind_slots.clone();
                 // --- the in-instance borrowers ---
@@ -106,7 +106,25 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             {
                                 continue;
                             }
-                            keeps.insert(key.clone(), self.keep_shape(*id, key));
+                            let displaced_allocs: BTreeSet<AllocId> = val
+                                .allocs
+                                .iter()
+                                .filter(|a| event.displaced_allocs.contains(a))
+                                .copied()
+                                .collect();
+                            keeps.insert(
+                                key.clone(),
+                                KeepVerdict {
+                                    shape: self.keep_shape(*id, key),
+                                    orphaned: !val.allocs.is_empty()
+                                        && val
+                                            .allocs
+                                            .iter()
+                                            .all(|a| event.displaced_allocs.contains(a)),
+                                    displaced_allocs,
+                                    key: key.clone(),
+                                },
+                            );
                         }
                     }
                 }
@@ -144,16 +162,25 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             if !self.borrows_doomed(val, &doomed, &blind) {
                                 continue;
                             }
-                            keeps.insert(key.clone(), self.keep_shape(parent, key));
+                            keeps.insert(
+                                key.clone(),
+                                KeepVerdict {
+                                    shape: self.keep_shape(parent, key),
+                                    // An ancestor-chain borrower's rows
+                                    // ride the caller's slots — the
+                                    // orphan upgrade stays a
+                                    // this-instance, this-store verdict.
+                                    orphaned: false,
+                                    displaced_allocs: BTreeSet::new(),
+                                    key: key.clone(),
+                                },
+                            );
                         }
                     }
                     anc = parent;
                 }
                 if !keeps.is_empty() {
-                    let verdicts = keeps
-                        .into_iter()
-                        .map(|(key, shape)| KeepVerdict { key, shape })
-                        .collect();
+                    let verdicts: Vec<KeepVerdict> = keeps.into_values().collect();
                     facts
                         .displace_keeps
                         .entry(*id)

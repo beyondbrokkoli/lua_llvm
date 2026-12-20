@@ -276,16 +276,20 @@ impl<'a> IrLowerer<'a> {
                 // end, which drops the ones a planned free covers and
                 // emits the rest.
                 let result_id = result.id();
-                for ((depth, name, generation), _) in &frame.return_deaths {
-                    self.keep_deaths
-                        .insert((*depth, name.clone(), *generation), Reg::new(result_id));
+                for ((depth, name, generation), _, orphaned, allocs) in &frame.return_deaths {
+                    self.keep_deaths.insert(
+                        (*depth, name.clone(), *generation),
+                        PendingDeath {
+                            reg: Reg::new(result_id),
+                            orphaned: *orphaned,
+                            displaced_allocs: allocs.clone(),
+                        },
+                    );
                 }
-                self.pending_return_deaths.extend(
-                    frame
-                        .return_deaths
-                        .iter()
-                        .map(|(k, _)| (k.clone(), result_id)),
-                );
+                self.pending_return_deaths
+                    .extend(frame.return_deaths.iter().map(|(k, _, orphaned, allocs)| {
+                        (k.clone(), result_id, *orphaned, allocs.clone())
+                    }));
                 self.instance_chain.pop();
                 Ok(TypedReg {
                     reg: result,
@@ -429,6 +433,30 @@ impl<'a> IrLowerer<'a> {
                         CtorKey::Expr(ke) => {
                             let key = self.lower_index_key(ke)?;
                             self.table_set(tbl, key, v_reg, &elem)?;
+                        }
+                    }
+                    // O3.5 Fix #2b's ctor face: a row-valued element
+                    // store took ownership — the table literal is now
+                    // the stored row's sole owning parent (its teardown
+                    // frees the row regardless of the detached flag), so
+                    // every pending death riding the stored row's
+                    // register drops here (a fired death would free the
+                    // re-housed row under its new housing — the same
+                    // housing-claim rule the IndexAssign store lanes
+                    // apply). Row-valued stores only — the guard is the
+                    // value register's own kind (an Any-elem ctor packs
+                    // the value first, so handle-faced stores skip).
+                    if matches!(elem, Ty::Tbl(_))
+                        && let AnyReg::Ptr(row) = v_reg
+                    {
+                        let housed: Vec<(usize, String, u64)> = self
+                            .keep_deaths
+                            .iter()
+                            .filter(|(_, death)| death.reg.id == row.id)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for key in housed {
+                            self.keep_deaths.remove(&key);
                         }
                     }
                 }

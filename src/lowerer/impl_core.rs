@@ -369,7 +369,12 @@ impl<'a> IrLowerer<'a> {
             );
             match &verdict.shape {
                 KeepShape::Name(_) => {
-                    self.register_keep_death(&verdict.key, reg);
+                    self.register_keep_death(
+                        &verdict.key,
+                        reg,
+                        verdict.orphaned,
+                        verdict.displaced_allocs.clone(),
+                    );
                 }
                 KeepShape::Slot => {
                     if !local.cell_owns {
@@ -380,6 +385,8 @@ impl<'a> IrLowerer<'a> {
                                 generation: local.binding_gen,
                             },
                             reg,
+                            false,
+                            BTreeSet::new(),
                         );
                     }
                 }
@@ -400,12 +407,24 @@ impl<'a> IrLowerer<'a> {
     /// decides at each hook (Fix #1), so a carrier the legacy frees at
     /// ONE exit no longer silences a death owed at every other (the
     /// measured P3_shadow and A7b faces).
-    fn register_keep_death(&mut self, key: &BindingKey, reg: Reg<Ptr>) {
+    fn register_keep_death(
+        &mut self,
+        key: &BindingKey,
+        reg: Reg<Ptr>,
+        orphaned: bool,
+        displaced_allocs: BTreeSet<AllocId>,
+    ) {
         if key.name.as_ref().starts_with("tuple$") {
             return;
         }
-        self.keep_deaths
-            .insert((key.depth, key.name.to_string(), key.generation), reg);
+        self.keep_deaths.insert(
+            (key.depth, key.name.to_string(), key.generation),
+            PendingDeath {
+                reg,
+                orphaned,
+                displaced_allocs,
+            },
+        );
     }
 
     /// O3.5 Fix #1: does THIS exit-free entry free its carrier's row
@@ -534,22 +553,26 @@ impl<'a> IrLowerer<'a> {
         base: usize,
         covered: &BTreeSet<String>,
         escape: Option<Reg<Ptr>>,
-    ) -> Vec<((usize, String, u64), RegId)> {
+    ) -> Vec<CarriedDeath> {
         let keys: Vec<(usize, String, u64)> = self
             .keep_deaths
             .range((base, String::new(), 0)..)
             .map(|(k, _)| k.clone())
             .collect();
-        let mut rematched = Vec::new();
+        let mut rematched: Vec<CarriedDeath> = Vec::new();
         for key in keys {
             if let Some(escape) = escape
                 && self
                     .keep_deaths
                     .get(&key)
-                    .is_some_and(|r| r.id == escape.id)
+                    .is_some_and(|death| death.reg.id == escape.id)
             {
+                let (orphaned, displaced_allocs) = match self.keep_deaths.get(&key) {
+                    Some(death) => (death.orphaned, death.displaced_allocs.clone()),
+                    None => (false, BTreeSet::new()),
+                };
                 self.keep_deaths.remove(&key);
-                rematched.push((key, escape.id));
+                rematched.push((key, escape.id, orphaned, displaced_allocs));
                 continue;
             }
             self.emit_keep_death_at_exit(key, covered, false);
@@ -576,13 +599,32 @@ impl<'a> IrLowerer<'a> {
         }
         let pending = std::mem::take(&mut self.pending_return_deaths);
         let planned = self.stmt_result_frees(stmt)?;
-        for (key, reg) in pending {
-            if !self.keep_deaths.get(&key).is_some_and(|r| r.id == reg) {
+        let mut freed: BTreeSet<RegId> = BTreeSet::new();
+        for (key, reg, orphaned, _allocs) in pending {
+            if !self
+                .keep_deaths
+                .get(&key)
+                .is_some_and(|death| death.reg.id == reg)
+            {
                 continue;
             }
             self.keep_deaths.remove(&key);
-            if !planned.contains(&reg) {
-                self.emit(bridges::table_free_detached(Reg::new(reg)));
+            if !planned.contains(&reg) && freed.insert(reg) {
+                // Card P2c: an ORPHANED row (the store displaced every
+                // row its borrower held — the row left its housing with
+                // this store, and the compile-accepted language refuses
+                // a surviving second housing) owes its single free here
+                // with no other claimant left; the unconditional free
+                // is exact. A co-housed row (a borrower still holding a
+                // row the store did not displace — the flow-joined
+                // mixed-housing faces) stays on the conditional
+                // detached free (the runtime skips a row whose housing
+                // never released it — the shared-housing soundness).
+                if orphaned {
+                    self.emit(bridges::table_free(Reg::new(reg)));
+                } else {
+                    self.emit(bridges::table_free_detached(Reg::new(reg)));
+                }
             }
         }
         Ok(())
@@ -617,10 +659,13 @@ impl<'a> IrLowerer<'a> {
     /// Emits one pending death: `alm_tbl_free_detached` — the runtime
     /// frees a detached row exactly once and silently skips a row whose
     /// housing never released it (a keep whose store displaced a
-    /// different occupant than the model feared).
+    /// different occupant than the model feared). The edge-scope
+    /// emissions keep the conditional form — the unconditional upgrade
+    /// is the rematched death's alone (the caller's statement end,
+    /// after the last read).
     fn emit_keep_death(&mut self, key: &(usize, String, u64)) {
-        if let Some(reg) = self.keep_deaths.remove(key) {
-            self.emit(bridges::table_free_detached(reg));
+        if let Some(death) = self.keep_deaths.remove(key) {
+            self.emit(bridges::table_free_detached(death.reg));
         }
     }
 
@@ -771,6 +816,35 @@ impl<'a> IrLowerer<'a> {
         ptr_of(v)
     }
 
+    /// Card P2e: the captured carriers' content rows at a
+    /// Closure-typed return — the keeps a dying housing's sweep needs
+    /// so it cannot free a row the returned closure still reads (the
+    /// pinned `own_p2e_slot_box_escape_no_overwrite*` faces and the
+    /// conditional-overwrite/mixed-capture witnesses). The keep holds
+    /// the ROW pointer (the cell's content, `table-get cell[0]`), never
+    /// the box pointer. Emits the unbox reads — call only when a
+    /// non-detached free row actually survives (a coverage-skipped row
+    /// must not mint dead reads; the frozen IR goldens stay put).
+    pub(super) fn closure_escape_keeps(&mut self) -> Vec<Reg<Ptr>> {
+        let names: Vec<String> = self.captured.iter().map(|(_, n)| n.clone()).collect();
+        let mut keeps: BTreeMap<RegId, Reg<Ptr>> = BTreeMap::new();
+        for name in &names {
+            let Ok(carrier) = self.peek_var(name) else {
+                continue;
+            };
+            if !matches!(carrier.ty, Ty::Tbl(_)) {
+                continue;
+            }
+            let Some(boxed) = carrier.cell else {
+                continue;
+            };
+            if let Ok(row) = self.unbox_cell_row(boxed, &carrier.ty) {
+                keeps.insert(row.id, row);
+            }
+        }
+        keeps.into_values().collect()
+    }
+
     pub(super) fn emit_frees(
         &mut self,
         frees: &[DoExitFree],
@@ -819,6 +893,38 @@ impl<'a> IrLowerer<'a> {
                 plain.push(table);
             } else {
                 kept.push((table, self.resolve_keeps(&f.keeps)?));
+            }
+        }
+
+        // Card P2e: a Closure-typed return carries its captured
+        // carriers' rows out of every dying housing this edge sweeps —
+        // a dying local's non-detached free must KEEP them (the
+        // no-overwrite escape face: the row still sits in the housing's
+        // slot, and the plain sweep would free it under the closure —
+        // the pinned `own_p2e_slot_box_escape_no_overwrite*` faces).
+        // The keep holds the ROW pointer (the cell's content,
+        // `table-get cell[0]`), never the box pointer. A keep that
+        // names the freed row itself rides the existing self-keep skip
+        // (the free is dropped; the captured housing leaks, never
+        // UAFs). The rows only ever gain keeps here — no free is added,
+        // so a face the sweep could legitimately free keeps freeing.
+        // Computed only when a non-detached row actually survives to
+        // this point (a coverage-skipped row must not mint dead
+        // unbox reads — the frozen IR goldens stay put).
+        let escape_keeps: Vec<Reg<Ptr>> =
+            if escape_return && (!plain.is_empty() || !kept.is_empty()) {
+                self.closure_escape_keeps()
+            } else {
+                Vec::new()
+            };
+        if !escape_keeps.is_empty() {
+            for (_, keeps) in kept.iter_mut() {
+                keeps.extend(escape_keeps.iter().copied());
+                keeps.sort_unstable_by_key(|k| k.id);
+                keeps.dedup_by_key(|k| k.id);
+            }
+            for table in plain.drain(..) {
+                kept.push((table, escape_keeps.clone()));
             }
         }
 
@@ -1083,17 +1189,21 @@ impl<'a> IrLowerer<'a> {
         // register to `x`; `local y = r` binds r's own register to y)
         // inherits its pending death too — the row's single free
         // follows the row, not the binding that held it at the store.
-        let inherited: Vec<(usize, String, u64)> = self
+        let inherited: Vec<InheritedDeath> = self
             .keep_deaths
             .iter()
-            .filter(|(_, reg)| reg.id == bind_reg.id())
-            .map(|(k, _)| k.clone())
+            .filter(|(_, death)| death.reg.id == bind_reg.id())
+            .map(|(k, death)| (k.clone(), death.orphaned, death.displaced_allocs.clone()))
             .collect();
-        for old in inherited {
+        for (old, orphaned, displaced_allocs) in inherited {
             self.keep_deaths.remove(&old);
             self.keep_deaths.insert(
                 (decl_depth, name.clone(), binding_gen),
-                Reg::new(bind_reg.id()),
+                PendingDeath {
+                    reg: Reg::new(bind_reg.id()),
+                    orphaned,
+                    displaced_allocs,
+                },
             );
         }
         self.scopes.last_mut().unwrap().insert(
@@ -1233,21 +1343,38 @@ impl<'a> IrLowerer<'a> {
                 _ => break,
             }
         }
-        let inherited: Vec<(usize, String, u64)> = self
+        let inherited: Vec<InheritedDeath> = self
             .keep_deaths
             .iter()
-            .filter(|(_, r)| chain.contains(&r.id))
-            .map(|(k, _)| k.clone())
+            .filter(|(_, death)| chain.contains(&death.reg.id))
+            .map(|(k, death)| (k.clone(), death.orphaned, death.displaced_allocs.clone()))
             .collect();
         if !inherited.is_empty() {
             let local = self.scopes[depth]
                 .get(name)
                 .expect("the updated binding is at the resolved depth");
-            for old in inherited {
-                self.keep_deaths.remove(&old);
+            // Conservative carry: the re-keyed death is orphaned only
+            // when EVERY inherited entry was orphaned with non-empty
+            // displaced evidence (any co-owner evidence, or a wiped
+            // vacuous set, stays with the conditional detached free),
+            // and the displaced allocs union — the return-edge
+            // dying-sweep test needs the full origin set.
+            let orphaned = inherited
+                .iter()
+                .all(|(_, orphaned, allocs)| *orphaned && !allocs.is_empty());
+            let mut displaced_allocs: BTreeSet<AllocId> = BTreeSet::new();
+            for (_, _, allocs) in &inherited {
+                displaced_allocs.extend(allocs.iter().copied());
+            }
+            for (old, _, _) in &inherited {
+                self.keep_deaths.remove(old);
                 self.keep_deaths.insert(
                     (local.decl_depth, name.to_string(), local.binding_gen),
-                    Reg::new(incoming),
+                    PendingDeath {
+                        reg: Reg::new(incoming),
+                        orphaned,
+                        displaced_allocs: displaced_allocs.clone(),
+                    },
                 );
             }
         }

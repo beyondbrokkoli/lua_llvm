@@ -11,7 +11,7 @@ use crate::ir::{
     Reg, RegId, RegKind, SourceLoc, TableKey, Terminator, TypedReg, repr_of,
 };
 use crate::shape::BindingKey;
-use crate::shape::own::{ArmTag, PointKey};
+use crate::shape::own::{AllocId, ArmTag, PointKey};
 use crate::shape::own_facts::{CellClass, KeepShape, KeepVerdict, OwnFacts};
 use crate::shape::{
     ArmFreeEntry, BuiltinVerb, DoExitFree, FfiMint, FfiVerb, InstanceId, Keep, KeyLane,
@@ -95,10 +95,42 @@ struct BreakCtx {
 /// One inlined call's frame: the body scopes' raw base, the body's
 /// declaring walk depth, and the deaths the return edges rematched onto
 /// the returned register (Fix #2a).
+/// One pending keep-death (the `keep_deaths` map's value): the kept
+/// row's register, the Card P2c orphan verdict (the borrower held ONLY
+/// rows this store displaced), and those rows' allocs — the return-edge
+/// dying-housing test (the origin must sit inside a dying housing's
+/// cell tree on the edge that rematched the death) converts them
+/// through `site_index()` there.
+#[derive(Clone)]
+struct PendingDeath {
+    reg: Reg<Ptr>,
+    orphaned: bool,
+    displaced_allocs: BTreeSet<AllocId>,
+}
+
+/// A keep-death riding the rematch chain: (original key, the riding
+/// register, the Card P2c orphan verdict, the displaced allocs). The
+/// same shape serves the frame's `return_deaths`, the pending
+/// statement-end queue, and the edge's rematch hand-off.
+type CarriedDeath = ((usize, String, u64), RegId, bool, BTreeSet<AllocId>);
+
+/// One inherited keep-death at a re-key: (original key, the orphan
+/// verdict, the displaced allocs).
+type InheritedDeath = ((usize, String, u64), bool, BTreeSet<AllocId>);
+
 struct FnFrame {
     base: usize,
     walk_depth: usize,
-    return_deaths: Vec<((usize, String, u64), RegId)>,
+    /// Card P2c: each rematched death carries the edge's `orphaned`
+    /// verdict — the returned row was kept at the return edge ONLY by
+    /// the return's escape keep (no facts-known co-owner keep on any
+    /// edge row), so its single free is safe to emit unconditionally
+    /// after the caller's last read. A co-housed row (a surviving
+    /// outer/param housing) renders a facts keep and stays on the
+    /// conditional detached free. The displaced allocs ride through for
+    /// the chained faces (`return h()`): the next return edge re-runs
+    /// the dying-sweep test on them.
+    return_deaths: Vec<CarriedDeath>,
     /// Card P2a: the frame returned a Closure-typed value — the
     /// captured carriers' rows escape with it, so the frame's DETACHED
     /// faces (the walk-planned entries the fn exit emits, and the
@@ -169,11 +201,13 @@ pub struct IrLowerer<'a> {
     /// O3.5: the `death_planned` name-skip retired — the exact
     /// per-exit-site coverage dedup (Fix #1) decides at each hook, so a
     /// shadowing name no longer silences a death that is owed.
-    keep_deaths: BTreeMap<(usize, String, u64), Reg<Ptr>>,
+    keep_deaths: BTreeMap<(usize, String, u64), PendingDeath>,
     /// O3.5 Fix #2a: the rematched deaths awaiting their statement's
-    /// end — (original key, result register); the resolution drops the
-    /// covered and emits the rest (a binding consumer re-keys first).
-    pending_return_deaths: Vec<((usize, String, u64), RegId)>,
+    /// end — (original key, result register, the edge's `orphaned`
+    /// verdict, the displaced allocs — see `FnFrame::return_deaths`);
+    /// the resolution drops the covered and emits the rest (a binding
+    /// consumer re-keys first).
+    pending_return_deaths: Vec<CarriedDeath>,
     cur_stmt: Option<NodeId>,
 }
 

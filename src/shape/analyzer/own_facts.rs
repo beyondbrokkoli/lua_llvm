@@ -111,6 +111,22 @@ pub struct KeepVerdict {
     /// so a callee's shadowing local cannot grab the wrong register.
     pub key: BindingKey,
     pub shape: KeepShape,
+    /// Card P2c: the borrower held ONLY rows this store displaced —
+    /// the kept row left its housing with this store, so (the
+    /// compile-accepted language refusing a surviving second housing)
+    /// the returning channel is its last claimant and its single free
+    /// may ride the rematched death unconditionally. A borrower still
+    /// holding a row the store did not displace keeps a living co-owner
+    /// somewhere (the flow-joined mixed-housing faces) and stays on the
+    /// conditional detached free.
+    pub orphaned: bool,
+    /// Card P2c: the allocs of those displaced rows — the lowerer's
+    /// return-edge test (the row's origin must sit inside a dying
+    /// housing's cell tree on THIS edge) converts them through
+    /// `site_index()` there; a store the taken arm owns may not execute
+    /// on the untaken path, so the origin's presence in a dying
+    /// housing's sweep is what makes the orphan claim runtime-true.
+    pub displaced_allocs: BTreeSet<AllocId>,
 }
 
 /// The builder's typed verdict transport.
