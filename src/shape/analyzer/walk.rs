@@ -268,12 +268,23 @@ impl Analyzer {
                             .map(|b| b.shape.clone())
                     })
                     .collect();
-                for (name, expr) in names.iter().zip(exprs.iter()) {
-                    let ptr = if let Expr::Function { .. } = expr {
-                        Some(expr.id())
-                    } else {
-                        None
-                    };
+                // Card P2b: an identifier copy of a fn binding hands the
+                // copy the source's fn node — `resolve_fn` on the alias
+                // then reaches the callee's ret-shape splice (infer.rs),
+                // and the scope-exit planners see the returned row's
+                // site (the alias-call leak faces). All pointers resolve
+                // from the PRE-DECL scope (Lua's simultaneous RHS), so
+                // `local mk = mk` reads the outer fn and `local a, b =
+                // f(), b` reads the old b.
+                let ptrs: Vec<Option<NodeId>> = exprs
+                    .iter()
+                    .map(|expr| match expr {
+                        Expr::Function { .. } => Some(expr.id()),
+                        Expr::Identifier { name: src, .. } => self.resolve_fn(src),
+                        _ => None,
+                    })
+                    .collect();
+                for ((name, expr), ptr) in names.iter().zip(exprs.iter()).zip(ptrs) {
                     let binding_gen = self
                         .walk
                         .scopes
@@ -288,11 +299,18 @@ impl Analyzer {
                         .last_mut()
                         .unwrap()
                         .insert(name.clone(), bind);
+                    // omni keeps the literal face (None for copies) —
+                    // only the binding's fn_ptr propagates.
+                    let omni_ptr = if let Expr::Function { .. } = expr {
+                        ptr
+                    } else {
+                        None
+                    };
                     omni::fn_face_write(
                         name,
                         self.walk.scopes.len() - 1,
                         self.walk.scopes.len() - 1,
-                        ptr,
+                        omni_ptr,
                         "decl-pre-bind",
                     );
                 }
