@@ -419,6 +419,34 @@ impl Analyzer {
         }
     }
 
+    /// Card P1b: the MULTI-param mixed self-rebind face — the call's
+    /// ret-reaches set spans MORE than one parameter position and at
+    /// least one returned position's argument is the very name being
+    /// rebound. The ownership is mixed (the name's row or another
+    /// parameter's, per arm) and no single static free covers both
+    /// faces: the caller refuses (the runtime face was the
+    /// presence-test UAF on the self arm).
+    pub(super) fn multi_param_self_returning_call(&self, expr: &Expr, name: &str) -> bool {
+        let Some(fn_ptr) = self.expr_call_fn(expr) else {
+            return false;
+        };
+        let Some(ret) = self.fn_ret_params.get(&fn_ptr) else {
+            return false;
+        };
+        if ret.len() <= 1 {
+            return false;
+        }
+        match expr {
+            Expr::Call { args, .. } => ret.iter().any(|i| {
+                matches!(
+                    args.get(*i),
+                    Some(Expr::Identifier { name: n, .. }) if n == name
+                )
+            }),
+            _ => false,
+        }
+    }
+
     /// Card P1: the call expression's mono callee fn node, when the
     /// callee is a plain name resolving to exactly one.
     pub(super) fn expr_call_fn(&self, expr: &Expr) -> Option<NodeId> {

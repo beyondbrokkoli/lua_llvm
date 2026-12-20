@@ -690,6 +690,25 @@ impl Analyzer {
                         .expect("just checked")
                         .shape
                         .clone();
+                    // Card P1b: the MULTI-param mixed self-rebind —
+                    // the call may return this name's row OR another
+                    // parameter's, so the rebind's ownership is mixed
+                    // and no single static free covers both faces.
+                    // Refuse cleanly (the runtime face was the
+                    // presence-test UAF on the self arm); a ghost-only
+                    // donor never enters here (the housing's reclaim
+                    // owns it), and single-position faces stay with
+                    // Card P1.
+                    if self.multi_param_self_returning_call(expr, name)
+                        && old.aliases.iter().any(|s| !is_root(s) && !is_ghost(s))
+                    {
+                        return Err(ShapeError(Diagnostic::lifetime(format!(
+                            "'{name}' is rebound to a call that may return \
+                             '{name}' or another parameter — the mixed \
+                             ownership cannot be statically freed; bind \
+                             the result to a fresh local instead"
+                        ))));
+                    }
                     // Card P1: the self-returning call rebind — the
                     // RHS hands this very name's row back. STRICT
                     // face (one ret position, no fresh return):
