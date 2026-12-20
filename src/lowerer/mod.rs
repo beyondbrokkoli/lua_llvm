@@ -99,6 +99,12 @@ struct FnFrame {
     base: usize,
     walk_depth: usize,
     return_deaths: Vec<((usize, String, u64), RegId)>,
+    /// Card P2a: the frame returned a Closure-typed value — the
+    /// captured carriers' rows escape with it, so the frame's DETACHED
+    /// faces (the walk-planned entries the fn exit emits, and the
+    /// return edge's own keep-lane rows) skip emission. The
+    /// keep_deaths half of the same guard rides the Return arm.
+    return_escape: bool,
 }
 
 struct FreeHandles {

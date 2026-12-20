@@ -1080,6 +1080,15 @@ impl<'a> IrLowerer<'a> {
                     .unwrap()
                     .args
                     .push((self.current_block, val_reg));
+                // Card P2a: a Closure-typed return escapes its captured
+                // carriers — the frame's DETACHED faces must not fire
+                // on the rows the closure's env still reads. The
+                // keep_deaths drop below is the O3.5 half of this
+                // guard; the flag covers the planned-detached route.
+                let escape_return = matches!(val_ty, Some(Ty::Closure(_)));
+                if escape_return && let Some(frame) = self.fn_frames.last_mut() {
+                    frame.return_escape = true;
+                }
                 // O5: the arbitrated exit-edge rows — the keep lane
                 // renders first (the escape skip, then the keeps),
                 // the plain lane rides emit_frees.
@@ -1116,6 +1125,12 @@ impl<'a> IrLowerer<'a> {
                             continue;
                         }
                         if f.detached {
+                            // Card P2a: the escape flag's keep-lane half
+                            // — a captured carrier's detached row rides
+                            // out with the returned closure.
+                            if escape_return && self.captured.iter().any(|(_, n)| n == &f.carrier) {
+                                continue;
+                            }
                             self.emit(bridges::table_free_detached(table));
                             continue;
                         }

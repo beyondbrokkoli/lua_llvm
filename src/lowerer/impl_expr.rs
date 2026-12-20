@@ -191,6 +191,7 @@ impl<'a> IrLowerer<'a> {
                     base: frame_base,
                     walk_depth: frame_depth,
                     return_deaths: Vec::new(),
+                    return_escape: false,
                 });
                 self.in_block(|an| {
                     for (p, (tr, layout)) in def.params.iter().zip(arg_regs) {

@@ -776,11 +776,21 @@ impl<'a> IrLowerer<'a> {
         frees: &[DoExitFree],
         pt: &PointKey,
     ) -> Result<(), LowerError> {
+        // Card P2a: the enclosing frame returned a Closure-typed value —
+        // its captured carriers' rows escape with the closure, so their
+        // DETACHED faces skip emission (the measured direct-call
+        // box-escape UAF: the unboxed inner row died at the fn exit
+        // while the returned closure still read it). Non-detached frees
+        // keep their faces — the housing row's own free is untouched.
+        let escape_return = self.fn_frames.last().is_some_and(|f| f.return_escape);
         let mut plain: Vec<Reg<Ptr>> = Vec::new();
         let mut kept: Vec<(Reg<Ptr>, Vec<Reg<Ptr>>)> = Vec::new();
         let mut releases: Vec<Reg<Ptr>> = Vec::new();
         let mut releases_kept: Vec<(Reg<Ptr>, Vec<Reg<Ptr>>)> = Vec::new();
         for f in frees {
+            if escape_return && f.detached && self.captured.iter().any(|(_, n)| n == &f.carrier) {
+                continue;
+            }
             let carrier = self.peek_var(&f.carrier)?;
             if matches!(carrier.ty, Ty::Closure(_)) {
                 panic!(
