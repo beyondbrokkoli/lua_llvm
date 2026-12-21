@@ -10,10 +10,11 @@
 // `own_build.rs`; the input seam lives in `own_inputs.rs`.
 
 use super::BindingKey;
-use super::own::{AllocId, CellKey, PointKey, SlotLane};
+use super::own::{AllocId, CellKey, PointId, PointKey, SlotLane};
 use super::own_build::Oracle;
+use super::own_cfg::OwnCfg;
 use super::own_facts::{CellClass, KeepShape, KeepVerdict, OwnFacts};
-use super::own_solve::{BorrowSource, CellVal, OwnState, SlotVal};
+use super::own_solve::{BorrowSource, CellVal, OwnState, SlotVal, SolveOutput};
 use crate::ast::{NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::facts::{DoExitFree, InstanceId, Keep};
@@ -1155,6 +1156,138 @@ impl<'a, 'u> Oracle<'a, 'u> {
         true
     }
 
+    /// O7 (Card N1): the Step-4 retraction predicate on the CFG — the
+    /// owner's row was displaced (or doomed) on EVERY control path
+    /// that reaches the re-read at `d_stmt`. The all-paths check is
+    /// edge reachability over interned points, never program order:
+    /// no source-line comparison, no `NodeId`/`PointId` ordering
+    /// anywhere. The barrier set per instance: its own store events
+    /// naming the row, plus the call sites whose EVERY direct child
+    /// displaces before its exit (crossing the call's `Before` point
+    /// means all expansions displaced — the caller-side summary). The
+    /// climb follows the direct parent chain to ROOT: an instance
+    /// that does not displace before the re-read consults its
+    /// caller's path to the call site that reached it. The retraction
+    /// needs EVERY instance whose reachable code re-reads at `d_stmt`
+    /// covered — one uncovered expansion keeps the refusal (the
+    /// unsafe first call in a call-store-call shape).
+    fn owner_alloc_must_be_displaced_before(
+        &self,
+        outcomes: &BTreeMap<InstanceId, SolveOutput>,
+        owner_alloc: AllocId,
+        d_stmt: NodeId,
+    ) -> bool {
+        // The per-instance direct call children: keyed (parent, call
+        // statement), the expansions one call site mints.
+        let mut direct_kids: BTreeMap<(InstanceId, NodeId), Vec<InstanceId>> = BTreeMap::new();
+        for (inst, (parent, call_id)) in self.direct_parent_of.iter() {
+            direct_kids
+                .entry((*parent, *call_id))
+                .or_default()
+                .push(*inst);
+        }
+        // The instance's barrier set — all points live in `inst`'s
+        // own arena: the stores' statements and the call statements
+        // are `inst`'s body. A barrier point blocks the search: every
+        // path past it carries the displacement.
+        let barriers_for = |inst: InstanceId, must_on_exit: &BTreeSet<InstanceId>| {
+            let mut barriers: BTreeSet<PointId> = BTreeSet::new();
+            let Some(arena) = self.arenas.get(&inst) else {
+                return barriers;
+            };
+            if let Some(output) = outcomes.get(&inst) {
+                for (ev_stmt, ev) in &output.store_events {
+                    if (ev.displaced_allocs.contains(&owner_alloc)
+                        || ev.doomed.contains(&owner_alloc))
+                        && let Some(pt) = arena.point_id(&PointKey::Before(*ev_stmt))
+                    {
+                        barriers.insert(pt);
+                    }
+                }
+            }
+            for ((parent, call_id), kids) in &direct_kids {
+                if *parent != inst
+                    || kids.is_empty()
+                    || !kids.iter().all(|k| must_on_exit.contains(k))
+                {
+                    continue;
+                }
+                let Some(stmt) = self.call_stmt.get(call_id).copied() else {
+                    continue;
+                };
+                if let Some(pt) = arena.point_id(&PointKey::Before(stmt)) {
+                    barriers.insert(pt);
+                }
+            }
+            barriers
+        };
+        // The instances that displace the row before their EXIT, to
+        // fixed point: a conditional store blocks its own instance
+        // until a callee barrier covers the bypassed paths. Monotone
+        // and finite — instances only join, never leave.
+        let mut must_on_exit: BTreeSet<InstanceId> = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (inst, cfg) in self.cfgs.iter() {
+                if must_on_exit.contains(inst) {
+                    continue;
+                }
+                let barriers = barriers_for(*inst, &must_on_exit);
+                if all_paths_hit_barrier(cfg, cfg.exit(), &barriers) {
+                    must_on_exit.insert(*inst);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Every instance whose reachable code re-reads at `d_stmt` —
+        // the retraction needs ALL of them covered.
+        let mut d_instances: Vec<InstanceId> = Vec::new();
+        for (inst, arena) in self.arenas.iter() {
+            let Some(pt) = arena.point_id(&PointKey::Before(d_stmt)) else {
+                continue;
+            };
+            let Some(cfg) = self.cfgs.get(inst) else {
+                continue;
+            };
+            if cfg.rpo().contains(&pt) {
+                d_instances.push(*inst);
+            }
+        }
+        if d_instances.is_empty() {
+            return false;
+        }
+        d_instances.into_iter().all(|d_inst| {
+            let mut cur_inst = d_inst;
+            let mut cur_stmt = d_stmt;
+            loop {
+                let Some(cfg) = self.cfgs.get(&cur_inst) else {
+                    return false;
+                };
+                let Some(arena) = self.arenas.get(&cur_inst) else {
+                    return false;
+                };
+                let Some(target) = arena.point_id(&PointKey::Before(cur_stmt)) else {
+                    return false;
+                };
+                let barriers = barriers_for(cur_inst, &must_on_exit);
+                if all_paths_hit_barrier(cfg, target, &barriers) {
+                    return true;
+                }
+                let Some((parent, call_id)) = self.direct_parent_of.get(&cur_inst).copied() else {
+                    return false;
+                };
+                let Some(stmt) = self.call_stmt.get(&call_id).copied() else {
+                    return false;
+                };
+                cur_inst = parent;
+                cur_stmt = stmt;
+            }
+        })
+    }
+
     /// Assembles the transport facts from the converged outcomes.
     pub(super) fn assemble(&self) -> OwnFacts {
         let mut facts = OwnFacts::empty();
@@ -1509,25 +1642,21 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
         // O7: the Step-4 deferred adjudication — the walk's recorded
         // would-be refusals render only where the solve's own
-        // displacement evidence cannot retract them. The retract: the
-        // owner's row maps through the ghost→site bridge AND a
-        // recorded store displaced (or doomed) that row before the
-        // re-read's line — the slot's occupant changed, so the
-        // re-read names the store's fresh row and no single-owner
-        // violation exists. The upheld faces render the walk-era
-        // wording byte-identically (the guard face: no store, no
-        // mapping — no evidence, the law stands).
+        // displacement evidence cannot retract them. The retract
+        // (Card N1): the owner's row maps through the ghost→site
+        // bridge AND was displaced (or doomed) on EVERY control path
+        // that reaches the re-read — the all-paths CFG barrier check
+        // over the recorded store events and the all-displacing call
+        // sites, climbed to ROOT through the direct parent chain. No
+        // source-line program order anywhere: the comparison is edge
+        // reachability over interned points. The upheld faces render
+        // the walk-era wording byte-identically (the guard face: no
+        // store, no mapping — no evidence, the law stands).
         for d in self.inputs.step4_deferrals {
             let owner_site = self.inputs.ghost_site.get(&d.owner_ghost).copied();
             let retracted = owner_site.is_some_and(|o| {
                 let owner_alloc = AllocId::from_site(o);
-                outcomes.iter().any(|(_, output)| {
-                    output.store_events.iter().any(|(ev_stmt, ev)| {
-                        lines.get(ev_stmt).copied().unwrap_or(0) < d.line as u32
-                            && (ev.displaced_allocs.contains(&owner_alloc)
-                                || ev.doomed.contains(&owner_alloc))
-                    })
-                })
+                self.owner_alloc_must_be_displaced_before(&outcomes, owner_alloc, d.stmt)
             });
             if !retracted {
                 refusals.insert((
@@ -1549,6 +1678,38 @@ impl<'a, 'u> Oracle<'a, 'u> {
         }
         facts
     }
+}
+
+/// Card N1: the all-paths barrier check — does EVERY path from
+/// `cfg.entry()` to `target` cross a barrier point strictly before
+/// arriving? A plain worklist from the entry: the target itself ends
+/// the search (an uncovered arrival → false — some path reached the
+/// point bare); a barrier point is never expanded (every path past it
+/// carries the displacement). Reachability over interned points only
+/// — no program-order comparison anywhere. A `target` outside the
+/// reachable order (`rpo()`) refuses conservatively: no evidence, the
+/// law stands.
+fn all_paths_hit_barrier(cfg: &OwnCfg, target: PointId, barriers: &BTreeSet<PointId>) -> bool {
+    if !cfg.rpo().contains(&target) {
+        return false;
+    }
+    let mut visited: BTreeSet<PointId> = BTreeSet::new();
+    let mut work: Vec<PointId> = vec![cfg.entry()];
+    visited.insert(cfg.entry());
+    while let Some(cur) = work.pop() {
+        if cur == target {
+            return false;
+        }
+        if barriers.contains(&cur) {
+            continue;
+        }
+        for succ in cfg.successors(cur) {
+            if visited.insert(succ) {
+                work.push(succ);
+            }
+        }
+    }
+    true
 }
 
 /// The transitive closure of `seeds` over `slots`' housing edges: a
