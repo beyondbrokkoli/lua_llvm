@@ -252,6 +252,17 @@ pub struct IrLowerer<'a> {
     /// per-exit-site coverage dedup (Fix #1) decides at each hook, so a
     /// shadowing name no longer silences a death that is owed.
     keep_deaths: BTreeMap<(usize, String, u64), PendingDeath>,
+    /// Card P2d: the deferred borrower-box content frees — the env
+    /// boxes whose slot-0 occupant is a kept row the escaped class
+    /// would otherwise orphan (the env-mounted registration gate and
+    /// the Closure-return escape guard both silence the death). The
+    /// exit paths emit `alm_tbl_free_detached` over each box's CURRENT
+    /// occupant in DESCENDING RegId order (an inner housed row no-ops
+    /// while its detached housing is alive; the housing's free then
+    /// takes it down) just before the housings and envs free — the
+    /// runtime's detached contract makes the emission exact (a
+    /// detached row frees exactly once, a still-housed row skips).
+    detached_cell_frees: BTreeSet<RegId>,
     /// O3.5 Fix #2a: the rematched deaths awaiting their statement's
     /// end — (original key, result register, the edge's `orphaned`
     /// verdict, the displaced allocs — see `FnFrame::return_deaths`);

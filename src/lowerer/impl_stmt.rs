@@ -1212,6 +1212,16 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
+                // Card P2d: the deferred borrower-box content frees ride
+                // ahead of the boundary edge's housings and env drain —
+                // the boxes are still live here (their envs drain after),
+                // and the detached contract no-ops a still-housed row. A
+                // boundary return can never CARRY a closure (the dialect
+                // refuses a Closure-typed host handoff), so no
+                // escape-guard deferral from THIS edge can race it.
+                if boundary {
+                    self.emit_detached_cell_frees(false);
+                }
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 self.null_moves_of(stmt)?;
@@ -1254,6 +1264,22 @@ impl<'a> IrLowerer<'a> {
                         .map(|(k, _)| k.clone())
                         .collect();
                     for key in escaped {
+                        // Card P2d: the dropped death still owes the row
+                        // a free — the returned closure's register IS
+                        // its minted env box, so the borrower box's
+                        // content death defers onto the env's teardown
+                        // lane and the exit paths emit the detached
+                        // free (the A5/O6 residual's death, finally
+                        // owned instead of dropped).
+                        let carried = self
+                            .keep_deaths
+                            .get(&key)
+                            .map(|death| (death.walk_depth, key.1.clone()));
+                        if let Some(ret_env) = escape
+                            && let Some((walk_depth, name)) = carried
+                        {
+                            self.defer_env_borrower_box(ret_env, walk_depth, &name);
+                        }
                         self.keep_deaths.remove(&key);
                     }
                 }

@@ -42,6 +42,7 @@ impl<'a> IrLowerer<'a> {
             move_srcs: BTreeMap::new(),
             exit_cover_stash: BTreeSet::new(),
             keep_deaths: BTreeMap::new(),
+            detached_cell_frees: BTreeSet::new(),
             pending_return_deaths: Vec::new(),
             cur_stmt: None,
         }
@@ -97,6 +98,124 @@ impl<'a> IrLowerer<'a> {
         keeps.sort_unstable_by_key(|k| k.id);
         keeps.dedup_by_key(|k| k.id);
         keeps
+    }
+
+    /// Card P2d: every minted env register the given env resolves to —
+    /// the env itself when it is already a mint, otherwise the phi
+    /// web's reachable mints (the same walk `canonical_env_of` rides,
+    /// collecting EVERY reachable mint instead of requiring a unique
+    /// one: a deferral must cover each env the escaped closure's value
+    /// may name at runtime).
+    fn reachable_env_regs(&self, env: Reg<Ptr>) -> Vec<Reg<Ptr>> {
+        if self.env_regs.iter().any(|e| e.id == env.id) {
+            return vec![env];
+        }
+        let mut found: Vec<Reg<Ptr>> = Vec::new();
+        let mut seen: BTreeSet<RegId> = BTreeSet::new();
+        let mut stack = vec![env.id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for block in &self.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Phi(crate::ir::PhiRegs::Ptr { target, args }) = instr.view()
+                        && target.id == id
+                    {
+                        for (_, input) in args {
+                            if self.env_regs.iter().any(|e| e.id == input.id) {
+                                if !found.iter().any(|e| e.id == input.id) {
+                                    found.push(*input);
+                                }
+                            } else {
+                                stack.push(input.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Card P2d: defer the borrower box's content-row death to the
+    /// program's exit. The env-mounted view's registration gate (and
+    /// the Closure-return escape guard) silence the kept row's death
+    /// with NO free left anywhere — the box outlives every expansion,
+    /// its `contains_tables = 0` skips the env teardown's lane walk,
+    /// and the row leaks (the `pd_slot_box_escape` residual). The box
+    /// is found among the `cell_contents` entries keyed (depth, name)
+    /// whose holders ride one of the env's reachable mints; the exit
+    /// paths emit the detached free. Strict mutual exclusion with the
+    /// poisoned path: a box the poison's `free_cell_content` already
+    /// owns is never deferred (its content free is the poison's).
+    pub(super) fn defer_env_borrower_box(&mut self, env: Reg<Ptr>, depth: usize, name: &str) {
+        if self
+            .shape
+            .poisoned_cell_frees
+            .contains(&(depth, name.to_string()))
+        {
+            return;
+        }
+        let envs = self.reachable_env_regs(env);
+        let boxes: Vec<RegId> = self
+            .cell_contents
+            .iter()
+            .filter(|(box_id, (c_depth, c_name, _))| {
+                *c_depth == depth
+                    && c_name == name
+                    && self.binding_cells.get(box_id).is_some_and(|holders| {
+                        holders.iter().any(|x| envs.iter().any(|e| e.id == x.id))
+                    })
+            })
+            .map(|(box_id, _)| *box_id)
+            .collect();
+        for box_id in boxes {
+            self.detached_cell_frees.insert(box_id);
+        }
+    }
+
+    /// Card P2d: emit the deferred borrower-box content frees —
+    /// `alm_tbl_free_detached` on each box's CURRENT slot-0 occupant,
+    /// in DESCENDING RegId order (an inner housed row's emission fires
+    /// while its detached housing is still alive and the runtime
+    /// no-ops it; the housing's own free then takes the housed row
+    /// down with it — the reverse order would drive the inner
+    /// emission into a freed row's `FREE_POISON_ESIZE` header). The
+    /// runtime's detached contract makes the emission exact: a
+    /// detached row frees exactly once, a still-housed row silently
+    /// skips (its housing's own frees own it).
+    pub(super) fn emit_detached_cell_frees(&mut self, take: bool) {
+        let ids: BTreeSet<RegId> = if take {
+            std::mem::take(&mut self.detached_cell_frees)
+        } else {
+            self.detached_cell_frees.clone()
+        };
+        for box_id in ids.into_iter().rev() {
+            if !self.binding_cells.contains_key(&box_id) {
+                continue;
+            }
+            let Some((depth, name, ty)) = self.cell_contents.get(&box_id).cloned() else {
+                continue;
+            };
+            if self
+                .shape
+                .poisoned_cell_frees
+                .contains(&(depth, name.clone()))
+            {
+                continue;
+            }
+            let idx = self.next_reg();
+            self.emit(bridges::load_int(Reg::new(idx), 0));
+            let row = self.next_reg();
+            self.table_get(
+                row,
+                Reg::<Ptr>::new(box_id),
+                TableKey::Int(Reg::new(idx)),
+                &ty,
+            );
+            self.emit(bridges::table_free_detached(Reg::<Ptr>::new(row)));
+        }
     }
 
     pub(super) fn emit_return_path_drain(&mut self) {
@@ -487,7 +606,15 @@ impl<'a> IrLowerer<'a> {
         // C-2 content free; Card P2d's detached reclaim for the
         // escaped faces) — never to the expansion's pop. The guard
         // reads the view's PROVENANCE (the env the face was read from).
-        if local.env_origin.is_some() {
+        // Card P2d: the deferred row still owes a free — the borrower
+        // box's content death lands in `detached_cell_frees` and the
+        // exit paths emit the detached free (a NON-owning box sweeps
+        // nothing; an owning box's sweep owns its content — no
+        // deferral).
+        if let Some(env_reg) = local.env_origin {
+            if !local.cell_owns {
+                self.defer_env_borrower_box(env_reg, local.decl_depth, &name);
+            }
             return;
         }
         self.keep_deaths.insert(
@@ -1061,6 +1188,12 @@ impl<'a> IrLowerer<'a> {
         // first, so a covered carrier's row is the root free's alone).
         let cov = self.exit_covered_carriers(&self.shape.root_exit_frees, &PointKey::RootExit);
         self.emit_keep_deaths_at(0, &cov);
+        // Card P2d: the deferred borrower-box content frees ride ahead
+        // of the housings and the env teardown — every box is still
+        // live here (its env has not drained), the detached free
+        // reclaims a detached kept row exactly once, and a still-housed
+        // occupant no-ops (its housing's own frees own it).
+        self.emit_detached_cell_frees(true);
         debug_assert!(
             self.keep_deaths.is_empty(),
             "pending keep deaths outlived every scope — a keep's carrier \
