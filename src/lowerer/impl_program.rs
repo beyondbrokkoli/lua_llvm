@@ -19,6 +19,7 @@ impl<'a> IrLowerer<'a> {
                 binding_gen: 0,
                 decl_depth: 0,
                 scope_idx: 0,
+                env_origin: None,
             },
         );
         self.return_ctxs.push(ReturnCtx {

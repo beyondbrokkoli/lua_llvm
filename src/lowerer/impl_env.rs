@@ -130,6 +130,13 @@ impl<'a> IrLowerer<'a> {
     }
 
     pub(super) fn enter_env_ctx(&mut self, env: Reg<Ptr>, ptr: NodeId) -> Result<(), LowerError> {
+        // Card P3c: the face READS ride the mounted register (the
+        // call's closure value — possibly a phi joining the minted env
+        // with the nil fallback path), but the views' PROVENANCE stamps
+        // the mint register the `binding_cells` holder lists know
+        // (`canonical_env_of`) — a phi-obscured stamp could never
+        // verify a real origin stand-in.
+        let origin = self.canonical_env_of(env);
         let faces: BTreeMap<String, Ty> =
             self.shape.env_faces.get(&ptr).cloned().unwrap_or_default();
         for (name, ty) in faces.clone() {
@@ -164,7 +171,15 @@ impl<'a> IrLowerer<'a> {
                     )
                 })
                 .unwrap_or((self.cur_walk_depth(), 0));
-            self.declare_cell_view(name, cell, ty, LayoutVerdict::default(), cap_depth, cap_gen);
+            self.declare_cell_view(
+                name,
+                cell,
+                ty,
+                LayoutVerdict::default(),
+                cap_depth,
+                cap_gen,
+                origin,
+            );
         }
         Ok(())
     }

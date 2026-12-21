@@ -38,7 +38,7 @@ impl<'a> IrLowerer<'a> {
                 .collect(),
             scope_cells: vec![BTreeSet::new()],
             for_latches: BTreeMap::new(),
-            shadowed: BTreeMap::new(),
+            scope_shadowed: vec![BTreeMap::new()],
             move_srcs: BTreeMap::new(),
             exit_cover_stash: BTreeSet::new(),
             keep_deaths: BTreeMap::new(),
@@ -241,6 +241,7 @@ impl<'a> IrLowerer<'a> {
 
     pub(super) fn in_block<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(BTreeMap::new());
+        self.scope_shadowed.push(BTreeMap::new());
         self.scope_cells.push(BTreeSet::new());
         self.ctrl_depth += 1;
         let r = f(self);
@@ -254,6 +255,7 @@ impl<'a> IrLowerer<'a> {
         // one stashes nothing and the deaths all fire (self-arbiting).
         let cov = std::mem::take(&mut self.exit_cover_stash);
         self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
+        self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
         r
     }
@@ -267,6 +269,7 @@ impl<'a> IrLowerer<'a> {
 
     pub(super) fn in_do<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(BTreeMap::new());
+        self.scope_shadowed.push(BTreeMap::new());
         self.scope_cells.push(BTreeSet::new());
         let r = f(self);
         let cells = self.scope_cells.pop().expect("index-aligned");
@@ -276,6 +279,7 @@ impl<'a> IrLowerer<'a> {
         // pop's coverage is the stashed exit (see in_block).
         let cov = std::mem::take(&mut self.exit_cover_stash);
         self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
+        self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
         r
     }
@@ -470,6 +474,20 @@ impl<'a> IrLowerer<'a> {
         displaced_allocs: BTreeSet<AllocId>,
     ) {
         if name.starts_with("tuple$") {
+            return;
+        }
+        // Card P3c: an env-mounted cell view stands for a box the
+        // closure's ENV owns — the box (and its content row) outlives
+        // every individual call expansion, so a death keyed through the
+        // view would fire at this expansion's pop and free a row a
+        // later call's expansion still reads (the per-call UAF: the
+        // escaped `g` called twice reads its kept row every time). The
+        // content row's death defers to the env teardown — the box's
+        // own sweep wherever the env dies (the poisoned BoxedBorrower's
+        // C-2 content free; Card P2d's detached reclaim for the
+        // escaped faces) — never to the expansion's pop. The guard
+        // reads the view's PROVENANCE (the env the face was read from).
+        if local.env_origin.is_some() {
             return;
         }
         self.keep_deaths.insert(
@@ -1202,12 +1220,35 @@ impl<'a> IrLowerer<'a> {
         // declare time `cur_walk_depth()` IS the declaring depth (the
         // same key the walk's find-map records for the binding).
         let decl_depth = self.cur_walk_depth();
+        // Card P3c: only a SAME-DECLARING-DEPTH predecessor is the
+        // walk's shadowing predecessor. An env-mounted cell view
+        // (Card P3c: `decl_depth` = the CAPTURED binding's walk depth)
+        // sits in the same lowerer scope as this expansion's body
+        // locals but is NOT a binding of it — bumping past it would
+        // stamp the body local with a generation the walk's key never
+        // carries (`local r = {42}` shadowing a captured `r`: the
+        // walk says generation 0 at the body's depth, a blind bump
+        // says 1) and every planned key for the body local would
+        // resolve to nothing. The view still parks into
+        // `scope_shadowed` either way — under the VIEW's own walk
+        // depth — so the pre-shadow keyed reads of the captured
+        // binding keep resolving after the body local overwrites the
+        // scope's map entry, at any expansion nesting.
         let binding_gen = match self.scopes.last().unwrap().get(&name) {
-            Some(old) => {
+            Some(old) if old.decl_depth == decl_depth => {
                 let binding_gen = old.binding_gen + 1;
-                self.shadowed
-                    .insert((depth, name.clone(), old.binding_gen), old.clone());
+                self.scope_shadowed
+                    .last_mut()
+                    .expect("scopes and scope_shadowed stay index-aligned")
+                    .insert((old.decl_depth, name.clone(), old.binding_gen), old.clone());
                 binding_gen
+            }
+            Some(old) => {
+                self.scope_shadowed
+                    .last_mut()
+                    .expect("scopes and scope_shadowed stay index-aligned")
+                    .insert((old.decl_depth, name.clone(), old.binding_gen), old.clone());
+                0
             }
             None => 0,
         };
@@ -1320,11 +1361,13 @@ impl<'a> IrLowerer<'a> {
                 binding_gen,
                 decl_depth,
                 scope_idx: depth,
+                env_origin: None,
             },
         );
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn declare_cell_view(
         &mut self,
         name: String,
@@ -1333,9 +1376,9 @@ impl<'a> IrLowerer<'a> {
         layout: LayoutVerdict,
         cap_depth: usize,
         cap_gen: u64,
+        env: Reg<Ptr>,
     ) {
         self.push_dbg_bind(&name, AnyReg::Ptr(cell), None);
-        let decl_depth = self.cur_walk_depth();
         // O4b (the lift): the view renders the same verdict the box's
         // declaration did — an owning cell keeps its ownership across
         // the capture boundary (a borrower stamp under an owning box
@@ -1360,6 +1403,18 @@ impl<'a> IrLowerer<'a> {
             .is_some_and(|class| matches!(class, CellClass::BoxedOwner));
         // Card P3b: the cell view is its own expansion-scope local —
         // its death key is the scope it was inserted at.
+        // Card P3c: the view STANDS FOR the captured binding — its
+        // identity stamps are the CAPTURED binding's walk coordinates
+        // (`cap_depth`, `cap_gen`), never the expansion's current
+        // nesting: the planned keys (keeps, loop plans) name the
+        // captured binding at its declaring key, and a view stamped at
+        // `cur_walk_depth()`/gen 0 cannot answer them (the key-desync
+        // ICE). `env_origin` records the env the face was read from —
+        // the keep-death skip's trigger AND the provenance the view
+        // construction verifies a stand-in real binding against (the
+        // box's holder list must name this env): the box lives in the
+        // closure's env, outlives every call expansion, and its
+        // content row's death defers to the env teardown.
         let scope_idx = self.scopes.len() - 1;
         self.scopes.last_mut().unwrap().insert(
             name,
@@ -1370,9 +1425,10 @@ impl<'a> IrLowerer<'a> {
                 capture: None,
                 ty,
                 layout,
-                binding_gen: 0,
-                decl_depth,
+                binding_gen: cap_gen,
+                decl_depth: cap_depth,
                 scope_idx,
+                env_origin: Some(env),
             },
         );
     }
@@ -1586,6 +1642,7 @@ impl<'a> IrLowerer<'a> {
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
         let scope_idx = local.scope_idx;
+        let env_origin = local.env_origin;
         let mut local = Local {
             reg,
             cell: None,
@@ -1596,6 +1653,7 @@ impl<'a> IrLowerer<'a> {
             binding_gen,
             decl_depth,
             scope_idx,
+            env_origin,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);
@@ -1635,6 +1693,7 @@ impl<'a> IrLowerer<'a> {
             binding_gen: local.binding_gen,
             decl_depth: local.decl_depth,
             scope_idx: local.scope_idx,
+            env_origin: local.env_origin,
         }
     }
 
@@ -1653,17 +1712,141 @@ impl<'a> IrLowerer<'a> {
         depth: usize,
         binding_gen: u64,
     ) -> Option<Local> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(local) = scope.get(name)
+        // Card P3c: the shadowed bindings ride one map PER SCOPE
+        // (`scope_shadowed`, index-aligned with `self.scopes`), each
+        // parked under the binding's own WALK depth — so this scan
+        // interleaves the live and parked candidates at every scope,
+        // innermost first. Card P3b's single flat map keyed parks by
+        // the parking scope's absolute index while lookups keyed walk
+        // depth: the two coincide only in root-rooted expansions, and
+        // a `do g() end` expansion parked its view at index 2 while
+        // the keep's `(1, "r", gen)` lookup missed (the measured ICE).
+        for i in (0..self.scopes.len()).rev() {
+            if let Some(local) = self.scopes[i].get(name)
                 && local.binding_gen == binding_gen
                 && local.decl_depth == depth
             {
                 return Some(local.clone());
             }
+            if let Some(local) = self.scope_shadowed[i].get(&(depth, name.to_string(), binding_gen))
+            {
+                return Some(local.clone());
+            }
         }
-        self.shadowed
-            .get(&(depth, name.to_string(), binding_gen))
-            .cloned()
+        None
+    }
+
+    /// Card P3c: the MINT register behind a mount-time env value. The
+    /// call's closure value rides PHIS between the env's mint (the
+    /// register `store_env_cells` filed into `binding_cells`) and the
+    /// call expansion that mounts it (`local c2 = L1()` joins the
+    /// minted env with the nil fallback path) — the face READS must
+    /// keep using the mounted register (the only one defined on every
+    /// path), but the views' PROVENANCE stamp needs the mint register
+    /// the holder lists know, or `capture_owner_for_view`'s
+    /// stand-in verification can never match a real origin through a
+    /// phi (the measured cap_audit_cap_cross_frame_* golden moves).
+    /// A register that is a minted env answers for itself; a phi's
+    /// PTR-typed inputs are followed (cycles guarded). A phi joining
+    /// exactly ONE minted env resolves to it; a phi joining SEVERAL
+    /// DISTINCT minted envs (`if c then g = make1() else g = make2()
+    /// end`) is ambiguous — the stamp falls back to the mounted
+    /// register, the provenance check simply misses, and the view
+    /// stands for itself (the safe fallback: never pick one env
+    /// arbitrarily). Anything else answers for itself the same way.
+    pub(super) fn canonical_env_of(&self, env: Reg<Ptr>) -> Reg<Ptr> {
+        if self.env_regs.iter().any(|e| e.id == env.id) {
+            return env;
+        }
+        let mut seen: BTreeSet<RegId> = BTreeSet::new();
+        let mut unique: Option<Reg<Ptr>> = None;
+        let mut stack = vec![env.id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for block in &self.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Phi(crate::ir::PhiRegs::Ptr { target, args }) = instr.view()
+                        && target.id == id
+                    {
+                        for (_, input) in args {
+                            if self.env_regs.iter().any(|e| e.id == input.id) {
+                                match unique {
+                                    None => unique = Some(*input),
+                                    Some(prev) if prev.id == input.id => {}
+                                    Some(_) => return env,
+                                }
+                            } else {
+                                stack.push(input.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unique.unwrap_or(env)
+    }
+
+    /// Card P3c: the view-CONSTRUCTION flavor of `capture_owner` —
+    /// resolves the binding a captured face STANDS FOR, verifying
+    /// PROVENANCE before a real binding may stand in for an env-mounted
+    /// view. The keyed READS (`read_var_key`) keep the plain scan: a
+    /// planned key names the env-mounted face inside an expansion (the
+    /// ICE fix), and the face is the walk's answer even when an outer
+    /// frame carries a same-key local. But a VIEW CONSTRUCTION (an env
+    /// mint's face store, a non-escaped callee's capture views) that
+    /// resolves through an outer view re-homes the box under the
+    /// view's register: `binding_cells` holders, the env sweeps' keeps,
+    /// and the frozen IR goldens all move with it (the measured
+    /// cap_audit_cap_cross_frame_* / cap_cell_backed faces). The real
+    /// origin usually sits BELOW the view (the env's face was copied
+    /// from it at mint time), so when the found binding carries env
+    /// provenance, the scan below the view's scope accepts a real
+    /// stand-in ONLY if its cell is the very box the env holds —
+    /// `binding_cells[cell]` must list the mounting env among the
+    /// holders (`store_env_cells` registered exactly that at mint
+    /// time). A sibling frame's same-key local shares the walk's
+    /// AST-nesting depth but not the box (its holders name its OWN
+    /// env), and is rejected: the `other(g)` cross-frame store hijack
+    /// (the measured silent `1 1 9` vs Lua's `1 9 77`). When no
+    /// verified stand-in exists — the real binding is off-stack (the
+    /// escaped factory's inner literal) — the view itself answers.
+    pub(super) fn capture_owner_for_view(
+        &self,
+        name: &str,
+        depth: usize,
+        binding_gen: u64,
+    ) -> Option<Local> {
+        let found = self.capture_owner(name, depth, binding_gen)?;
+        if let Some(env_reg) = found.env_origin {
+            for i in (0..found.scope_idx).rev() {
+                if let Some(cand) = self.scopes[i].get(name)
+                    && cand.decl_depth == depth
+                    && cand.binding_gen == binding_gen
+                    && cand.env_origin.is_none()
+                    && cand.cell.is_some_and(|c| {
+                        self.binding_cells
+                            .get(&c.id)
+                            .is_some_and(|h| h.iter().any(|e| e.id == env_reg.id))
+                    })
+                {
+                    return Some(cand.clone());
+                }
+                if let Some(cand) =
+                    self.scope_shadowed[i].get(&(depth, name.to_string(), binding_gen))
+                    && cand.env_origin.is_none()
+                    && cand.cell.is_some_and(|c| {
+                        self.binding_cells
+                            .get(&c.id)
+                            .is_some_and(|h| h.iter().any(|e| e.id == env_reg.id))
+                    })
+                {
+                    return Some(cand.clone());
+                }
+            }
+        }
+        Some(found)
     }
 
     pub(super) fn read_var_key(&mut self, key: &crate::shape::BindingKey) -> Local {
@@ -1689,6 +1872,7 @@ impl<'a> IrLowerer<'a> {
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
         let scope_idx = local.scope_idx;
+        let env_origin = local.env_origin;
         let mut local = Local {
             reg,
             cell: None,
@@ -1699,6 +1883,7 @@ impl<'a> IrLowerer<'a> {
             binding_gen,
             decl_depth,
             scope_idx,
+            env_origin,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);
@@ -1708,7 +1893,7 @@ impl<'a> IrLowerer<'a> {
     }
 
     pub(super) fn read_var_at(&self, name: &str, depth: usize, binding_gen: u64) -> Local {
-        self.capture_owner(name, depth, binding_gen)
+        self.capture_owner_for_view(name, depth, binding_gen)
             .unwrap_or_else(|| {
                 panic!(
                     "capture '{name}' generation {binding_gen} resolves to no binding at \

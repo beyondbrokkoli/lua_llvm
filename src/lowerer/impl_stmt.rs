@@ -562,8 +562,12 @@ impl<'a> IrLowerer<'a> {
                 let mut header_entry = pre_header;
                 if let (Some((_guard, plan)), Some(bound_expr)) = (&plan, conv_bound) {
                     let saved_scopes = self.scopes.clone();
+                    // Card P3c: scope_shadowed rides scopes — restore
+                    // the pair together so the maps stay index-aligned.
+                    let saved_shadowed = self.scope_shadowed.clone();
                     let TypedReg { reg: b_any, .. } = self.lower_expr(bound_expr, None)?;
                     self.scopes = saved_scopes;
+                    self.scope_shadowed = saved_shadowed;
                     let b_reg = int_of(b_any)?;
                     conv_bound_reg = Some(b_reg);
                     reserve_bound_reg = Some(b_reg);
@@ -1346,6 +1350,9 @@ impl<'a> IrLowerer<'a> {
                 phi_order.sort_by(|(name_a, a), (name_b, b)| (a, name_a).cmp(&(b, name_b)));
 
                 let snapshot = self.scopes.clone();
+                // Card P3c: scope_shadowed rides scopes — restore the
+                // pair together so the maps stay index-aligned.
+                let snapshot_shadowed = self.scope_shadowed.clone();
 
                 self.current_block = then_block;
                 self.in_block(|an| {
@@ -1377,6 +1384,7 @@ impl<'a> IrLowerer<'a> {
                 self.terminate(Terminator::Jump(join_block));
 
                 self.scopes = snapshot;
+                self.scope_shadowed = snapshot_shadowed;
                 self.current_block = else_block;
                 self.in_block(|an| {
                     for s in else_body {

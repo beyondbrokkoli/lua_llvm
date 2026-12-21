@@ -95,6 +95,22 @@ struct Local {
     /// the walk-coordinate lookups (`self.captured`, the shape's own
     /// maps).
     scope_idx: usize,
+    /// Card P3c: the binding is an ENV-MOUNTED CELL VIEW — the face
+    /// `enter_env_ctx` declares for a captured boxed binding when a
+    /// call expansion mounts its env — and this is the env register the
+    /// face was read from (the view's PROVENANCE). The view's box lives
+    /// in that env and outlives every individual call expansion, so a
+    /// keep-death keyed through the view would free a row a later
+    /// call's expansion still reads (the per-call UAF):
+    /// `register_keep_death` defers the content row's death to the env
+    /// teardown instead of the expansion's pop. The provenance also
+    /// arbitrates view construction (`capture_owner_for_view`): a real
+    /// binding may stand in for the view only when its cell is the very
+    /// box the env holds (`binding_cells[cell]` lists the env among the
+    /// holders) — a sibling frame's same-key local shares the walk's
+    /// AST-nesting depth but not the box, and must never hijack the
+    /// face (the measured `other(g)` cross-frame store).
+    env_origin: Option<Reg<Ptr>>,
 }
 
 struct BreakCtx {
@@ -204,7 +220,18 @@ pub struct IrLowerer<'a> {
     cell_contents: BTreeMap<RegId, (usize, String, Ty)>,
     scope_cells: Vec<BTreeSet<RegId>>,
     for_latches: BTreeMap<String, (RegId, RegId)>,
-    shadowed: BTreeMap<(usize, String, u64), Local>,
+    /// Card P3c: the shadowed bindings, ONE map per lowerer scope —
+    /// pushed and popped in lockstep with `self.scopes` (and
+    /// `scope_cells`), saved and restored wherever `self.scopes` is.
+    /// Card P3b parked shadowed bindings in ONE flat map keyed by the
+    /// parking scope's absolute index while every lookup keyed the
+    /// binding's WALK depth: the two coordinates coincide only inside
+    /// an expansion rooted at the root scope, so a `do g() end` parked
+    /// its view at index 2 and the keep's `(1, "r", gen)` lookup
+    /// missed (the measured ICE). Keying each park at the binding's
+    /// own `decl_depth` inside its own scope's map makes the lookup
+    /// depth-correct at any nesting.
+    scope_shadowed: Vec<BTreeMap<(usize, String, u64), Local>>,
     /// O3.5 Fix #3: the moves' provenance (target → source) — the
     /// assignment remap matches a kept row's death through the move the
     /// expression lowering minted.

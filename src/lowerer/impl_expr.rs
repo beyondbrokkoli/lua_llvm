@@ -206,7 +206,7 @@ impl<'a> IrLowerer<'a> {
                             .filter(|(n, _)| !def.params.contains(n))
                             .filter_map(|(n, d)| {
                                 let binding_gen = gens.and_then(|g| g.get(n)).copied().unwrap_or(0);
-                                let owner = an.capture_owner(n, *d, binding_gen)?;
+                                let owner = an.capture_owner_for_view(n, *d, binding_gen)?;
                                 let view = if let Some(cell) = owner.cell {
                                     Local {
                                         reg: owner.reg,
@@ -234,6 +234,18 @@ impl<'a> IrLowerer<'a> {
                                         // (freeing a live owner's row
                                         // mid-call).
                                         scope_idx: owner.scope_idx,
+                                        // Card P3c: the view-of-view
+                                        // inherits the env PROVENANCE
+                                        // — a non-escaped inner
+                                        // closure's capture of an
+                                        // env-mounted face stays
+                                        // env-owned (its keep-death
+                                        // defers to the env teardown,
+                                        // never to this expansion's
+                                        // pop, and its stand-in
+                                        // verification reads the same
+                                        // env's holder list).
+                                        env_origin: owner.env_origin,
                                     }
                                 } else {
                                     Local {
@@ -253,6 +265,18 @@ impl<'a> IrLowerer<'a> {
                                         // scope index — the same key the
                                         // owner's own death would use.
                                         scope_idx: owner.scope_idx,
+                                        // Card P3c: the view-of-view
+                                        // inherits the env PROVENANCE
+                                        // — a non-escaped inner
+                                        // closure's capture of an
+                                        // env-mounted face stays
+                                        // env-owned (its keep-death
+                                        // defers to the env teardown,
+                                        // never to this expansion's
+                                        // pop, and its stand-in
+                                        // verification reads the same
+                                        // env's holder list).
+                                        env_origin: owner.env_origin,
                                     }
                                 };
                                 Some((n.clone(), view))
