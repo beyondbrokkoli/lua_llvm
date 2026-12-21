@@ -420,7 +420,8 @@ impl<'a> IrLowerer<'a> {
             match &verdict.shape {
                 KeepShape::Name(_) => {
                     self.register_keep_death(
-                        &verdict.key,
+                        verdict.key.name.to_string(),
+                        &local,
                         reg,
                         verdict.orphaned,
                         verdict.displaced_allocs.clone(),
@@ -429,11 +430,8 @@ impl<'a> IrLowerer<'a> {
                 KeepShape::Slot => {
                     if !local.cell_owns {
                         self.register_keep_death(
-                            &BindingKey {
-                                depth: local.decl_depth,
-                                name: verdict.key.name.clone(),
-                                generation: local.binding_gen,
-                            },
+                            verdict.key.name.to_string(),
+                            &local,
                             reg,
                             false,
                             BTreeSet::new(),
@@ -456,21 +454,29 @@ impl<'a> IrLowerer<'a> {
     /// `death_planned` skip retired — the per-exit-site coverage dedup
     /// decides at each hook (Fix #1), so a carrier the legacy frees at
     /// ONE exit no longer silences a death owed at every other (the
-    /// measured P3_shadow and A7b faces).
+    /// measured P3_shadow and A7b faces). Card P3b: the death's KEY is
+    /// the declaring LOWERER scope index (`scope_idx` — the coordinate
+    /// the pop hooks' exact-depth match and the return-edge rematch
+    /// scan both read), while `walk_depth` (the declaring walk depth)
+    /// rides inside the death for the walk-coordinate lookups
+    /// (`self.captured`, the shape's own maps). The declaring binding's
+    /// identity rides in `local` (resolved by `read_var_key`).
     fn register_keep_death(
         &mut self,
-        key: &BindingKey,
+        name: String,
+        local: &Local,
         reg: Reg<Ptr>,
         orphaned: bool,
         displaced_allocs: BTreeSet<AllocId>,
     ) {
-        if key.name.as_ref().starts_with("tuple$") {
+        if name.starts_with("tuple$") {
             return;
         }
         self.keep_deaths.insert(
-            (key.depth, key.name.to_string(), key.generation),
+            (local.scope_idx, name, local.binding_gen),
             PendingDeath {
                 reg,
+                walk_depth: local.decl_depth,
                 orphaned,
                 displaced_allocs,
             },
@@ -545,7 +551,7 @@ impl<'a> IrLowerer<'a> {
         owning_exit: bool,
     ) {
         if let Ok(local) = self.peek_var(&key.1)
-            && local.decl_depth == key.0
+            && local.scope_idx == key.0
             && local.binding_gen == key.2
         {
             let box_owned = local.cell.is_some()
@@ -566,7 +572,7 @@ impl<'a> IrLowerer<'a> {
         // the coverage sets above are that invariant's encoding.
         debug_assert!(
             !self.peek_var(&key.1).is_ok_and(|l| {
-                l.decl_depth == key.0 && l.binding_gen == key.2 && covered.contains(&key.1)
+                l.scope_idx == key.0 && l.binding_gen == key.2 && covered.contains(&key.1)
             }),
             "a pending death fired on a carrier a same-exit legacy free also frees"
         );
@@ -733,7 +739,10 @@ impl<'a> IrLowerer<'a> {
         let Some(local) = self.peek_var(name).ok() else {
             return;
         };
-        let key = (local.decl_depth, name.to_string(), local.binding_gen);
+        // Card P3b: the death key is the declaring LOWERER scope index
+        // (the same coordinate the pop hooks match); `decl_depth` stays
+        // the walk-coordinate stamp on the Local.
+        let key = (local.scope_idx, name.to_string(), local.binding_gen);
         if !self.keep_deaths.contains_key(&key) {
             return;
         }
@@ -1278,6 +1287,9 @@ impl<'a> IrLowerer<'a> {
         // register to `x`; `local y = r` binds r's own register to y)
         // inherits its pending death too — the row's single free
         // follows the row, not the binding that held it at the store.
+        // Card P3b: the inherited death re-keys onto the RECEIVING
+        // binding's own coordinates — the lowerer scope index it was
+        // just inserted at (`depth`) and its walk depth (`decl_depth`).
         let inherited: Vec<InheritedDeath> = self
             .keep_deaths
             .iter()
@@ -1287,9 +1299,10 @@ impl<'a> IrLowerer<'a> {
         for (old, orphaned, displaced_allocs) in inherited {
             self.keep_deaths.remove(&old);
             self.keep_deaths.insert(
-                (decl_depth, name.clone(), binding_gen),
+                (depth, name.clone(), binding_gen),
                 PendingDeath {
                     reg: Reg::new(bind_reg.id()),
+                    walk_depth: decl_depth,
                     orphaned,
                     displaced_allocs,
                 },
@@ -1306,6 +1319,7 @@ impl<'a> IrLowerer<'a> {
                 layout,
                 binding_gen,
                 decl_depth,
+                scope_idx: depth,
             },
         );
         Ok(())
@@ -1344,6 +1358,9 @@ impl<'a> IrLowerer<'a> {
             .get(&inst)
             .and_then(|m| m.get(&key))
             .is_some_and(|class| matches!(class, CellClass::BoxedOwner));
+        // Card P3b: the cell view is its own expansion-scope local —
+        // its death key is the scope it was inserted at.
+        let scope_idx = self.scopes.len() - 1;
         self.scopes.last_mut().unwrap().insert(
             name,
             Local {
@@ -1355,6 +1372,7 @@ impl<'a> IrLowerer<'a> {
                 layout,
                 binding_gen: 0,
                 decl_depth,
+                scope_idx,
             },
         );
     }
@@ -1457,10 +1475,14 @@ impl<'a> IrLowerer<'a> {
             }
             for (old, _, _) in &inherited {
                 self.keep_deaths.remove(old);
+                // Card P3b: the re-key lands on the target binding's
+                // own coordinates — its lowerer scope index (the slot
+                // the binding lives in) and its walk depth.
                 self.keep_deaths.insert(
-                    (local.decl_depth, name.to_string(), local.binding_gen),
+                    (local.scope_idx, name.to_string(), local.binding_gen),
                     PendingDeath {
                         reg: Reg::new(incoming),
+                        walk_depth: local.decl_depth,
                         orphaned,
                         displaced_allocs: displaced_allocs.clone(),
                     },
@@ -1563,6 +1585,7 @@ impl<'a> IrLowerer<'a> {
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
+        let scope_idx = local.scope_idx;
         let mut local = Local {
             reg,
             cell: None,
@@ -1572,6 +1595,7 @@ impl<'a> IrLowerer<'a> {
             layout,
             binding_gen,
             decl_depth,
+            scope_idx,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);
@@ -1610,6 +1634,7 @@ impl<'a> IrLowerer<'a> {
             layout: local.layout,
             binding_gen: local.binding_gen,
             decl_depth: local.decl_depth,
+            scope_idx: local.scope_idx,
         }
     }
 
@@ -1663,6 +1688,7 @@ impl<'a> IrLowerer<'a> {
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
+        let scope_idx = local.scope_idx;
         let mut local = Local {
             reg,
             cell: None,
@@ -1672,6 +1698,7 @@ impl<'a> IrLowerer<'a> {
             layout,
             binding_gen,
             decl_depth,
+            scope_idx,
         };
         if let Some(cell) = cell {
             local.cell = Some(cell);

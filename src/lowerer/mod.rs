@@ -83,6 +83,18 @@ struct Local {
     /// the current nesting, so a rebind or an exit free inside a
     /// nested scope must look up the same key the solve recorded.
     decl_depth: usize,
+    /// Card P3b: the binding's DECLARING LOWERER scope index — the
+    /// `self.scopes` slot the binding was inserted into, stamped at
+    /// declare time. `decl_depth` and `scope_idx` are DIFFERENT
+    /// coordinate systems (the walk's fn-relative depth vs the
+    /// lowerer's absolute stack index): they coincide only inside an
+    /// expansion rooted at the root scope. The pending keep-deaths key
+    /// on `scope_idx` so the pop hooks' exact-depth match and the
+    /// return-edge rematch scan (which reads absolute `frame.base`)
+    /// live in ONE coordinate system; `decl_depth` rides the death for
+    /// the walk-coordinate lookups (`self.captured`, the shape's own
+    /// maps).
+    scope_idx: usize,
 }
 
 struct BreakCtx {
@@ -104,6 +116,12 @@ struct BreakCtx {
 #[derive(Clone)]
 struct PendingDeath {
     reg: Reg<Ptr>,
+    /// Card P3b: the declaring binding's WALK depth — the coordinate
+    /// `self.captured` (and the shape's own maps) are keyed in. The
+    /// death's KEY is the declaring scope index (`scope_idx`); the
+    /// walk depth rides so the Closure-return escape filter matches
+    /// the capture set without re-deriving it.
+    walk_depth: usize,
     orphaned: bool,
     displaced_allocs: BTreeSet<AllocId>,
 }

@@ -222,6 +222,18 @@ impl<'a> IrLowerer<'a> {
                                         // depth (the same key the walk's
                                         // find-map records).
                                         decl_depth: *d,
+                                        // Card P3b: the cell view STANDS
+                                        // FOR the owner's boxed binding
+                                        // (its reg IS the owner's box
+                                        // register) — its lifetime
+                                        // belongs to the owner's scope,
+                                        // so a death keyed through the
+                                        // view lands on the OWNER's
+                                        // scope index, never on the
+                                        // callee's expansion scope
+                                        // (freeing a live owner's row
+                                        // mid-call).
+                                        scope_idx: owner.scope_idx,
                                     }
                                 } else {
                                     Local {
@@ -233,6 +245,14 @@ impl<'a> IrLowerer<'a> {
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
                                         decl_depth: *d,
+                                        // Card P3b: the view STANDS FOR
+                                        // the owner's binding (reads go
+                                        // through the capture chain to
+                                        // it), so a death keyed through
+                                        // the view lands on the OWNER's
+                                        // scope index — the same key the
+                                        // owner's own death would use.
+                                        scope_idx: owner.scope_idx,
                                     }
                                 };
                                 Some((n.clone(), view))
@@ -275,21 +295,40 @@ impl<'a> IrLowerer<'a> {
                 // `pending_return_deaths` to the enclosing statement's
                 // end, which drops the ones a planned free covers and
                 // emits the rest.
+                //
+                // Card P3b: the re-key lands on a COLLISION-PROOF key —
+                // the caller's current scope index plus a
+                // `$ret#{result}#{idx}` name no user binding can spell —
+                // so the entry can never clobber a same-name binding's
+                // own death. The register is the call's result (the
+                // join phi): the register-inheritance remaps
+                // (declare_var / update_var) and the housing-claim drops
+                // match by REGISTER id and re-key the death onto the
+                // real receiving binding, and a nested `return h(cc)`
+                // rematches it by register at the outer edge (the key's
+                // scope is `>=` that frame's base). An entry no binding
+                // claimed drains at the enclosing statement's end —
+                // freed there once, or dropped when a planned free
+                // covers it. `walk_depth` is the caller's current walk
+                // depth: the `$ret#…` name is never in `captured`, so
+                // the value only rides for entries that never re-key.
                 let result_id = result.id();
-                for ((depth, name, generation), _, orphaned, allocs) in &frame.return_deaths {
+                let caller_scope = self.scopes.len() - 1;
+                let ret_walk_depth = self.cur_walk_depth();
+                for (idx, (_, _, orphaned, allocs)) in frame.return_deaths.iter().enumerate() {
+                    let key = (caller_scope, format!("$ret#{result_id}#{idx}"), 0);
                     self.keep_deaths.insert(
-                        (*depth, name.clone(), *generation),
+                        key.clone(),
                         PendingDeath {
                             reg: Reg::new(result_id),
+                            walk_depth: ret_walk_depth,
                             orphaned: *orphaned,
                             displaced_allocs: allocs.clone(),
                         },
                     );
+                    self.pending_return_deaths
+                        .push((key, result_id, *orphaned, allocs.clone()));
                 }
-                self.pending_return_deaths
-                    .extend(frame.return_deaths.iter().map(|(k, _, orphaned, allocs)| {
-                        (k.clone(), result_id, *orphaned, allocs.clone())
-                    }));
                 self.instance_chain.pop();
                 Ok(TypedReg {
                     reg: result,

@@ -94,9 +94,23 @@ impl<'a> IrLowerer<'a> {
                 // O3b: a kept borrower's redeclaration — the detached
                 // row's release rides the legacy grant when one is
                 // planned, otherwise the keep's own pending death frees
-                // it before the name is redeclared.
+                // it before the name is redeclared. Card P3b: ONLY a
+                // true same-scope redeclaration — the resolved local
+                // must actually LIVE in the innermost scope
+                // (`scope_idx == self.scopes.len() - 1`). A capture
+                // view shadowed by a fresh local stands for an OUTER
+                // (or caller-side) owner — its `scope_idx` is the
+                // owner's — and firing through it frees the owner's
+                // live row mid-call (the diff-audit UAF hole).
                 for name in names {
-                    self.emit_keep_death_on_rebind(stmt, name);
+                    if self
+                        .scopes
+                        .last()
+                        .and_then(|scope| scope.get(name))
+                        .is_some_and(|local| local.scope_idx == self.scopes.len() - 1)
+                    {
+                        self.emit_keep_death_on_rebind(stmt, name);
+                    }
                 }
                 self.emit_rebind_releases(stmt, false)?;
                 if let Some(names) = self.shape.rebind_frees.get(&stmt.id()) {
@@ -1221,13 +1235,19 @@ impl<'a> IrLowerer<'a> {
                 // their pending deaths drop (conservative: a
                 // non-escaping closure of the same name loses its death
                 // too; the residual is the catalogued A5/O6 leak class,
-                // never a UAF).
+                // never a UAF). Card P3b: the match reads the death's
+                // CARRIED walk depth — the declaring binding's walk
+                // coordinate, the one `self.captured` is keyed in — not
+                // the key's scope index (which is now the lowerer's
+                // absolute scope coordinate and means something else).
                 if matches!(val_ty, Some(Ty::Closure(_))) {
                     let escaped: Vec<(usize, String, u64)> = self
                         .keep_deaths
-                        .keys()
-                        .filter(|(depth, name, _)| self.captured.contains(&(*depth, name.clone())))
-                        .cloned()
+                        .iter()
+                        .filter(|((_, name, _), death)| {
+                            self.captured.contains(&(death.walk_depth, name.clone()))
+                        })
+                        .map(|(k, _)| k.clone())
                         .collect();
                     for key in escaped {
                         self.keep_deaths.remove(&key);
