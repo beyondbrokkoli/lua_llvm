@@ -75,6 +75,7 @@ impl Checker {
                     env_face: None,
                     ret: None,
                     children: BTreeMap::new(),
+                    direct_parent: None,
                     creation_envs: BTreeMap::new(),
                     closure_calls: BTreeSet::new(),
                     index_key_lanes: BTreeMap::new(),

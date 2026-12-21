@@ -241,6 +241,12 @@ pub struct InstanceInfo {
     pub env_face: Option<BTreeMap<String, Ty>>,
     pub ret: Option<Ty>,
     pub children: BTreeMap<NodeId, BTreeSet<InstanceId>>,
+    /// P3d: the DIRECT parent edge — the caller frame on the expansion
+    /// stack at the minting call site (not the P2e outermost anchor
+    /// `children` files the kid under). The own-derivation's ancestor
+    /// climbs read each hop's pre-call states at ITS OWN call site, so
+    /// they need the direct chain; `None` on ROOT (no caller).
+    pub direct_parent: Option<(InstanceId, NodeId)>,
     pub creation_envs: BTreeMap<NodeId, NodeId>,
     pub closure_calls: BTreeSet<NodeId>,
     pub index_key_lanes: BTreeMap<NodeId, KeyLane>,

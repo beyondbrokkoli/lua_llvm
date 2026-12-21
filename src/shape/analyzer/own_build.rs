@@ -83,6 +83,12 @@ pub(super) struct Oracle<'a, 'u> {
     /// the kid was minted at; every kid is minted once, so the parent
     /// pair is unique).
     pub(super) parent_of: BTreeMap<InstanceId, (InstanceId, NodeId)>,
+    /// P3d: the DIRECT parent index — the caller frame on the expansion
+    /// stack at the kid's minting call site (stamped beside `children`,
+    /// which keeps its P2e outermost anchor). The ancestor climbs read
+    /// each hop's pre-call states at ITS OWN call site, so they walk
+    /// this chain; `effects_for` and the dump stay on `parent_of`.
+    pub(super) direct_parent_of: BTreeMap<InstanceId, (InstanceId, NodeId)>,
     /// O3b: the call expression → its enclosing statement — the
     /// ancestor walk's live/point-state lookup point (`Before(stmt)`;
     /// the CFG's points are statement-grained).
@@ -140,9 +146,27 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // measured corpus A/B is byte-identical with the edge in).
         if let Some((old_s, old_d)) = &prev
             && (*old_s != summary || *old_d != displaced)
-            && let Some(&(parent, _call)) = self.parent_of.get(&id)
         {
-            self.dirty.borrow_mut().insert(parent);
+            let mut dirty = self.dirty.borrow_mut();
+            // O6: the outermost-anchor edge (the P2e flow — the
+            // caller's transfer consumed the callee's surface through
+            // `effects_for`, which reads the outermost `children`).
+            if let Some(&(parent, _call)) = self.parent_of.get(&id) {
+                dirty.insert(parent);
+            }
+            // P3d: the direct edge — the intermediate frames' own
+            // transfers consumed the callee's summary too (their
+            // `effects_for` reads ride the same outermost anchor), and
+            // the derivation's ancestor climbs read THEIR pre-call
+            // states as keep evidence. Without this edge a grown
+            // callee summary would leave a stale intermediate frame
+            // frozen between the callee and the anchor. All joins are
+            // monotone, so the round loop still converges.
+            if let Some(&(dparent, _dcall)) = self.direct_parent_of.get(&id)
+                && Some(dparent) != self.parent_of.get(&id).map(|&(p, _)| p)
+            {
+                dirty.insert(dparent);
+            }
         }
         let solved_with = {
             let pending = self.pending.borrow();
@@ -721,6 +745,15 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
             }
         }
     }
+    // P3d: the direct-parent index — read off the stamped edges (the
+    // caller frame on the expansion stack at each kid's minting call
+    // site), parallel to the outermost-anchor `parent_of` above.
+    let mut direct_parent_of: BTreeMap<InstanceId, (InstanceId, NodeId)> = BTreeMap::new();
+    for (kid, info) in inputs.instances {
+        if let Some(direct) = info.direct_parent {
+            direct_parent_of.insert(*kid, direct);
+        }
+    }
     let mut call_stmt: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     let mut in_scope: BTreeMap<InstanceId, BTreeMap<NodeId, BTreeSet<BindingKey>>> =
         BTreeMap::new();
@@ -760,6 +793,7 @@ pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {
         routed_capture_displaced: RefCell::new(BTreeMap::new()),
         routed_capture_keys: RefCell::new(BTreeMap::new()),
         parent_of,
+        direct_parent_of,
         call_stmt,
         in_scope,
         break_floors,

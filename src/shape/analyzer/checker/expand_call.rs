@@ -106,6 +106,17 @@ impl Checker {
         let instance = self.mint_instance();
         let break_base = self.expansion_break_bases.last().copied().unwrap_or(0) + self.loop_depth;
         self.expansion_break_bases.push(break_base);
+        // P3d: the direct caller is whoever sits on the expansion stack
+        // right now (before the push below) — the frame whose body
+        // holds this call site and whose pre-call states the ancestor
+        // climbs must read first. The P2e `children` filing keeps its
+        // outermost anchor (`.first()` after the pop); this edge is the
+        // parallel direct chain the climbs consume.
+        let direct_caller = self
+            .instance_stack
+            .last()
+            .copied()
+            .unwrap_or(InstanceId::ROOT);
         self.instances.insert(
             instance,
             InstanceInfo {
@@ -122,6 +133,7 @@ impl Checker {
                 },
                 ret: None,
                 children: BTreeMap::new(),
+                direct_parent: Some((direct_caller, call_ptr)),
                 creation_envs: BTreeMap::new(),
                 closure_calls: BTreeSet::new(),
                 index_key_lanes: BTreeMap::new(),

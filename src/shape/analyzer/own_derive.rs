@@ -130,7 +130,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 }
                 // --- the ancestor (caller-chain) live borrowers ---
                 let mut anc = *id;
-                while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                while let Some((parent, call)) = self.direct_parent_of.get(&anc).copied() {
                     let Some(parent_out) = outcomes.get(&parent) else {
                         break;
                     };
@@ -441,7 +441,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         }
                         let mut anc = *id;
                         let mut anc_tree = tree.clone();
-                        while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                        while let Some((parent, call)) = self.direct_parent_of.get(&anc).copied() {
                             let Some(parent_out) = outcomes.get(&parent) else {
                                 break;
                             };
@@ -591,7 +591,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         // pre-call slots).
                         let mut anc = *id;
                         let mut anc_tree = below.clone();
-                        while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                        while let Some((parent, call)) = self.direct_parent_of.get(&anc).copied() {
                             let Some(parent_out) = outcomes.get(&parent) else {
                                 break;
                             };
@@ -896,7 +896,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 let mut anc = *id;
                 let mut doomed = event.doomed.clone();
                 let blind = event.blind_slots.clone();
-                while let Some((parent, call)) = self.parent_of.get(&anc).copied() {
+                while let Some((parent, call)) = self.direct_parent_of.get(&anc).copied() {
                     let Some(parent_out) = outcomes.get(&parent) else {
                         break;
                     };
