@@ -311,10 +311,20 @@ impl Analyzer {
                     .into_iter()
                     .map(super::facts::Keep::Name),
                 );
+                // Card P3a-1: the grant's keeps carry only the scoped
+                // spare; `mark_claimed` keeps its exact pre-fix view
+                // (the unfiltered spares of every dying root).
+                let mut claimed_keeps = keeps.clone();
                 for &r in &roots {
                     let (spare, _) = self.housed_in_release(r);
                     if !spare.is_empty() {
-                        keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
+                        claimed_keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
+                    }
+                }
+                for &r in &roots {
+                    let (spare_scoped, _) = self.housed_in_release_scoped(r, depth);
+                    if !spare_scoped.is_empty() {
+                        keeps.extend(spare_scoped.iter().map(|&g| super::facts::Keep::Ghost(g)));
                     }
                 }
                 self.own.free_sites.insert(stmt.id());
@@ -322,7 +332,7 @@ impl Analyzer {
                     self.own.free_keeps.insert(stmt.id(), keeps.clone());
                 }
                 for &r in &roots {
-                    self.mark_claimed(r, &keeps);
+                    self.mark_claimed(r, &claimed_keeps);
                 }
             } else if detached {
                 let (keeps, survivors) =
@@ -470,14 +480,24 @@ impl Analyzer {
             .into_iter()
             .map(super::facts::Keep::Name),
         );
+        // Card P3a-1: the grant's keeps carry only the scoped spare;
+        // `mark_claimed` keeps its exact pre-fix view (the unfiltered
+        // spares of every dying row).
+        let mut claimed_keeps = keeps.clone();
         for &d in &died {
             let (spare, _) = self.housed_in_release(d);
             if !spare.is_empty() {
-                keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
+                claimed_keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
             }
         }
         for &d in &died {
-            self.mark_claimed(d, &keeps);
+            let (spare_scoped, _) = self.housed_in_release_scoped(d, _depth);
+            if !spare_scoped.is_empty() {
+                keeps.extend(spare_scoped.iter().map(|&g| super::facts::Keep::Ghost(g)));
+            }
+        }
+        for &d in &died {
+            self.mark_claimed(d, &claimed_keeps);
         }
         self.own
             .rebind_grants

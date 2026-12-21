@@ -1159,7 +1159,7 @@ impl Analyzer {
                                 self.lattice.site_slots.entry(tgt).or_default().insert(k, g);
                             }
                         }
-                        self.lattice.housed_ghosts.insert(g);
+                        self.record_housed_ghost(g);
                         if rec.on() {
                             self.own
                                 .store_ghost_keeps
@@ -1473,6 +1473,26 @@ impl Analyzer {
             &omni::root_faces_of(&self.walk.scopes),
         );
         self.walk.scopes.push(Scope::new());
+        self.walk.scope_housed_ghosts.push(BTreeSet::new());
+    }
+
+    /// Card P3a-1: records a housed ghost against the lattice AND every
+    /// scope open at the housing — the spare filter
+    /// (`housed_in_release_scoped`) reads the dying binding's own scope
+    /// set, so a ghost housed in one function's walk is never spared by
+    /// another function's dying bindings (the inline call's return edge
+    /// resolves before the housing's capture could ever run), while an
+    /// ancestor scope's dying owner still spares it.
+    pub(super) fn record_housed_ghost(&mut self, g: usize) {
+        debug_assert_eq!(
+            self.walk.scopes.len(),
+            self.walk.scope_housed_ghosts.len(),
+            "the housed-ghost scope sets drifted from the scope stack"
+        );
+        self.lattice.housed_ghosts.insert(g);
+        for set in &mut self.walk.scope_housed_ghosts {
+            set.insert(g);
+        }
     }
 
     pub(super) fn exit_scope(&mut self) {
@@ -1488,6 +1508,7 @@ impl Analyzer {
             }
         }
         self.walk.scopes.pop();
+        self.walk.scope_housed_ghosts.pop();
         omni::scope_pop(
             self.walk.scopes.len(),
             &omni::root_faces_of(&self.walk.scopes),

@@ -164,6 +164,11 @@ pub struct IrLowerer<'a> {
     surface: &'a Surface,
     cur_loc: Option<SourceLoc>,
     ghost_keeps: BTreeMap<usize, Reg<Ptr>>,
+    // Card P3a-2: the row keeps a cell's teardown must spare — parked
+    // here when `emit_frees` skips a box-owned carrier's free (the
+    // box's teardown owns the content row's death), so the cell's own
+    // free renders them as `table-free-except` keeps.
+    cell_teardown_keeps: BindingCells,
     if_tag_regs: BTreeMap<NodeId, Reg<Bool>>,
     call_tag_regs: BTreeMap<NodeId, Reg<Bool>>,
 

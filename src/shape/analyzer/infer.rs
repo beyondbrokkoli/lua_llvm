@@ -655,7 +655,7 @@ impl Analyzer {
                                 for &g in &entry_ghosts {
                                     let birth = self.lattice.ghost_site[&g];
                                     self.reads.row_links.entry(id).or_default().insert(birth);
-                                    self.lattice.housed_ghosts.insert(g);
+                                    self.record_housed_ghost(g);
                                     if let CtorKey::Const { slot, .. } = k {
                                         self.lattice
                                             .site_slots

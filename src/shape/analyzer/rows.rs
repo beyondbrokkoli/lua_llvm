@@ -348,6 +348,37 @@ impl Analyzer {
         (spare, claim)
     }
 
+    /// Card P3a-1: the same verdict, with the SPARE half filtered to
+    /// the ghosts the dying binding's own scope can see (the scope
+    /// sets `record_housed_ghost` filled). The CLAIM half stays on the
+    /// unfiltered lattice view — `mark_claimed`'s bookkeeping (and the
+    /// already-released refusal it feeds) must behave exactly as it
+    /// did before this card, and every compiling face houses within
+    /// the dying binding's own scope chain, so its spare is unchanged.
+    pub(super) fn housed_in_release_scoped(
+        &self,
+        node: usize,
+        depth: usize,
+    ) -> (Vec<usize>, Vec<usize>) {
+        debug_assert_eq!(
+            self.walk.scopes.len(),
+            self.walk.scope_housed_ghosts.len(),
+            "the housed-ghost scope sets drifted from the scope stack"
+        );
+        let (spare, claim) = self.housed_in_release(node);
+        let scoped = match self.walk.scope_housed_ghosts.get(depth) {
+            Some(set) => spare
+                .into_iter()
+                .filter(|g| set.contains(g))
+                .collect::<Vec<usize>>(),
+            // A depth beyond the open scopes plans no spare at all —
+            // the conservative side (a missing keep register is the
+            // ICE this card removes, never a stray free).
+            None => Vec::new(),
+        };
+        (scoped, claim)
+    }
+
     pub(super) fn ghost_row_elem(&self, ghost: usize) -> Ty {
         let Some(mint) = self.lattice.ghost_mints.get(&ghost) else {
             return Pending;

@@ -117,6 +117,13 @@ type CallSiteBorrowGhosts = BTreeMap<(NodeId, NodeId), Vec<(String, Option<i64>,
 
 struct WalkState {
     scopes: Vec<Scope>,
+    // Card P3a-1: the housed ghosts each open scope can see — kept in
+    // strict 1-to-1 lockstep with `scopes` (same pushes, pops and pass
+    // resets). A dying binding only spares ghosts housed in its OWN
+    // scope chain: a housing in one function's walk must never plan a
+    // keep on another function's exit rows (the inline call's return
+    // edge resolves before the housing's capture could ever run).
+    scope_housed_ghosts: Vec<BTreeSet<usize>>,
     changed: bool,
     arm_depth: usize,
     boundary_fix: Option<Ty>,
@@ -562,6 +569,7 @@ pub fn analyze_with_own(
         relax_ever_rebound: ever_rebound_names(ctx.ast),
         walk: WalkState {
             scopes: vec![boundary_root_scope()],
+            scope_housed_ghosts: vec![BTreeSet::new()],
             changed: false,
             arm_depth: 0,
             boundary_fix: None,
@@ -710,6 +718,7 @@ pub fn analyze_with_own(
         a.walk.changed = false;
         a.walk.boundary_fix = None;
         a.walk.scopes = vec![boundary_root_scope()];
+        a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
         a.fn_def_sites.clear();
         a.fn_captures.clear();
         a.step4_deferrals.clear();
@@ -796,6 +805,7 @@ pub fn analyze_with_own(
     if !dynamic_refused {
         let rec: Gate = Some(Recording { _priv: () });
         a.walk.scopes = vec![boundary_root_scope()];
+        a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
         a.pin_derived_exprs.clear();
         a.pin_justified_names.clear();
         omni::begin_pass(0, "interleave");

@@ -186,6 +186,7 @@ impl Analyzer {
                 .map(|(_, k)| k.clone());
             for site in &b.sites {
                 let (spare, _) = self.housed_in_release(*site);
+                let (spare_scoped, _) = self.housed_in_release_scoped(*site, depth);
                 let harm = self.harm_set(*site);
                 let mut keeps: Vec<super::facts::Keep> = match &forced {
                     Some(k) => k
@@ -197,10 +198,19 @@ impl Analyzer {
                         .map(super::facts::Keep::Name)
                         .collect(),
                 };
+                // Card P3a-1: the row's keeps carry only the scoped
+                // spare (the ghosts the dying binding's own scope can
+                // see); `mark_claimed` keeps its exact pre-fix view —
+                // the unfiltered spare — so the claimed/refusal
+                // bookkeeping never shifts.
+                let mut claimed_keeps = keeps.clone();
                 if !spare.is_empty() {
-                    keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
+                    claimed_keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
                 }
-                self.mark_claimed(*site, &keeps);
+                self.mark_claimed(*site, &claimed_keeps);
+                if !spare_scoped.is_empty() {
+                    keeps.extend(spare_scoped.iter().map(|&g| super::facts::Keep::Ghost(g)));
+                }
                 frees.push(super::facts::DoExitFree::plain(
                     *site,
                     b.name.clone(),
@@ -208,6 +218,15 @@ impl Analyzer {
                 ));
             }
             for ghost in &b.ghosts {
+                // Card P3a-2: a HOUSED ghost's row belongs to its
+                // housing — the housing's teardown owns the death (the
+                // housing-claim doctrine), so the ghost's own free here
+                // would double-free the row its housing already freed.
+                // Never-housed ghosts keep their detached free (the
+                // runtime's shared-housing soundness arbitrates it).
+                if self.lattice.housed_ghosts.contains(ghost) {
+                    continue;
+                }
                 let harm = self.harm_set(*ghost);
                 let keeps: Vec<super::facts::Keep> = match &forced {
                     Some(k) => k
@@ -368,8 +387,16 @@ impl Analyzer {
         .map(super::facts::Keep::Name)
         .collect();
         let (spare, _) = self.housed_in_release(site);
-        keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
-        self.mark_claimed(site, &keeps);
+        let (spare_scoped, _) =
+            self.housed_in_release_scoped(site, self.walk.scopes.len().saturating_sub(1));
+        let mut claimed_keeps = keeps.clone();
+        if !spare.is_empty() {
+            claimed_keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
+        }
+        self.mark_claimed(site, &claimed_keeps);
+        if !spare_scoped.is_empty() {
+            keeps.extend(spare_scoped.iter().map(|&g| super::facts::Keep::Ghost(g)));
+        }
         super::facts::TempFree { site, keeps }
     }
 

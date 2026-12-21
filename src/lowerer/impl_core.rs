@@ -17,6 +17,7 @@ impl<'a> IrLowerer<'a> {
                 site_regs: BTreeMap::new(),
             },
             ghost_keeps: BTreeMap::new(),
+            cell_teardown_keeps: BTreeMap::new(),
             if_tag_regs: BTreeMap::new(),
             call_tag_regs: BTreeMap::new(),
             ctrl_depth: 0,
@@ -59,7 +60,16 @@ impl<'a> IrLowerer<'a> {
         for cell in dead {
             self.binding_cells.remove(&cell.id);
             self.free_cell_content(&cell);
-            self.emit(bridges::table_free(cell));
+            // Card P3a-2: the parked keeps ride the cell's own free.
+            let keeps = self.cell_teardown_keeps_of(cell.id);
+            if keeps.iter().any(|k| k.id == cell.id) {
+                continue;
+            }
+            if keeps.is_empty() {
+                self.emit(bridges::table_free(cell));
+            } else {
+                self.emit(bridges::table_free_except(cell, keeps));
+            }
         }
     }
 
@@ -75,6 +85,18 @@ impl<'a> IrLowerer<'a> {
         let row = self.next_reg();
         self.table_get(row, *cell, TableKey::Int(Reg::new(idx)), &ty);
         self.emit(bridges::table_free(Reg::<Ptr>::new(row)));
+    }
+
+    /// Card P3a-2: the kept rows this cell's teardown must spare — the
+    /// box-owned skips' keeps parked by `emit_frees`. Consumed (the
+    /// entry is removed) so nothing lingers past the cell's free.
+    fn cell_teardown_keeps_of(&mut self, cell: RegId) -> Vec<Reg<Ptr>> {
+        let Some(mut keeps) = self.cell_teardown_keeps.remove(&cell) else {
+            return Vec::new();
+        };
+        keeps.sort_unstable_by_key(|k| k.id);
+        keeps.dedup_by_key(|k| k.id);
+        keeps
     }
 
     pub(super) fn emit_return_path_drain(&mut self) {
@@ -96,8 +118,18 @@ impl<'a> IrLowerer<'a> {
             for cell in &dying_cells {
                 self.free_cell_content(cell);
             }
+            // Card P3a-2: the dying cells' parked keeps ride the env's
+            // free — the sweep must spare the housed rows the box-owned
+            // skips handed over.
+            for cell in &dying_cells {
+                keeps.extend(self.cell_teardown_keeps_of(cell.id));
+            }
+            keeps.sort_unstable_by_key(|k| k.id);
+            keeps.dedup_by_key(|k| k.id);
             if keeps.is_empty() {
                 self.emit(bridges::table_free(*env));
+            } else if keeps.iter().any(|k| k.id == env.id) {
+                continue;
             } else {
                 self.emit(bridges::table_free_except(*env, keeps));
             }
@@ -112,7 +144,16 @@ impl<'a> IrLowerer<'a> {
             .collect();
         for cell in orphans {
             self.free_cell_content(&cell);
-            self.emit(bridges::table_free(cell));
+            // Card P3a-2: the parked keeps ride the cell's own free.
+            let keeps = self.cell_teardown_keeps_of(cell.id);
+            if keeps.iter().any(|k| k.id == cell.id) {
+                continue;
+            }
+            if keeps.is_empty() {
+                self.emit(bridges::table_free(cell));
+            } else {
+                self.emit(bridges::table_free_except(cell, keeps));
+            }
         }
     }
 
@@ -139,7 +180,16 @@ impl<'a> IrLowerer<'a> {
             if !held_live {
                 let cell = Reg::<Ptr>::new(cell_id);
                 self.free_cell_content(&cell);
-                self.emit(bridges::table_free(cell));
+                // Card P3a-2: the parked keeps ride the cell's own free.
+                let keeps = self.cell_teardown_keeps_of(cell_id);
+                if keeps.iter().any(|k| k.id == cell.id) {
+                    continue;
+                }
+                if keeps.is_empty() {
+                    self.emit(bridges::table_free(cell));
+                } else {
+                    self.emit(bridges::table_free_except(cell, keeps));
+                }
             }
         }
     }
@@ -878,6 +928,26 @@ impl<'a> IrLowerer<'a> {
             // classification's — the pending-death coverage reads the
             // same predicate.
             if !self.exit_entry_covers(f, pt) {
+                // Card P3a-2: a box-owned carrier's skip hands the
+                // content row's death to the cell's teardown — the
+                // planned keeps (the housed rows the box's sweep must
+                // spare) ride along, resolved here while their ghost
+                // registers are known.
+                if matches!(carrier.ty, Ty::Tbl(_))
+                    && carrier.cell_owns
+                    && !self.is_suppressed_exit(pt, &f.carrier)
+                    && !f.detached
+                    && !f.keeps.is_empty()
+                    && let Some(cell) = carrier.cell
+                {
+                    let keeps = self.resolve_keeps(&f.keeps)?;
+                    let entry = self.cell_teardown_keeps.entry(cell.id).or_default();
+                    for k in keeps {
+                        if !entry.iter().any(|e| e.id == k.id) {
+                            entry.push(k);
+                        }
+                    }
+                }
                 continue;
             }
             let table = if carrier.cell.is_some() {
@@ -1009,8 +1079,18 @@ impl<'a> IrLowerer<'a> {
             for cell in &dying_cells {
                 self.free_cell_content(cell);
             }
+            // Card P3a-2: the dying cells' parked keeps ride the env's
+            // free — the sweep must spare the housed rows the box-owned
+            // skips handed over.
+            for cell in &dying_cells {
+                keeps.extend(self.cell_teardown_keeps_of(cell.id));
+            }
+            keeps.sort_unstable_by_key(|k| k.id);
+            keeps.dedup_by_key(|k| k.id);
             if keeps.is_empty() {
                 self.emit(bridges::table_free(*env));
+            } else if keeps.iter().any(|k| k.id == env.id) {
+                continue;
             } else {
                 self.emit(bridges::table_free_except(*env, keeps));
             }
@@ -1024,7 +1104,16 @@ impl<'a> IrLowerer<'a> {
         for cell in unheld {
             self.binding_cells.remove(&cell.id);
             self.free_cell_content(&cell);
-            self.emit(bridges::table_free(cell));
+            // Card P3a-2: the parked keeps ride the cell's own free.
+            let keeps = self.cell_teardown_keeps_of(cell.id);
+            if keeps.iter().any(|k| k.id == cell.id) {
+                continue;
+            }
+            if keeps.is_empty() {
+                self.emit(bridges::table_free(cell));
+            } else {
+                self.emit(bridges::table_free_except(cell, keeps));
+            }
         }
         Ok(())
     }
