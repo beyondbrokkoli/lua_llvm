@@ -734,6 +734,12 @@ impl<'a> IrLowerer<'a> {
                     for s in body_run {
                         an.lower_stmt(s)?;
                     }
+                    // Card P3e (oversight fix 3): the loop body's close
+                    // drain rides ahead of the exit frees (see the do
+                    // block's close) — the emission runs per iteration,
+                    // freeing each iteration's deferred row before the
+                    // iteration's housings free.
+                    an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                     an.emit_scope_frees(
                         (stmt.id(), 0),
                         PointKey::ArmExit {
@@ -973,6 +979,14 @@ impl<'a> IrLowerer<'a> {
                 for s in body {
                     an.lower_stmt(s)?;
                 }
+                // Card P3e (oversight fix 3): the close's drain rides
+                // ahead of the do block's exit frees — the housings must
+                // not reach a deferred row first. take == true: the
+                // close is the fall-through's last site out of this
+                // scope; it fires the fall-through's copy and retires
+                // the entry (the edges fired their own copies and kept
+                // it).
+                an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                 an.emit_scope_frees(
                     (stmt.id(), 0),
                     PointKey::ArmExit {
@@ -1032,9 +1046,20 @@ impl<'a> IrLowerer<'a> {
                     .get(&stmt.id())
                     .cloned()
                     .unwrap_or_default();
+                let scope_base = self.break_ctxs.last().expect("checked above").scope_base;
+                // Card P3e (oversight fix 1): the scoped deferred-box
+                // drain rides AHEAD of the break edge's frees — the
+                // housings the edge frees must not reach a deferred row
+                // first (a housed row dies with its housing; the
+                // borrower's death would then hit a freed row). take ==
+                // false: the edge fires ITS path's copy and KEEPS the
+                // entry — the loop body's close fires the fall-through's
+                // copy and retires the entry, so every path out of the
+                // loop frees the row exactly once and no later site
+                // re-fires it.
+                self.emit_detached_cell_frees_from(scope_base, false, None);
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
-                let scope_base = self.break_ctxs.last().expect("checked above").scope_base;
                 self.emit_break_edge_cell_frees(scope_base);
                 // O3b: the derived keeps' pending deaths on the break
                 // edge — the crossed scopes' borrowers die here too
@@ -1147,6 +1172,27 @@ impl<'a> IrLowerer<'a> {
                             escape_facts_kept = true;
                         }
                     }
+                }
+                // Card P3e (oversight fix 2): the scoped deferred-box
+                // drain rides ahead of every edge free — the boxes whose
+                // drain scope the return crosses free their detached
+                // rows here (their envs drain after, so the boxes are
+                // still live). take == false: the edge fires ITS path's
+                // copy and KEEPS the entry — the body's close fires the
+                // fall-through's copy and retires the entry before the
+                // caller's sites lower, so the early-return path and the
+                // fall-through path each free the row exactly once and
+                // no caller-side site re-fires it. A Closure-typed
+                // return skips the boxes riding the returned closure's
+                // env — they escape with it, and the escape guard below
+                // lifts their drain scopes to the program exit.
+                if !boundary {
+                    let crossed_base = self.fn_frames.last().map(|f| f.base).unwrap_or(0);
+                    self.emit_detached_cell_frees_from(
+                        crossed_base,
+                        false,
+                        if escape_return { escape } else { None },
+                    );
                 }
                 if !keep_frees.is_empty() {
                     // Card P2e: the keep lane needs the captured
@@ -1278,9 +1324,37 @@ impl<'a> IrLowerer<'a> {
                         if let Some(ret_env) = escape
                             && let Some((walk_depth, name)) = carried
                         {
-                            self.defer_env_borrower_box(ret_env, walk_depth, &name);
+                            // Card P3e: the pre-P3e deferrals keep the
+                            // program-exit drain scope and the plain
+                            // sequential emission.
+                            self.defer_env_borrower_box(ret_env, walk_depth, &name, 0, false);
                         }
                         self.keep_deaths.remove(&key);
+                    }
+                    // Card P3e: the deferred boxes riding the returned
+                    // closure's env escape with it — their deaths lift
+                    // to the program exit (the closure outlives this
+                    // frame; a later drain at this frame's scope would
+                    // free a row the closure still reads). The dedup
+                    // flag rides: escaped boxes can alias at the exit.
+                    if let Some(ret_env) = escape {
+                        let envs = self.reachable_env_regs(ret_env);
+                        let lift: Vec<RegId> = self
+                            .detached_cell_frees
+                            .keys()
+                            .copied()
+                            .filter(|box_id| {
+                                self.binding_cells.get(box_id).is_some_and(|holders| {
+                                    holders.iter().any(|x| envs.iter().any(|e| e.id == x.id))
+                                })
+                            })
+                            .collect();
+                        for box_id in lift {
+                            self.detached_cell_frees.entry(box_id).and_modify(|plan| {
+                                plan.drain_scope = 0;
+                                plan.dedup = true;
+                            });
+                        }
                     }
                 }
                 let rematched = self.emit_keep_deaths_from(crossed_base, &cov, escape);
@@ -1385,6 +1459,10 @@ impl<'a> IrLowerer<'a> {
                     for s in then_body {
                         an.lower_stmt(s)?;
                     }
+                    // Card P3e (oversight fix 3): the arm's close drain
+                    // rides ahead of the arm's exit frees (see the do
+                    // block's close).
+                    an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                     an.emit_scope_frees(
                         (stmt.id(), 0),
                         PointKey::ArmExit {
@@ -1416,6 +1494,10 @@ impl<'a> IrLowerer<'a> {
                     for s in else_body {
                         an.lower_stmt(s)?;
                     }
+                    // Card P3e (oversight fix 3): the arm's close drain
+                    // rides ahead of the arm's exit frees (see the do
+                    // block's close).
+                    an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                     an.emit_scope_frees(
                         (stmt.id(), 1),
                         PointKey::ArmExit {

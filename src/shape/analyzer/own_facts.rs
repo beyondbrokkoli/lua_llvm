@@ -101,6 +101,14 @@ pub enum KeepShape {
     /// `Keep::Name` — a named borrower's register is passed as the
     /// store's keep.
     Name(String),
+    /// Card P3e: the escaped closure's env face — the borrower rides
+    /// the CLOSURE binding's env box (the str-key face entry), not
+    /// the storing frame's scope stack. `face` is the captured
+    /// borrower's creator-side key: the same `(depth, name)`
+    /// coordinate the env face entries and the deferred box registry
+    /// key on, so the lowerer resolves the box without any new
+    /// fact family (N3: `BindingKey` all the way down).
+    EnvFace { face: BindingKey },
 }
 
 /// One derived keep: where it would lower and what it keeps.
@@ -377,9 +385,16 @@ pub fn render_own(
             let _ = writeln!(out, "  displace keeps:");
             for (stmt, verdicts) in keeps {
                 for verdict in verdicts {
-                    let shape = match verdict.shape {
-                        KeepShape::Slot => "slot",
-                        KeepShape::Name(_) => "name",
+                    let shape = match &verdict.shape {
+                        KeepShape::Slot => "slot".to_string(),
+                        KeepShape::Name(_) => "name".to_string(),
+                        // Card P3e: the escape-direction keep renders
+                        // both ends source-anchored (R8: the closure
+                        // binding rides `verdict.key`, the captured
+                        // borrower rides the face key — zero raw ids).
+                        KeepShape::EnvFace { face } => {
+                            format!("env-face {}", render_key(face))
+                        }
                     };
                     let _ = writeln!(
                         out,

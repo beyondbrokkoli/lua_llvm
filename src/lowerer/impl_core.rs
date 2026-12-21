@@ -42,7 +42,7 @@ impl<'a> IrLowerer<'a> {
             move_srcs: BTreeMap::new(),
             exit_cover_stash: BTreeSet::new(),
             keep_deaths: BTreeMap::new(),
-            detached_cell_frees: BTreeSet::new(),
+            detached_cell_frees: BTreeMap::new(),
             pending_return_deaths: Vec::new(),
             cur_stmt: None,
         }
@@ -106,7 +106,7 @@ impl<'a> IrLowerer<'a> {
     /// collecting EVERY reachable mint instead of requiring a unique
     /// one: a deferral must cover each env the escaped closure's value
     /// may name at runtime).
-    fn reachable_env_regs(&self, env: Reg<Ptr>) -> Vec<Reg<Ptr>> {
+    pub(super) fn reachable_env_regs(&self, env: Reg<Ptr>) -> Vec<Reg<Ptr>> {
         if self.env_regs.iter().any(|e| e.id == env.id) {
             return vec![env];
         }
@@ -149,7 +149,14 @@ impl<'a> IrLowerer<'a> {
     /// paths emit the detached free. Strict mutual exclusion with the
     /// poisoned path: a box the poison's `free_cell_content` already
     /// owns is never deferred (its content free is the poison's).
-    pub(super) fn defer_env_borrower_box(&mut self, env: Reg<Ptr>, depth: usize, name: &str) {
+    pub(super) fn defer_env_borrower_box(
+        &mut self,
+        env: Reg<Ptr>,
+        depth: usize,
+        name: &str,
+        drain_scope: usize,
+        dedup: bool,
+    ) {
         if self
             .shape
             .poisoned_cell_frees
@@ -171,7 +178,17 @@ impl<'a> IrLowerer<'a> {
             .map(|(box_id, _)| *box_id)
             .collect();
         for box_id in boxes {
-            self.detached_cell_frees.insert(box_id);
+            // Card P3e: the drain scope takes the MIN across the
+            // deferrals (a cross-frame borrower lifts the death past
+            // this frame's exit), and the dedup flag sticks once any
+            // escape-face deferral touched the box.
+            self.detached_cell_frees
+                .entry(box_id)
+                .and_modify(|plan| {
+                    plan.drain_scope = plan.drain_scope.min(drain_scope);
+                    plan.dedup = plan.dedup || dedup;
+                })
+                .or_insert(DrainPlan { drain_scope, dedup });
         }
     }
 
@@ -186,12 +203,59 @@ impl<'a> IrLowerer<'a> {
     /// detached row frees exactly once, a still-housed row silently
     /// skips (its housing's own frees own it).
     pub(super) fn emit_detached_cell_frees(&mut self, take: bool) {
-        let ids: BTreeSet<RegId> = if take {
-            std::mem::take(&mut self.detached_cell_frees)
-        } else {
-            self.detached_cell_frees.clone()
-        };
-        for box_id in ids.into_iter().rev() {
+        self.emit_detached_cell_frees_from(0, take, None);
+    }
+
+    /// Card P3e: the SCOPED deferred borrower-box content frees — the
+    /// boxes whose drain scope has died free their slot-0 rows here,
+    /// ahead of every housing/cell free on the exit (the boxes are
+    /// still live: their envs drain later). `min_scope` selects the
+    /// entries whose drain scope has reached this exit; `take` removes
+    /// the emitted entries (an edge whose execution CONTINUES must not
+    /// re-emit a freed row, and an exit whose path never minted the
+    /// box must never emit its register — the removal is what makes
+    /// the scoped plan dominance-sound); `take == false` preserves the
+    /// boundary emission's preview semantics (a boundary path ends
+    /// there, so the entries stay for the other exits, byte-identical
+    /// to the pre-P3e drain). `skip_env` names a returned closure's
+    /// env — the boxes riding it escape with the closure and must not
+    /// fire on this edge. The rows load in DESCENDING RegId order (the
+    /// P2d contract: an inner housed row no-ops while its detached
+    /// housing is alive), and when any selected entry is dedup-capable
+    /// and more than one row loads, each subsequent free rides a
+    /// pointer-equality cascade — two expansions' boxes over ONE row
+    /// free it exactly once, two distinct rows each free.
+    pub(super) fn emit_detached_cell_frees_from(
+        &mut self,
+        min_scope: usize,
+        take: bool,
+        skip_env: Option<Reg<Ptr>>,
+    ) {
+        let skip_envs = skip_env
+            .map(|env| self.reachable_env_regs(env))
+            .unwrap_or_default();
+        let selected: Vec<(RegId, DrainPlan)> = self
+            .detached_cell_frees
+            .iter()
+            .filter(|(box_id, plan)| {
+                plan.drain_scope >= min_scope
+                    && self.binding_cells.contains_key(box_id)
+                    && !skip_envs.iter().any(|e| {
+                        self.binding_cells
+                            .get(box_id)
+                            .is_some_and(|holders| holders.iter().any(|x| x.id == e.id))
+                    })
+            })
+            .map(|(box_id, plan)| (*box_id, *plan))
+            .collect();
+        if take {
+            for (box_id, _) in &selected {
+                self.detached_cell_frees.remove(box_id);
+            }
+        }
+        let dedup = selected.len() >= 2 && selected.iter().any(|(_, plan)| plan.dedup);
+        let mut rows: Vec<Reg<Ptr>> = Vec::new();
+        for (box_id, _) in selected.into_iter().rev() {
             if !self.binding_cells.contains_key(&box_id) {
                 continue;
             }
@@ -207,14 +271,53 @@ impl<'a> IrLowerer<'a> {
             }
             let idx = self.next_reg();
             self.emit(bridges::load_int(Reg::new(idx), 0));
-            let row = self.next_reg();
+            let row_reg = self.next_reg();
+            let row = Reg::<Ptr>::new(row_reg);
             self.table_get(
-                row,
+                row_reg,
                 Reg::<Ptr>::new(box_id),
                 TableKey::Int(Reg::new(idx)),
                 &ty,
             );
-            self.emit(bridges::table_free_detached(Reg::<Ptr>::new(row)));
+            let prior_count = rows.len();
+            rows.push(row);
+            if prior_count == 0 || !dedup {
+                self.emit(bridges::table_free_detached(row));
+                continue;
+            }
+            // Card P3e: the pointer-dedup cascade — skip the free when
+            // the row equals ANY previously emitted row (two boxes over
+            // one detached row free it exactly once; the runtime's
+            // `FREE_POISON_ESIZE` header would fatal the second plain
+            // free). The compare chain branches to the continuation on
+            // the first hit, falls through to the free on the last
+            // compare, and every path joins before the next row.
+            let free_block = self.new_block();
+            let cont = self.new_block();
+            let mut j = 0;
+            while j + 1 < prior_count {
+                let eq_reg = self.next_reg();
+                self.emit(bridges::eq(Reg::new(eq_reg), row, rows[j]));
+                let next = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Reg::new(eq_reg),
+                    true_block: cont,
+                    false_block: next,
+                });
+                self.current_block = next;
+                j += 1;
+            }
+            let eq_reg = self.next_reg();
+            self.emit(bridges::eq(Reg::new(eq_reg), row, rows[prior_count - 1]));
+            self.terminate(Terminator::Branch {
+                cond: Reg::new(eq_reg),
+                true_block: cont,
+                false_block: free_block,
+            });
+            self.current_block = free_block;
+            self.emit(bridges::table_free_detached(row));
+            self.terminate(Terminator::Jump(cont));
+            self.current_block = cont;
         }
     }
 
@@ -366,6 +469,14 @@ impl<'a> IrLowerer<'a> {
         let r = f(self);
         self.ctrl_depth -= 1;
         let cells = self.scope_cells.pop().expect("index-aligned");
+        // Card P3e: the scoped deferred-box drain — the boxes whose
+        // drain scope died with this block free their detached rows
+        // here, ahead of every housing/cell free on the exit (the
+        // boxes are still live: their envs drain later). The emitted
+        // entries leave the map: each scope exit drains its own paths,
+        // and an exit whose path never minted the box must never emit
+        // its register.
+        self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
         self.free_dead_scope_cells(&cells);
         // O3b: the derived keeps' pending deaths — the bindings this
         // scope declared die here (the detached rows' single free).
@@ -392,6 +503,10 @@ impl<'a> IrLowerer<'a> {
         self.scope_cells.push(BTreeSet::new());
         let r = f(self);
         let cells = self.scope_cells.pop().expect("index-aligned");
+        // Card P3e: the scoped deferred-box drain (see `in_block`) —
+        // the do-block's dying boxes free their rows ahead of the
+        // scope's own cell frees.
+        self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
         self.free_dead_scope_cells(&cells);
         // O3b: the derived keeps' pending deaths — the bindings this
         // scope declared die here (the detached rows' single free); the
@@ -532,9 +647,31 @@ impl<'a> IrLowerer<'a> {
         &mut self,
         verdicts: &[KeepVerdict],
     ) -> Result<Vec<Reg<Ptr>>, LowerError> {
-        let mut regs = Vec::new();
+        // Card P3e pass 1: resolve every verdict's binding EXACTLY
+        // once — `read_var_key` emits the cell view's load for a
+        // cell-backed binding, so a repeated resolution would
+        // duplicate the load (two env-face keeps over ONE closure
+        // binding share it — the multi-face face).
+        let mut locals: Vec<Local> = Vec::with_capacity(verdicts.len());
+        let mut cache: BTreeMap<crate::shape::BindingKey, Local> = BTreeMap::new();
         for verdict in verdicts {
+            if let Some(local) = cache.get(&verdict.key) {
+                locals.push(local.clone());
+                continue;
+            }
             let local = self.read_var_key(&verdict.key);
+            cache.insert(verdict.key.clone(), local.clone());
+            locals.push(local);
+        }
+        // Card P3e: the drain scope — the OUTERMOST kept borrower's
+        // declaring LOWERER scope index across this store's verdicts.
+        // A deferred box dies when that scope dies: a cross-frame
+        // borrower (a caller's closure over the same row) lifts the
+        // death past this frame's return, a block-local borrower drains
+        // at the block's exit.
+        let min_scope = locals.iter().map(|l| l.scope_idx).min().unwrap_or(0);
+        let mut regs = Vec::new();
+        for (verdict, local) in verdicts.iter().zip(locals.iter()) {
             let reg = ptr_of(local.reg).expect(
                 "a borrower planned as a keep holds a non-pointer \
                  register — the keep derivation plans keeps only over \
@@ -544,25 +681,69 @@ impl<'a> IrLowerer<'a> {
                 KeepShape::Name(_) => {
                     self.register_keep_death(
                         verdict.key.name.to_string(),
-                        &local,
+                        local,
                         reg,
                         verdict.orphaned,
                         verdict.displaced_allocs.clone(),
                     );
+                    regs.push(reg);
                 }
                 KeepShape::Slot => {
                     if !local.cell_owns {
                         self.register_keep_death(
                             verdict.key.name.to_string(),
-                            &local,
+                            local,
                             reg,
                             false,
                             BTreeSet::new(),
                         );
                     }
+                    regs.push(reg);
+                }
+                KeepShape::EnvFace { face } => {
+                    // Card P3e: the escaped closure's env face — the
+                    // closure binding's register IS its minted env
+                    // (possibly a phi joining the mint with the nil
+                    // fallback), the face entry maps the captured
+                    // borrower's name to its box, and the box's slot 0
+                    // holds the row. The chain loads the row exactly
+                    // the way the closure body's own face reads do
+                    // (`enter_env_ctx`), and the box's content death
+                    // defers to the min-scope drain with the dedup
+                    // flag (two expansions' boxes over ONE row free it
+                    // exactly once at the exit).
+                    let env = reg;
+                    let key_reg = self.next_reg();
+                    self.emit(bridges::str_key_const(
+                        Reg::new(key_reg),
+                        crate::abi::str_key_of_bytes(face.name.as_bytes()),
+                    ));
+                    let cell_reg = self.next_reg();
+                    let cell = Reg::<Ptr>::new(cell_reg);
+                    self.emit(bridges::table_get::<Ptr>(
+                        cell,
+                        env,
+                        TableKey::Str(Reg::new(key_reg)),
+                    ));
+                    let idx = self.next_reg();
+                    self.emit(bridges::load_int(Reg::new(idx), 0));
+                    let row_reg = self.next_reg();
+                    let row = Reg::<Ptr>::new(row_reg);
+                    self.emit(bridges::table_get::<Ptr>(
+                        row,
+                        cell,
+                        TableKey::Int(Reg::new(idx)),
+                    ));
+                    regs.push(row);
+                    self.defer_env_borrower_box(
+                        env,
+                        face.depth,
+                        face.name.as_ref(),
+                        min_scope,
+                        true,
+                    );
                 }
             }
-            regs.push(reg);
         }
         regs.sort_unstable_by_key(|r| r.id);
         regs.dedup_by_key(|r| r.id);
@@ -613,7 +794,11 @@ impl<'a> IrLowerer<'a> {
         // deferral).
         if let Some(env_reg) = local.env_origin {
             if !local.cell_owns {
-                self.defer_env_borrower_box(env_reg, local.decl_depth, &name);
+                // Card P3e: the pre-P3e deferrals keep the program-exit
+                // drain scope and the plain sequential emission (the
+                // dedup flag stays off — the pre-P3e faces emit
+                // byte-identically).
+                self.defer_env_borrower_box(env_reg, local.decl_depth, &name, 0, false);
             }
             return;
         }
@@ -1194,6 +1379,11 @@ impl<'a> IrLowerer<'a> {
         // reclaims a detached kept row exactly once, and a still-housed
         // occupant no-ops (its housing's own frees own it).
         self.emit_detached_cell_frees(true);
+        debug_assert!(
+            self.detached_cell_frees.is_empty(),
+            "deferred borrower-box frees outlived the root exit — a \
+             box's death was planned past the program's end"
+        );
         debug_assert!(
             self.keep_deaths.is_empty(),
             "pending keep deaths outlived every scope — a keep's carrier \

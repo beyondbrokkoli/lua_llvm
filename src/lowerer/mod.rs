@@ -262,7 +262,13 @@ pub struct IrLowerer<'a> {
     /// takes it down) just before the housings and envs free — the
     /// runtime's detached contract makes the emission exact (a
     /// detached row frees exactly once, a still-housed row skips).
-    detached_cell_frees: BTreeSet<RegId>,
+    /// Card P3e: each entry carries its drain plan — the lowerer scope
+    /// index where the box's death must fire (lower = outer = later
+    /// death) and whether the box's row may alias another deferred
+    /// row (the escape-face deferrals; the drain's pointer-dedup
+    /// cascade fires only when a dedup-capable entry is in the
+    /// selected set, so the pre-P3e faces emit byte-identically).
+    detached_cell_frees: BTreeMap<RegId, DrainPlan>,
     /// O3.5 Fix #2a: the rematched deaths awaiting their statement's
     /// end — (original key, result register, the edge's `orphaned`
     /// verdict, the displaced allocs — see `FnFrame::return_deaths`);
@@ -277,6 +283,20 @@ struct EnvMemo {
     reg: Reg<Ptr>,
     stored: BTreeSet<String>,
     depths: BTreeMap<String, usize>,
+}
+
+/// Card P3e: one deferred borrower-box content death's drain plan —
+/// the lowerer scope index where it must drain (lower = outer = later
+/// death: a box a still-live outer closure reads waits for the outer
+/// scope's exit) and whether the box's row may alias another deferred
+/// row. The aliasing hazard is the escape-face class itself (two
+/// expansions of one closure mint two boxes over ONE row), so only
+/// the escape-face deferrals raise the flag; the pre-P3e entries keep
+/// the plain sequential emission byte-identically.
+#[derive(Clone, Copy)]
+struct DrainPlan {
+    drain_scope: usize,
+    dedup: bool,
 }
 
 mod collectors;

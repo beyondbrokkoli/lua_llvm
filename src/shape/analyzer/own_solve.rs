@@ -77,6 +77,13 @@ pub struct EnvState {
 pub struct CellVal {
     pub own: OwnState,
     pub allocs: BTreeSet<AllocId>,
+    /// Card P3e: the escaped closures this cell's value carries —
+    /// per captured face, the CREATOR-side cell's state at the
+    /// creation. Joined monotonically (key union, per-key join);
+    /// empty for every non-closure value. The storing frame
+    /// downstream reads these to derive the escape-direction
+    /// displace keeps the in-scope scan cannot see.
+    pub closure_faces: BTreeMap<BindingKey, CellVal>,
 }
 
 /// A slot's abstract content: the rows housed at `(alloc, lane)` and
@@ -163,6 +170,10 @@ pub struct ExprVal {
     pub own: OwnState,
     pub allocs: BTreeSet<AllocId>,
     pub source_cell: Option<CellId>,
+    /// Card P3e: the escaped closures the value carries — the
+    /// creation's capture faces, or a call's callee ret faces. Empty
+    /// for every scalar value.
+    pub closure_faces: BTreeMap<BindingKey, CellVal>,
 }
 
 impl ExprVal {
@@ -171,12 +182,18 @@ impl ExprVal {
             own: OwnState::Uninit,
             allocs: BTreeSet::new(),
             source_cell: None,
+            closure_faces: BTreeMap::new(),
         }
     }
 
     fn join(a: &ExprVal, b: &ExprVal) -> ExprVal {
         let mut allocs = a.allocs.clone();
         allocs.extend(b.allocs.iter().copied());
+        let mut closure_faces = a.closure_faces.clone();
+        for (key, face) in &b.closure_faces {
+            let slot = closure_faces.entry(key.clone()).or_default();
+            slot.join(face);
+        }
         ExprVal {
             own: OwnState::join(&a.own, &b.own),
             allocs,
@@ -185,6 +202,7 @@ impl ExprVal {
             } else {
                 None
             },
+            closure_faces,
         }
     }
 }
@@ -219,9 +237,16 @@ impl UpvalSeed {
 // ---------------------------------------------------------------------------
 
 impl CellVal {
-    fn join(&mut self, other: &CellVal) {
+    pub(super) fn join(&mut self, other: &CellVal) {
         self.own = OwnState::join(&self.own, &other.own);
         self.allocs.extend(other.allocs.iter().copied());
+        // Card P3e: the escaped closure faces join by key — the same
+        // monotone vocabulary the rows ride (a re-solve grows a face,
+        // never shrinks it).
+        for (key, face) in &other.closure_faces {
+            let slot = self.closure_faces.entry(key.clone()).or_default();
+            slot.join(face);
+        }
     }
 }
 
@@ -387,6 +412,11 @@ pub struct InstanceSummary {
     pub param_effects: Vec<ParamEffect>,
     pub upval_effects: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
     pub ret: RetEffect,
+    /// Card P3e: the ret faces the body's returns joined — the caller
+    /// reads them at the call and binds them onto the receiving
+    /// binding's cell. Part of the summary equality, so a grown face
+    /// map dirties the callers exactly like a grown `ret` does.
+    pub ret_closure_faces: BTreeMap<BindingKey, CellVal>,
 }
 
 impl InstanceSummary {
@@ -406,6 +436,12 @@ impl InstanceSummary {
                 .extend(sites.iter().cloned());
         }
         self.ret = RetEffect::join(&self.ret, &other.ret);
+        // Card P3e: the ret faces join by key — monotone across
+        // re-solves like every summary dimension.
+        for (key, face) in &other.ret_closure_faces {
+            let slot = self.ret_closure_faces.entry(key.clone()).or_default();
+            slot.join(face);
+        }
     }
 }
 
@@ -432,6 +468,10 @@ pub struct CallEffects {
     /// keys it owns itself; the rest ride back to the driver, which
     /// routes them into the creator's next solve.
     pub upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>>,
+    /// Card P3e: the returned closures' escaped faces, joined over the
+    /// call's callee instances — the caller binds them onto the
+    /// receiving binding's cell.
+    pub ret_closure_faces: BTreeMap<BindingKey, CellVal>,
 }
 
 /// The driver's oracle: solving one call demand-driven. Implemented
@@ -555,6 +595,10 @@ struct Acc {
     /// the tree-closure edges the edge-frees derivation partitions
     /// from.
     edge_slots: BTreeMap<NodeId, BTreeMap<(AllocId, SlotLane), SlotVal>>,
+    /// Card P3e: the returned closures' escaped faces, joined across
+    /// the body's returns — the summary transport the caller reads at
+    /// the call (the mirror of the `RetEffect` itself).
+    ret_closure_faces: BTreeMap<BindingKey, CellVal>,
 }
 
 impl Default for Acc {
@@ -576,6 +620,7 @@ impl Default for Acc {
             call_slots: BTreeMap::new(),
             return_allocs: BTreeMap::new(),
             edge_slots: BTreeMap::new(),
+            ret_closure_faces: BTreeMap::new(),
         }
     }
 }
@@ -870,6 +915,10 @@ impl<'a> Solver<'a> {
                         CellVal {
                             own: val.own.clone(),
                             allocs: val.allocs.clone(),
+                            // Card P3e: the binding carries the value's
+                            // escaped closure faces (a closure literal's
+                            // capture snapshot rides its binding).
+                            closure_faces: val.closure_faces.clone(),
                         },
                     );
                     // O2: the declaration write joins the lifetime
@@ -878,6 +927,7 @@ impl<'a> Solver<'a> {
                     joined.join(&CellVal {
                         own: val.own.clone(),
                         allocs: val.allocs.clone(),
+                        closure_faces: val.closure_faces.clone(),
                     });
                 }
             }
@@ -991,6 +1041,7 @@ impl<'a> Solver<'a> {
                         CellVal {
                             own: write_own.clone(),
                             allocs: val.allocs.clone(),
+                            closure_faces: val.closure_faces.clone(),
                         },
                     );
                     // O2: the rebind write joins the lifetime
@@ -999,6 +1050,7 @@ impl<'a> Solver<'a> {
                     joined.join(&CellVal {
                         own: write_own,
                         allocs: val.allocs.clone(),
+                        closure_faces: val.closure_faces.clone(),
                     });
                 }
             }
@@ -1043,6 +1095,13 @@ impl<'a> Solver<'a> {
                     .extend(val.allocs.iter().copied());
                 let effect = self.derive_ret(&val, state);
                 acc.ret = RetEffect::join(&acc.ret, &effect);
+                // Card P3e: the returned closure's escaped faces join
+                // the summary transport — the caller reads them at the
+                // call, the mirror of the `RetEffect` itself.
+                for (key, face) in &val.closure_faces {
+                    let slot = acc.ret_closure_faces.entry(key.clone()).or_default();
+                    slot.join(face);
+                }
             }
             // The diversions and blocks ride the CFG's edges; their
             // bodies are separate statements with their own points.
@@ -1370,6 +1429,11 @@ impl<'a> Solver<'a> {
             Expr::Function { id, .. } => {
                 // The creation: snapshot the captured cells from THIS
                 // instance's state — this instance is the creator.
+                // Card P3e: the creation ALSO stamps the closure value
+                // with its escaped faces (the captured cells' states),
+                // so a storing frame downstream can derive the
+                // escape-direction keep.
+                let mut closure_faces: BTreeMap<BindingKey, CellVal> = BTreeMap::new();
                 if let Some(captures) = self.creation_captures.get(id) {
                     let borrowed_all: BTreeSet<AllocId> = state
                         .cells
@@ -1419,8 +1483,35 @@ impl<'a> Solver<'a> {
                             entry.entry(key).or_default().join(&seed);
                         }
                     }
+                    // Card P3e: the escaped faces — a captured cell
+                    // whose state names rows, a borrow, or its own
+                    // nested faces rides the closure value (the
+                    // creator's state at the creation; a captured
+                    // closure's own faces ride inside its cell value,
+                    // so a closure capturing a closure transports
+                    // transitively).
+                    for cap_key in captures.values() {
+                        let Some(cell) = self.arena.cell_id(&CellKey::Binding(cap_key.clone()))
+                        else {
+                            continue;
+                        };
+                        let cval = state.cells.get(&cell).cloned().unwrap_or_default();
+                        if cval.allocs.is_empty()
+                            && !matches!(cval.own, OwnState::Borrowed(_))
+                            && cval.closure_faces.is_empty()
+                        {
+                            continue;
+                        }
+                        let slot = closure_faces.entry(cap_key.clone()).or_default();
+                        slot.join(&cval);
+                    }
                 }
-                ExprVal::scalar()
+                ExprVal {
+                    own: OwnState::Uninit,
+                    allocs: BTreeSet::new(),
+                    source_cell: None,
+                    closure_faces,
+                }
             }
             Expr::Call { callee, args, id } => {
                 self.eval_expr(callee, state, acc, oracle);
@@ -1449,6 +1540,9 @@ impl<'a> Solver<'a> {
                     own: effects.ret.own_state(),
                     allocs: effects.ret_allocs.clone(),
                     source_cell: None,
+                    // Card P3e: the callee's ret faces ride the value —
+                    // the caller's binding carries them to its stores.
+                    closure_faces: effects.ret_closure_faces.clone(),
                 }
             }
         }
@@ -1479,6 +1573,9 @@ impl<'a> Solver<'a> {
                 own: OwnState::Borrowed(sources),
                 allocs: val.allocs.clone(),
                 source_cell: None,
+                // Card P3e: a captured closure's own faces ride the
+                // snapshot's cell value (the transitive transport).
+                closure_faces: val.closure_faces.clone(),
             };
         }
         let val = state.cells.get(&cell).cloned().unwrap_or_default();
@@ -1500,6 +1597,7 @@ impl<'a> Solver<'a> {
             own: val.own,
             allocs: val.allocs.clone(),
             source_cell: Some(cell),
+            closure_faces: val.closure_faces.clone(),
         }
     }
 
@@ -1556,6 +1654,7 @@ impl<'a> Solver<'a> {
             own: OwnState::Owned,
             allocs,
             source_cell: None,
+            closure_faces: BTreeMap::new(),
         }
     }
 
@@ -1609,6 +1708,7 @@ impl<'a> Solver<'a> {
             own: OwnState::Borrowed(sources),
             allocs,
             source_cell: None,
+            closure_faces: BTreeMap::new(),
         }
     }
 
@@ -1900,6 +2000,7 @@ impl<'a> Solver<'a> {
             param_effects: param_vec,
             upval_effects: acc.upval_displaced,
             ret: acc.ret,
+            ret_closure_faces: acc.ret_closure_faces,
         };
         output.foreign_upval_displaced = acc.foreign_upval_displaced;
         output.snapshots = acc.snapshots;

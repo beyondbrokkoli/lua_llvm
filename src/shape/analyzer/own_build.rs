@@ -293,6 +293,10 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 CellVal {
                     own: arg.own.clone(),
                     allocs: arg.allocs.clone(),
+                    // Card P3e: a closure ARGUMENT carries its escaped
+                    // faces into the callee's entry (the callee's own
+                    // stores derive the escape-direction keeps).
+                    closure_faces: arg.closure_faces.clone(),
                 },
             );
             for (k, v) in &caller_state.slots {
@@ -565,11 +569,15 @@ impl CalleeOracle for Oracle<'_, '_> {
                 ret_allocs: BTreeSet::new(),
                 exit_slots: BTreeMap::new(),
                 upval_displaced: BTreeMap::new(),
+                ret_closure_faces: BTreeMap::new(),
             };
         }
         let mut param_effects: Vec<ParamEffect> = Vec::new();
         let mut ret = RetEffect::NonTable;
         let mut ret_allocs: BTreeSet<AllocId> = BTreeSet::new();
+        // Card P3e: the call's escaped closure faces, joined over the
+        // callee instances — the transport the caller binds.
+        let mut ret_closure_faces: BTreeMap<BindingKey, CellVal> = BTreeMap::new();
         let mut upval_displaced: BTreeMap<BindingKey, BTreeSet<DisplaceSite>> = BTreeMap::new();
         // O6 (the alias-call un-blinding): the Fresh callees' exit
         // slot contents — the housing gap's heal (see CallEffects).
@@ -653,6 +661,14 @@ impl CalleeOracle for Oracle<'_, '_> {
                 param_effects[i].join(effect);
             }
             ret = RetEffect::join(&ret, &summary.ret);
+            // Card P3e: the kid's ret faces join the call's transport —
+            // a grown face map participates in the summary equality, so
+            // the dirty edges re-solve the callers exactly as a grown
+            // `ret` does.
+            for (key, face) in &summary.ret_closure_faces {
+                let slot = ret_closure_faces.entry(key.clone()).or_default();
+                slot.join(face);
+            }
             match &summary.ret {
                 RetEffect::Fresh(set) => {
                     ret_allocs.extend(set.iter().copied());
@@ -696,6 +712,7 @@ impl CalleeOracle for Oracle<'_, '_> {
             ret_allocs,
             exit_slots,
             upval_displaced,
+            ret_closure_faces,
         }
     }
 }

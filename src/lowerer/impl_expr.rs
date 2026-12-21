@@ -293,6 +293,15 @@ impl<'a> IrLowerer<'a> {
                     for s in body {
                         an.lower_stmt(s)?;
                     }
+                    // Card P3e (oversight fix 3): the body close's drain
+                    // rides ahead of the exit frees — the housings must
+                    // not reach a deferred row first. take == true: the
+                    // close is the fall-through's last site out of this
+                    // body; it fires the fall-through's copy and retires
+                    // the entry (the return arms fired their own copies
+                    // and kept it), so the caller's later sites see
+                    // nothing.
+                    an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                     match scope_key {
                         // O2-Q3: the fn body's exit point names the fn
                         // node — the suppression map's FnExit key.

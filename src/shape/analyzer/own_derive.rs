@@ -61,7 +61,15 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 if event.dyn_lane && event.param_routed {
                     continue;
                 }
-                let mut keeps: BTreeMap<BindingKey, KeepVerdict> = BTreeMap::new();
+                // Card P3e: the keep map keys (borrower, face) — the
+                // direct borrowers ride `(key, None)`; an escaped
+                // closure's env-face keep rides `(closure, Some(face))`.
+                // `kept_borrowers` records the borrowers a direct keep
+                // already covers, so the face scans never double-keep
+                // (the zero-drift guarantee over the existing faces).
+                let mut keeps: BTreeMap<(BindingKey, Option<BindingKey>), KeepVerdict> =
+                    BTreeMap::new();
+                let mut kept_borrowers: BTreeSet<BindingKey> = BTreeSet::new();
                 let mut doomed = event.doomed.clone();
                 let mut blind = event.blind_slots.clone();
                 // --- the in-instance borrowers ---
@@ -112,8 +120,9 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                 .filter(|a| event.displaced_allocs.contains(a))
                                 .copied()
                                 .collect();
+                            kept_borrowers.insert(key.clone());
                             keeps.insert(
-                                key.clone(),
+                                (key.clone(), None),
                                 KeepVerdict {
                                     shape: self.keep_shape(*id, key),
                                     orphaned: !val.allocs.is_empty()
@@ -125,6 +134,45 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                     key: key.clone(),
                                 },
                             );
+                        }
+                        // --- Card P3e: the escaped closures' env faces
+                        // ---
+                        //
+                        // The same pre-store states, read through the
+                        // closure values' capture faces: a face whose
+                        // borrower is NOT in the storing scope (and no
+                        // direct keep covers it) borrows a row the store
+                        // displaces — the escape-direction keep, the
+                        // mirror image of the ancestor climb. The face
+                        // key is the CREATOR-side binding (the walk's
+                        // coordinate the env face entries and the box
+                        // registry key on).
+                        for (closure_key, cval) in states {
+                            if !scoped.is_some_and(|set| set.contains(closure_key)) {
+                                continue;
+                            }
+                            for (face_key, face_val) in &cval.closure_faces {
+                                if scoped.is_some_and(|set| set.contains(face_key)) {
+                                    continue;
+                                }
+                                if kept_borrowers.contains(face_key) {
+                                    continue;
+                                }
+                                if !self.borrows_doomed(face_val, &doomed, &blind) {
+                                    continue;
+                                }
+                                keeps.insert(
+                                    (closure_key.clone(), Some(face_key.clone())),
+                                    KeepVerdict {
+                                        key: closure_key.clone(),
+                                        shape: KeepShape::EnvFace {
+                                            face: face_key.clone(),
+                                        },
+                                        orphaned: false,
+                                        displaced_allocs: BTreeSet::new(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -162,8 +210,9 @@ impl<'a, 'u> Oracle<'a, 'u> {
                             if !self.borrows_doomed(val, &doomed, &blind) {
                                 continue;
                             }
+                            kept_borrowers.insert(key.clone());
                             keeps.insert(
-                                key.clone(),
+                                (key.clone(), None),
                                 KeepVerdict {
                                     shape: self.keep_shape(parent, key),
                                     // An ancestor-chain borrower's rows
@@ -175,6 +224,40 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                     key: key.clone(),
                                 },
                             );
+                        }
+                        // Card P3e: the ancestor-side escape faces —
+                        // the same scan one frame up: a CALLER's
+                        // closure borrows the row the callee's store
+                        // displaces (the cross-frame shared row). The
+                        // doomed set here is already the climb's
+                        // call-slot expansion, so a face over a row
+                        // hanging under the displaced subtree keeps.
+                        for (closure_key, cval) in states {
+                            if !scoped.is_some_and(|set| set.contains(closure_key)) {
+                                continue;
+                            }
+                            for (face_key, face_val) in &cval.closure_faces {
+                                if scoped.is_some_and(|set| set.contains(face_key)) {
+                                    continue;
+                                }
+                                if kept_borrowers.contains(face_key) {
+                                    continue;
+                                }
+                                if !self.borrows_doomed(face_val, &doomed, &blind) {
+                                    continue;
+                                }
+                                keeps.insert(
+                                    (closure_key.clone(), Some(face_key.clone())),
+                                    KeepVerdict {
+                                        key: closure_key.clone(),
+                                        shape: KeepShape::EnvFace {
+                                            face: face_key.clone(),
+                                        },
+                                        orphaned: false,
+                                        displaced_allocs: BTreeSet::new(),
+                                    },
+                                );
+                            }
                         }
                     }
                     anc = parent;
