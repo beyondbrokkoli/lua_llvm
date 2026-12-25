@@ -469,6 +469,16 @@ impl<'a> IrLowerer<'a> {
         let r = f(self);
         self.ctrl_depth -= 1;
         let cells = self.scope_cells.pop().expect("index-aligned");
+        // Card P3f: the pop's deaths ride AHEAD of the scoped drains
+        // and the cell frees (the emit_root_frees order) — the boxes
+        // stay live for the exit-site resolution, and a displaced row
+        // frees before any housing or cell teardown can reach it
+        // first. Closes that ran `emit_scope_frees` already retired
+        // this scope's entries, so this is the fallback for closes
+        // without one: no stash means the deaths all fire
+        // (self-arbiting).
+        let cov = std::mem::take(&mut self.exit_cover_stash);
+        self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
         // Card P3e: the scoped deferred-box drain — the boxes whose
         // drain scope died with this block free their detached rows
         // here, ahead of every housing/cell free on the exit (the
@@ -478,13 +488,6 @@ impl<'a> IrLowerer<'a> {
         // its register.
         self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
         self.free_dead_scope_cells(&cells);
-        // O3b: the derived keeps' pending deaths — the bindings this
-        // scope declared die here (the detached rows' single free).
-        // O3.5 Fix #1: the pop's coverage is the exit the closure's
-        // emit_scope_frees just emitted (stashed); a closure without
-        // one stashes nothing and the deaths all fire (self-arbiting).
-        let cov = std::mem::take(&mut self.exit_cover_stash);
-        self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
         self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
         r
@@ -503,16 +506,17 @@ impl<'a> IrLowerer<'a> {
         self.scope_cells.push(BTreeSet::new());
         let r = f(self);
         let cells = self.scope_cells.pop().expect("index-aligned");
+        // Card P3f: the pop's deaths ride AHEAD of the scoped drains
+        // and the cell frees (see `in_block`) — closes that ran
+        // `emit_scope_frees` already retired this scope's entries, so
+        // this tail is the fallback for closes without one.
+        let cov = std::mem::take(&mut self.exit_cover_stash);
+        self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
         // Card P3e: the scoped deferred-box drain (see `in_block`) —
         // the do-block's dying boxes free their rows ahead of the
         // scope's own cell frees.
         self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
         self.free_dead_scope_cells(&cells);
-        // O3b: the derived keeps' pending deaths — the bindings this
-        // scope declared die here (the detached rows' single free); the
-        // pop's coverage is the stashed exit (see in_block).
-        let cov = std::mem::take(&mut self.exit_cover_stash);
-        self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
         self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
         r
@@ -591,7 +595,16 @@ impl<'a> IrLowerer<'a> {
         // O3.5 Fix #1: the plain families just emitted are the pop's
         // coverage — stashed for the scope-pop death hook (the arm
         // families are never coverage; the pop takes the stash).
-        self.exit_cover_stash = self.exit_covered_carriers(&frees, &pt);
+        let cov = self.exit_covered_carriers(&frees, &pt);
+        self.exit_cover_stash = cov.clone();
+        // Card P3f: the deaths ride AHEAD of the housing frees (the
+        // emit_root_frees order) — a housed row's detached free no-ops
+        // into the housing's own sweep, while a displaced row frees
+        // before any housing can reach it first; the exit-site
+        // resolution reloads a boxed carrier's slot while the box is
+        // still live. The pop hooks' own deaths turn into a no-op
+        // for closes that ran this (the entries retired here).
+        self.emit_keep_deaths_at(self.scopes.len() - 1, &cov);
         self.emit_frees(&frees, &pt)?;
         if let Some(arms) = self.shape.arm_do_exit_frees.get(&key) {
             for e in arms {
@@ -690,12 +703,21 @@ impl<'a> IrLowerer<'a> {
                 }
                 KeepShape::Slot => {
                     if !local.cell_owns {
+                        // Card P3f: the verdict's orphan evidence rides
+                        // with the death (the Name arm's passthrough) —
+                        // only the `return b` rematch consults it (the
+                        // P2c statement-end upgrade gates), so a
+                        // returned Slot borrower's kept row frees
+                        // unconditionally at the caller while every
+                        // non-returning exit stays on the conditional
+                        // detached form and co-housed survivors keep
+                        // their downgrade.
                         self.register_keep_death(
                             verdict.key.name.to_string(),
                             local,
                             reg,
-                            false,
-                            BTreeSet::new(),
+                            verdict.orphaned,
+                            verdict.displaced_allocs.clone(),
                         );
                     }
                     regs.push(reg);
@@ -859,6 +881,76 @@ impl<'a> IrLowerer<'a> {
             .collect()
     }
 
+    /// Card P3f: the death key's declaring binding, resolved by its
+    /// exact scope slot — the exit-site resolution reads the LIVE
+    /// local's register coordinates (the dominating declaration reg or
+    /// the join phi; the box for a cell-backed binding), never the
+    /// store-site register the death captured.
+    fn lookup_live_local(&self, key: &(usize, String, u64)) -> Option<&Local> {
+        self.scopes
+            .get(key.0)
+            .and_then(|s| s.get(&key.1))
+            .and_then(|local| {
+                (local.scope_idx == key.0 && local.binding_gen == key.2).then_some(local)
+            })
+    }
+
+    /// Card P3f: the death's TEARDOWN ORDER coordinate — the binding's
+    /// own register (the box for a cell-backed binding, else the
+    /// dominating pointer reg), falling back to the death's saved
+    /// register for the synthetic `$ret#…` keys (no binding). Descending
+    /// order frees the deeper scopes first and, within one scope, the
+    /// later-declared (inner) borrower's row before the outer housing
+    /// containing it.
+    fn death_order_key(&self, key: &(usize, String, u64), death: &PendingDeath) -> (usize, RegId) {
+        let reg = match self.lookup_live_local(key) {
+            Some(local) => {
+                if let Some(box_reg) = local.cell {
+                    box_reg.id
+                } else if let Ok(r) = ptr_of(local.reg) {
+                    r.id
+                } else {
+                    death.reg.id
+                }
+            }
+            None => death.reg.id,
+        };
+        (key.0, reg)
+    }
+
+    /// Card P3f: the row a pending death frees, resolved AT THE EXIT —
+    /// a cell-backed binding reloads its box's slot 0 right here (the
+    /// emission dominates every use — the Helium dominance face), an
+    /// unboxed binding rides its own dominating declaration/phi
+    /// register, and the synthetic `$ret#…` keys (no live binding) keep
+    /// the carried register. Must run while the box is still live —
+    /// every caller emits the deaths ahead of the housing and cell
+    /// frees.
+    fn resolve_death_reg_at_exit(
+        &mut self,
+        key: &(usize, String, u64),
+        death: &PendingDeath,
+    ) -> Reg<Ptr> {
+        if let Some(local) = self.lookup_live_local(key).cloned() {
+            if let Some(box_reg) = local.cell {
+                let idx = self.next_reg();
+                self.emit(bridges::load_int(Reg::new(idx), 0));
+                let row_reg = self.next_reg();
+                let row = Reg::<Ptr>::new(row_reg);
+                self.emit(bridges::table_get::<Ptr>(
+                    row,
+                    box_reg,
+                    TableKey::Int(Reg::new(idx)),
+                ));
+                return row;
+            }
+            if let Ok(r) = ptr_of(local.reg) {
+                return r;
+            }
+        }
+        Reg::new(death.reg.id)
+    }
+
     /// O3.5 Fix #1: the per-entry emission rule at one hook — the
     /// carrier's Local resolves on the current scope stack; an entry
     /// the exit's coverage names (with the Local's own
@@ -873,7 +965,13 @@ impl<'a> IrLowerer<'a> {
     /// death IS the row's free (the measured A8 heal). Everything else
     /// fires — the mechanical safety invariant: a pending death only
     /// fires on a row no same-exit legacy free will touch afterwards;
-    /// the coverage sets are that invariant's encoding.
+    /// the coverage sets are that invariant's encoding. Card P3f: the
+    /// firing path resolves the row AT THE EXIT (the live binding's box
+    /// reload or its dominating register — never the store-site
+    /// register), and a diverting edge fires its OWN path's copy
+    /// WITHOUT removing the entry (the owning close retires it;
+    /// removing here strands the fall-through's displaced row — the
+    /// early-return leak face).
     fn emit_keep_death_at_exit(
         &mut self,
         key: (usize, String, u64),
@@ -906,19 +1004,44 @@ impl<'a> IrLowerer<'a> {
             }),
             "a pending death fired on a carrier a same-exit legacy free also frees"
         );
-        self.emit_keep_death(&key);
+        let death = if owning_exit {
+            self.keep_deaths.remove(&key)
+        } else {
+            // Card P3f: the diverting edge fires its OWN path's copy and
+            // KEEPS the entry — the owning close retires it (covered →
+            // removed, uncovered → one last fire on the paths that
+            // fall through). Removing here would consume the death on
+            // the EARLY edge's lowering only, stranding the
+            // fall-through paths' displaced row (the early-return
+            // leak face).
+            self.keep_deaths.get(&key).cloned()
+        };
+        if let Some(death) = death {
+            let row = self.resolve_death_reg_at_exit(&key, &death);
+            self.emit(bridges::table_free_detached(row));
+        }
     }
 
     /// Emits the pending deaths of every binding declared in the scope
     /// the caller is about to pop — the scope stack's index IS the
     /// declaring walk depth (`capture_owner` resolves by it).
     pub(super) fn emit_keep_deaths_at(&mut self, scope: usize, covered: &BTreeSet<String>) {
-        let keys: Vec<(usize, String, u64)> = self
+        let mut keys: Vec<(usize, String, u64)> = self
             .keep_deaths
             .range((scope, String::new(), 0)..)
             .take_while(|((depth, _, _), _)| *depth == scope)
             .map(|(k, _)| k.clone())
             .collect();
+        // Card P3f: the deaths tear down by DESCENDING (scope, reg) —
+        // the deeper scopes first and, within one scope, the inner
+        // borrower's row before the outer housing containing it (the
+        // map's alphabetical order freed `a_outer` before `z_inner` and
+        // reached the inner row through freed housing memory).
+        keys.sort_by(|a, b| {
+            let ord_a = self.keep_deaths.get(a).map(|d| self.death_order_key(a, d));
+            let ord_b = self.keep_deaths.get(b).map(|d| self.death_order_key(b, d));
+            ord_b.cmp(&ord_a).then_with(|| b.cmp(a))
+        });
         for key in keys {
             self.emit_keep_death_at_exit(key, covered, true);
         }
@@ -926,38 +1049,56 @@ impl<'a> IrLowerer<'a> {
 
     /// The diverting-edge hook (a `break` or a `return` crossing
     /// `base` scopes): covered entries skip WITHOUT removal (each edge
-    /// is its own path); the rest fire. O3.5 Fix #2a: an entry whose
-    /// register IS the returned register is REMATCHED instead — removed
-    /// and handed back for the call site to re-key onto the result
-    /// register (the returned register is the call phi's input; a
-    /// register-id remap cannot cross the call boundary). The handoff
-    /// is edge-agnostic: all edges merge into one phi, so the first
-    /// return edge to lower takes the entry and later edges see it
-    /// gone.
+    /// is its own path); the rest fire WITHOUT removal either (Card
+    /// P3f — the owning close retires them). O3.5 Fix #2a: an entry
+    /// whose register IS the returned register — or whose binding key
+    /// matches the returned `Expr::Identifier` (Card P3f's
+    /// `escape_key`: a boxed borrower's fresh box slot load at the edge
+    /// can never equal the store-time register) — is REMATCHED onto the
+    /// return channel instead of firing. The rematch hand-off no longer
+    /// retires the entry: sibling `return b` edges rematch it again and
+    /// the frame's return_deaths dedupes the carries, while the owning
+    /// FnExit close fires-or-retires it for the paths that never
+    /// returned.
     pub(super) fn emit_keep_deaths_from(
         &mut self,
         base: usize,
         covered: &BTreeSet<String>,
         escape: Option<Reg<Ptr>>,
+        escape_key: Option<(usize, String, u64)>,
     ) -> Vec<CarriedDeath> {
-        let keys: Vec<(usize, String, u64)> = self
+        let mut keys: Vec<(usize, String, u64)> = self
             .keep_deaths
             .range((base, String::new(), 0)..)
             .map(|(k, _)| k.clone())
             .collect();
+        // Card P3f: the same descending (scope, reg) teardown order as
+        // the pop hooks (see `emit_keep_deaths_at`).
+        keys.sort_by(|a, b| {
+            let ord_a = self.keep_deaths.get(a).map(|d| self.death_order_key(a, d));
+            let ord_b = self.keep_deaths.get(b).map(|d| self.death_order_key(b, d));
+            ord_b.cmp(&ord_a).then_with(|| b.cmp(a))
+        });
         let mut rematched: Vec<CarriedDeath> = Vec::new();
         for key in keys {
             if let Some(escape) = escape
-                && self
-                    .keep_deaths
-                    .get(&key)
-                    .is_some_and(|death| death.reg.id == escape.id)
+                && self.keep_deaths.get(&key).is_some_and(|death| {
+                    death.reg.id == escape.id || escape_key.as_ref() == Some(&key)
+                })
             {
                 let (orphaned, displaced_allocs) = match self.keep_deaths.get(&key) {
                     Some(death) => (death.orphaned, death.displaced_allocs.clone()),
                     None => (false, BTreeSet::new()),
                 };
-                self.keep_deaths.remove(&key);
+                // Card P3f: the rematch is a diverting edge's hand-off —
+                // the entry STAYS pending (this edge is not the row's
+                // only exit: the owning FnExit close retires it on the
+                // paths that never returned). A boxed borrower's `return
+                // b` matches through `escape_key` (the fresh box slot
+                // load at THIS edge can never equal the store-time
+                // register), and duplicate carries from sibling `return
+                // b` edges deduplicate at the frame's return_deaths
+                // extend.
                 rematched.push((key, escape.id, orphaned, displaced_allocs));
                 continue;
             }
@@ -1048,10 +1189,16 @@ impl<'a> IrLowerer<'a> {
     /// different occupant than the model feared). The edge-scope
     /// emissions keep the conditional form — the unconditional upgrade
     /// is the rematched death's alone (the caller's statement end,
-    /// after the last read).
+    /// after the last read). Card P3f: the pointer resolves through the
+    /// live binding (the dominating box reload or declaration reg —
+    /// never the store-site register), so a rebind lowering after a
+    /// conditional-arm store cannot reference the arm's load from the
+    /// join. The on-rebind caller fires BEFORE `update_var` overwrites
+    /// the binding, so the reload still sees the OLD row.
     fn emit_keep_death(&mut self, key: &(usize, String, u64)) {
         if let Some(death) = self.keep_deaths.remove(key) {
-            self.emit(bridges::table_free_detached(death.reg));
+            let row = self.resolve_death_reg_at_exit(key, &death);
+            self.emit(bridges::table_free_detached(row));
         }
     }
 

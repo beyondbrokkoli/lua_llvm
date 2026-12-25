@@ -1008,10 +1008,19 @@ impl<'a> IrLowerer<'a> {
                 };
                 self.emit(bridges::print(operands, float_mode));
                 self.emit_stmt_temp_frees(stmt)?;
+                // O3.5 Fix #2a (Card P3f): the enclosing statement's end
+                // resolves the rematched return-edge deaths no binding
+                // claimed — the print's operands may carry one
+                // (`print(make_b(true).v)`), and the caller's last read
+                // is the operand read above.
+                self.resolve_unclaimed_return_deaths(stmt)?;
             }
             Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr, None)?;
                 self.emit_stmt_temp_frees(stmt)?;
+                // Card P3f: the expression statement's end resolves the
+                // unclaimed rematched deaths the same way (see Print).
+                self.resolve_unclaimed_return_deaths(stmt)?;
             }
             Stmt::Break { .. } => {
                 if let Some(&top) = self.instance_chain.last()
@@ -1047,6 +1056,17 @@ impl<'a> IrLowerer<'a> {
                     .cloned()
                     .unwrap_or_default();
                 let scope_base = self.break_ctxs.last().expect("checked above").scope_base;
+                // Card P3f: the deaths ride AHEAD of the edge's drains
+                // and frees — a displaced row frees before any housing
+                // can reach it first, a still-housed row no-ops into the
+                // housing's own sweep, and the exit-site resolution
+                // reloads a boxed carrier's slot while its box is still
+                // live. The edge fires its OWN path's copy and KEEPS the
+                // entry (the loop's fall-through close retires it; the
+                // coverage skips without removal — each edge is its own
+                // path).
+                let cov = self.exit_covered_carriers(&frees, &PointKey::Before(stmt.id()));
+                self.emit_keep_deaths_from(scope_base, &cov, None, None);
                 // Card P3e (oversight fix 1): the scoped deferred-box
                 // drain rides AHEAD of the break edge's frees — the
                 // housings the edge frees must not reach a deferred row
@@ -1061,14 +1081,6 @@ impl<'a> IrLowerer<'a> {
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 self.emit_break_edge_cell_frees(scope_base);
-                // O3b: the derived keeps' pending deaths on the break
-                // edge — the crossed scopes' borrowers die here too
-                // (each edge is its own path; the natural pop emits the
-                // fall-through's free). O3.5 Fix #1: the edge's coverage
-                // is the frees it just emitted — a covered carrier skips
-                // without removal.
-                let cov = self.exit_covered_carriers(&frees, &PointKey::Before(stmt.id()));
-                self.emit_keep_deaths_from(scope_base, &cov, None);
                 let ctx = self.break_ctxs.last_mut().expect("checked above");
                 let exit_block = ctx.exit_block;
                 ctx.breaks.push((self.current_block, snap));
@@ -1147,6 +1159,26 @@ impl<'a> IrLowerer<'a> {
                     crate::ir::AnyReg::Ptr(r) => Some(*r),
                     _ => None,
                 };
+                // Card P3f: the escape_key half of the rematch — a boxed
+                // borrower's `return b` loads a FRESH box slot at this
+                // edge, so the RegId rematch against the store-time
+                // register never fires; the binding's own death key
+                // matches instead. The live Local rides along for the
+                // co-housing scans below (their NAME-based half reads
+                // it).
+                let escape_binding = if escape.is_some() {
+                    match value {
+                        Some(Expr::Identifier { name, .. }) => {
+                            self.peek_var(name).ok().map(|l| (name.clone(), l))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let escape_key = escape_binding
+                    .as_ref()
+                    .map(|(name, l)| (l.scope_idx, name.clone(), l.binding_gen));
                 // Card P2c: is the returned row ORPHANED at this edge —
                 // kept only by the return's own escape keep, with no
                 // facts-known co-owner keep on any edge row? The
@@ -1163,131 +1195,30 @@ impl<'a> IrLowerer<'a> {
                 // are detected at its emission below.
                 let mut escape_facts_kept = false;
                 if let Some(e) = escape {
+                    let mut found = false;
                     for f in frees.iter() {
                         if f.detached {
                             continue;
                         }
                         let facts_keeps = self.resolve_keeps(&f.keeps)?;
-                        if facts_keeps.iter().any(|k| k.id == e.id) {
-                            escape_facts_kept = true;
-                        }
+                        // Card P3f: NAME-based half for BOXED borrowers —
+                        // the resolved keeps' fresh box slot load never
+                        // equals the escape register's RegId (see the
+                        // keep lane's matching note).
+                        found = found
+                            || facts_keeps.iter().any(|k| k.id == e.id)
+                            || escape_binding.as_ref().is_some_and(|(en, _)| {
+                                f.keeps
+                                    .iter()
+                                    .any(|k| matches!(k, crate::shape::Keep::Name(n) if n == en))
+                            });
                     }
+                    escape_facts_kept = found;
                 }
-                // Card P3e (oversight fix 2): the scoped deferred-box
-                // drain rides ahead of every edge free — the boxes whose
-                // drain scope the return crosses free their detached
-                // rows here (their envs drain after, so the boxes are
-                // still live). take == false: the edge fires ITS path's
-                // copy and KEEPS the entry — the body's close fires the
-                // fall-through's copy and retires the entry before the
-                // caller's sites lower, so the early-return path and the
-                // fall-through path each free the row exactly once and
-                // no caller-side site re-fires it. A Closure-typed
-                // return skips the boxes riding the returned closure's
-                // env — they escape with it, and the escape guard below
-                // lifts their drain scopes to the program exit.
-                if !boundary {
-                    let crossed_base = self.fn_frames.last().map(|f| f.base).unwrap_or(0);
-                    self.emit_detached_cell_frees_from(
-                        crossed_base,
-                        false,
-                        if escape_return { escape } else { None },
-                    );
-                }
-                if !keep_frees.is_empty() {
-                    // Card P2e: the keep lane needs the captured
-                    // carriers' content-row keeps too — a dying housing
-                    // riding the keep lane sweeps its tree exactly like
-                    // a plain-lane one, and the returned register alone
-                    // (the closure env) does not name the captured rows.
-                    let escape_keeps: Vec<Reg<Ptr>> =
-                        if escape_return && keep_frees.iter().any(|f| !f.detached) {
-                            self.closure_escape_keeps()
-                        } else {
-                            Vec::new()
-                        };
-                    for f in &keep_frees {
-                        // O7: the by_site rows (the derived keep-temps
-                        // bases) resolve through the site registers —
-                        // an anonymous base has no carrier to read.
-                        let table = if f.by_site {
-                            let Some(&(reg, _)) = self.handles.site_regs.get(&f.site) else {
-                                continue;
-                            };
-                            reg
-                        } else {
-                            let carrier = match &f.key {
-                                Some(key) => self.read_var_key(key),
-                                None => self.read_var(&f.carrier)?,
-                            };
-                            ptr_of(carrier.reg)?
-                        };
-                        if escape.is_some_and(|k| table.id == k.id) {
-                            continue;
-                        }
-                        if f.detached {
-                            // Card P2a: the escape flag's keep-lane half
-                            // — a captured carrier's detached row rides
-                            // out with the returned closure.
-                            if escape_return && self.captured.iter().any(|(_, n)| n == &f.carrier) {
-                                continue;
-                            }
-                            self.emit(bridges::table_free_detached(table));
-                            continue;
-                        }
-                        let facts_keeps = self.resolve_keeps(&f.keeps)?;
-                        if let Some(e) = escape
-                            && facts_keeps.iter().any(|k| k.id == e.id)
-                        {
-                            escape_facts_kept = true;
-                        }
-                        let mut keeps: Vec<Reg<Ptr>> = escape.iter().copied().collect();
-                        keeps.extend(facts_keeps);
-                        if !escape_keeps.is_empty() {
-                            keeps.extend(escape_keeps.iter().copied());
-                            keeps.sort_unstable_by_key(|k| k.id);
-                            keeps.dedup_by_key(|k| k.id);
-                        }
-                        if keeps.iter().any(|k| k.id == table.id) {
-                            continue;
-                        }
-                        if keeps.is_empty() {
-                            self.emit(bridges::table_free(table));
-                        } else {
-                            self.emit(bridges::table_free_except(table, keeps));
-                        }
-                    }
-                }
-                // Card P2d: the deferred borrower-box content frees ride
-                // ahead of the boundary edge's housings and env drain —
-                // the boxes are still live here (their envs drain after),
-                // and the detached contract no-ops a still-housed row. A
-                // boundary return can never CARRY a closure (the dialect
-                // refuses a Closure-typed host handoff), so no
-                // escape-guard deferral from THIS edge can race it.
-                if boundary {
-                    self.emit_detached_cell_frees(false);
-                }
-                self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
-                self.emit_stmt_temp_frees(stmt)?;
-                self.null_moves_of(stmt)?;
-                if boundary {
-                    self.emit_return_path_drain();
-                } else {
-                    self.emit_crossed_cell_frees();
-                }
-                // O3b: the derived keeps' pending deaths on the return
-                // edge — every scope this return crosses loses its
-                // borrowers here (the fall-through pop emits its own).
-                // O3.5 Fix #1: the edge's coverage is the frees it just
-                // emitted (the keep frees and the ret-path frees) — a
-                // covered carrier skips without removal. O3.5 Fix #2a:
-                // an entry whose register IS the returned register
-                // rematches onto the frame's return channel instead of
-                // firing — the returned register is the call phi's
-                // input, and freeing it here would free the row before
-                // the phi carried it (the measured A3/A7a faces).
                 let crossed_base = self.fn_frames.last().map(|f| f.base).unwrap_or(0);
+                // O3.5 Fix #1: the edge's coverage is the PLANNED edge
+                // frees (the keep lane and the plain lane) — a covered
+                // carrier skips without removal.
                 let mut cov = self.exit_covered_carriers(&keep_frees, &PointKey::Before(stmt.id()));
                 cov.extend(self.exit_covered_carriers(&frees, &PointKey::Before(stmt.id())));
                 // O3.5 Fix #4: the closure-escape guard — a returned
@@ -1357,7 +1288,145 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
-                let rematched = self.emit_keep_deaths_from(crossed_base, &cov, escape);
+                // O3b: the derived keeps' pending deaths on the return
+                // edge — Card P3f: they ride AHEAD of the deferred-box
+                // drains, the keep lane, and the plain frees (the
+                // emit_root_frees order): a housed row's detached free
+                // no-ops into the housing's own sweep, a displaced row
+                // frees before any housing can reach it first, and the
+                // exit-site resolution reloads a boxed carrier's slot
+                // while its box is still live. O3.5 Fix #2a: an entry
+                // whose register IS the returned register — or whose
+                // binding key is the returned identifier's (Card P3f) —
+                // rematches onto the frame's return channel instead of
+                // firing (freeing it here would free the row before the
+                // phi carried it — the measured A3/A7a faces).
+                let rematched = self.emit_keep_deaths_from(crossed_base, &cov, escape, escape_key);
+                // Card P3e (oversight fix 2): the scoped deferred-box
+                // drain rides ahead of every edge free — the boxes whose
+                // drain scope the return crosses free their detached
+                // rows here (their envs drain after, so the boxes are
+                // still live). take == false: the edge fires ITS path's
+                // copy and KEEPS the entry — the body's close fires the
+                // fall-through's copy and retires the entry before the
+                // caller's sites lower, so the early-return path and the
+                // fall-through path each free the row exactly once and
+                // no caller-side site re-fires it. A Closure-typed
+                // return skips the boxes riding the returned closure's
+                // env — they escape with it, and the escape guard above
+                // lifts their drain scopes to the program exit.
+                if !boundary {
+                    self.emit_detached_cell_frees_from(
+                        crossed_base,
+                        false,
+                        if escape_return { escape } else { None },
+                    );
+                }
+                if !keep_frees.is_empty() {
+                    // Card P2e: the keep lane needs the captured
+                    // carriers' content-row keeps too — a dying housing
+                    // riding the keep lane sweeps its tree exactly like
+                    // a plain-lane one, and the returned register alone
+                    // (the closure env) does not name the captured rows.
+                    let escape_keeps: Vec<Reg<Ptr>> =
+                        if escape_return && keep_frees.iter().any(|f| !f.detached) {
+                            self.closure_escape_keeps()
+                        } else {
+                            Vec::new()
+                        };
+                    for f in &keep_frees {
+                        // O7: the by_site rows (the derived keep-temps
+                        // bases) resolve through the site registers —
+                        // an anonymous base has no carrier to read.
+                        let table = if f.by_site {
+                            let Some(&(reg, _)) = self.handles.site_regs.get(&f.site) else {
+                                continue;
+                            };
+                            reg
+                        } else {
+                            let carrier = match &f.key {
+                                Some(key) => self.read_var_key(key),
+                                None => self.read_var(&f.carrier)?,
+                            };
+                            ptr_of(carrier.reg)?
+                        };
+                        if escape.is_some_and(|k| table.id == k.id) {
+                            continue;
+                        }
+                        if f.detached {
+                            // Card P2a: the escape flag's keep-lane half
+                            // — a captured carrier's detached row rides
+                            // out with the returned closure.
+                            if escape_return && self.captured.iter().any(|(_, n)| n == &f.carrier) {
+                                continue;
+                            }
+                            // Card P3f: the returned identifier's OWN
+                            // detached row rides the return channel —
+                            // the edge's detached free must not spend
+                            // the row the caller is about to receive
+                            // (the carried death or the receiving
+                            // binding owns its free now; the
+                            // `load through a released row` face).
+                            if escape_binding
+                                .as_ref()
+                                .is_some_and(|(name, _)| name == &f.carrier)
+                            {
+                                continue;
+                            }
+                            self.emit(bridges::table_free_detached(table));
+                            continue;
+                        }
+                        let facts_keeps = self.resolve_keeps(&f.keeps)?;
+                        // Card P3f: the co-housing comparison must ALSO be
+                        // NAME-based — resolving the entry's keeps mints a
+                        // FRESH box slot load per call, so the RegId match
+                        // alone can never see a BOXED borrower's facts
+                        // keep (the same instance-identity trap the
+                        // escape_key rematch fixed). A planned keep naming
+                        // the returned binding means a surviving co-owner
+                        // holds the row: the P2c downgrade stays exact.
+                        escape_facts_kept |= escape
+                            .is_some_and(|e| facts_keeps.iter().any(|k| k.id == e.id))
+                            || escape_binding.as_ref().is_some_and(|(en, _)| {
+                                f.keeps
+                                    .iter()
+                                    .any(|k| matches!(k, crate::shape::Keep::Name(n) if n == en))
+                            });
+                        let mut keeps: Vec<Reg<Ptr>> = escape.iter().copied().collect();
+                        keeps.extend(facts_keeps);
+                        if !escape_keeps.is_empty() {
+                            keeps.extend(escape_keeps.iter().copied());
+                            keeps.sort_unstable_by_key(|k| k.id);
+                            keeps.dedup_by_key(|k| k.id);
+                        }
+                        if keeps.iter().any(|k| k.id == table.id) {
+                            continue;
+                        }
+                        if keeps.is_empty() {
+                            self.emit(bridges::table_free(table));
+                        } else {
+                            self.emit(bridges::table_free_except(table, keeps));
+                        }
+                    }
+                }
+                // Card P2d: the deferred borrower-box content frees ride
+                // ahead of the boundary edge's housings and env drain —
+                // the boxes are still live here (their envs drain after),
+                // and the detached contract no-ops a still-housed row. A
+                // boundary return can never CARRY a closure (the dialect
+                // refuses a Closure-typed host handoff), so no
+                // escape-guard deferral from THIS edge can race it.
+                if boundary {
+                    self.emit_detached_cell_frees(false);
+                }
+                self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
+                self.emit_stmt_temp_frees(stmt)?;
+                self.null_moves_of(stmt)?;
+                if boundary {
+                    self.emit_return_path_drain();
+                } else {
+                    self.emit_crossed_cell_frees();
+                }
                 // Card P2c: the rematched entries carry their verdict's
                 // orphan flag plus the displaced rows' origin sites. The
                 // upgrade fires only when every origin site sits inside
@@ -1367,7 +1436,11 @@ impl<'a> IrLowerer<'a> {
                 // what makes the orphan claim runtime-true), and no
                 // edge row's facts keeps name the escape register (a
                 // facts-known co-owner overrides back to the
-                // conditional detached free).
+                // conditional detached free). Card P3f: the tagging
+                // stays AFTER the two lanes' emissions — the keep lane's
+                // facts-keep detection is an EMISSION-time scan, and the
+                // orphan downgrade must see both lanes' verdicts — while
+                // the deaths themselves fired AHEAD of every free above.
                 let edge_sites: BTreeSet<usize> = keep_frees
                     .iter()
                     .chain(frees.iter())
@@ -1404,7 +1477,23 @@ impl<'a> IrLowerer<'a> {
                     })
                     .collect();
                 if let Some(frame) = self.fn_frames.last_mut() {
-                    frame.return_deaths.extend(tagged);
+                    // Card P3f: the rematch no longer retires the entry,
+                    // so sibling `return b` edges each carry it —
+                    // deduplicate by the ORIGINAL key (AND the orphan
+                    // verdicts, UNION the displaced allocs) so the call
+                    // site inserts ONE `$ret#` death.
+                    for (k, r, orphaned, allocs) in tagged {
+                        if let Some(existing) = frame
+                            .return_deaths
+                            .iter_mut()
+                            .find(|(ek, _, _, _)| ek == &k)
+                        {
+                            existing.2 = existing.2 && orphaned;
+                            existing.3.extend(allocs);
+                        } else {
+                            frame.return_deaths.push((k, r, orphaned, allocs));
+                        }
+                    }
                 }
                 self.terminate(Terminator::Jump(exit));
                 self.current_block = self.new_block();
