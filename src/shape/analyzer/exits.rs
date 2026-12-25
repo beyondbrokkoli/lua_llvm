@@ -36,9 +36,11 @@ impl Analyzer {
         let mut arm_frees: Vec<super::facts::ArmFreeEntry> = Vec::new();
         for (name, bind) in &dying {
             if bind.shape.aliases.contains(&MOVED_ROOT)
-                && self.fn_captures.values().any(|caps| caps.contains(name))
+                && self.is_binding_captured(bind.decl_fn, depth, name)
             {
-                self.own.poisoned_cell_frees.insert((depth, name.clone()));
+                self.own
+                    .poisoned_cell_frees
+                    .insert((bind.decl_fn, depth, name.clone()));
             }
         }
 

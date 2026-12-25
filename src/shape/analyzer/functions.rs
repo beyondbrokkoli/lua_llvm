@@ -142,6 +142,27 @@ impl Analyzer {
         self.walk.resolve_fn(name)
     }
 
+    /// Card P3g: is `(owner, depth, name)` a CAPTURED binding — some
+    /// closure's capture census names it at this depth with this
+    /// declaring owner (the owner coordinate kills the cross-function
+    /// contamination of the old name/depth-only lookups)?
+    pub(super) fn is_binding_captured(
+        &self,
+        owner: Option<NodeId>,
+        depth: usize,
+        name: &str,
+    ) -> bool {
+        self.fn_capture_depths.iter().any(|(f, caps)| {
+            caps.get(name).is_some_and(|&d| d == depth)
+                && self
+                    .fn_capture_owners
+                    .get(f)
+                    .and_then(|m| m.get(name))
+                    .copied()
+                    == Some(owner)
+        })
+    }
+
     pub(super) fn walk_fn_def(
         &mut self,
         rec: Gate,
@@ -154,6 +175,7 @@ impl Analyzer {
         let mut chain: BTreeMap<String, Option<NodeId>> = BTreeMap::new();
         let mut chain_depth: BTreeMap<String, usize> = BTreeMap::new();
         let mut chain_gen: BTreeMap<String, u64> = BTreeMap::new();
+        let mut chain_owner: BTreeMap<String, Option<NodeId>> = BTreeMap::new();
         for (depth, scope) in self.walk.scopes.iter().enumerate() {
             for (n, b) in scope {
                 if depth == 0 && b.fn_ptr.is_some() {
@@ -162,6 +184,7 @@ impl Analyzer {
                 chain.insert(n.clone(), b.fn_ptr);
                 chain_depth.insert(n.clone(), depth);
                 chain_gen.insert(n.clone(), b.binding_gen);
+                chain_owner.insert(n.clone(), b.decl_fn);
             }
         }
         self.fn_def_sites.insert(fn_ptr, chain.clone());
@@ -215,9 +238,24 @@ impl Analyzer {
                 )
             })
             .collect();
+        // Card P3g: the DECLARING owner per captured name — the
+        // owner-scoped coordinate every capture consumer resolves
+        // against (the capturer fn node keys the outer map).
+        let capture_owners: BTreeMap<String, Option<NodeId>> = captures
+            .iter()
+            .map(|n| {
+                (
+                    n.clone(),
+                    *chain_owner.get(n).expect(
+                        "a capture has no recorded walk-scope owner —                          captures filter the chain itself, so every                          capture's name carries an owner",
+                    ),
+                )
+            })
+            .collect();
         self.fn_captures.insert(fn_ptr, captures.clone());
         self.fn_capture_depths.insert(fn_ptr, capture_depths);
         self.fn_capture_gens.insert(fn_ptr, capture_gens);
+        self.fn_capture_owners.insert(fn_ptr, capture_owners);
         for n in &captures {
             if let Ok((_, bind)) = self.resolve(n) {
                 self.note_nil_escape(bind.aliases.iter().copied());
@@ -237,6 +275,10 @@ impl Analyzer {
         self.fn_ret_reaches.push(BTreeSet::new());
         self.fn_walk.push((fn_ptr, params.to_vec()));
         self.fn_scope_entries.push(self.walk.scopes.len());
+        // Card P3g: the body's decls stamp THIS fn as their owner
+        // (popped on every path — the closure funnels errors through
+        // `result`).
+        self.walk.owner_fn_stack.push(Some(fn_ptr));
         let mut result = Ok(());
         self.with_scope(|an| {
             let mut cell_ghosts: Vec<(String, usize)> = Vec::new();
@@ -263,25 +305,23 @@ impl Analyzer {
                 );
                 if let Some((_, g)) = cell_ghosts.iter().find(|(n, _)| n == p) {
                     let g = *g;
-                    scope.insert(
-                        p.clone(),
-                        Binding::new(TableShape {
-                            ty: Ty::Tbl(Box::new(Pending)),
-                            layout: LayoutVerdict::default(),
-                            aliases: BTreeSet::from([g]),
-                            lineage: BTreeMap::new(),
-                        }),
-                    );
+                    let mut bind = Binding::new(TableShape {
+                        ty: Ty::Tbl(Box::new(Pending)),
+                        layout: LayoutVerdict::default(),
+                        aliases: BTreeSet::from([g]),
+                        lineage: BTreeMap::new(),
+                    });
+                    bind.decl_fn = Some(fn_ptr);
+                    scope.insert(p.clone(), bind);
                 } else {
-                    scope.insert(
-                        p.clone(),
-                        Binding::new(TableShape {
-                            ty: Pending,
-                            layout: LayoutVerdict::default(),
-                            aliases: BTreeSet::new(),
-                            lineage: BTreeMap::new(),
-                        }),
-                    );
+                    let mut bind = Binding::new(TableShape {
+                        ty: Pending,
+                        layout: LayoutVerdict::default(),
+                        aliases: BTreeSet::new(),
+                        lineage: BTreeMap::new(),
+                    });
+                    bind.decl_fn = Some(fn_ptr);
+                    scope.insert(p.clone(), bind);
                 }
             }
             an.walk_stmts(rec, body);
@@ -289,6 +329,7 @@ impl Analyzer {
                 result = Err(err);
             }
         });
+        self.walk.owner_fn_stack.pop();
         if !matches!(body.last(), Some(Stmt::Return { .. })) {
             self.fn_ret_read_impure.insert(fn_ptr);
         }

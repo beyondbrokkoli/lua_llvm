@@ -284,7 +284,7 @@ pub struct ShapeFacts {
     pub release_keeps: BTreeMap<NodeId, Vec<Keep>>,
     pub rebind_releases: BTreeMap<NodeId, BTreeSet<String>>,
     pub rebind_release_keeps: BTreeMap<(NodeId, String), Vec<Keep>>,
-    pub poisoned_cell_frees: BTreeSet<(usize, String)>,
+    pub poisoned_cell_frees: BTreeSet<(Option<NodeId>, usize, String)>,
     pub arm_free_sites: BTreeMap<NodeId, Vec<ArmFreeEntry>>,
     pub arm_do_exit_frees: BTreeMap<(NodeId, u8), Vec<ArmFreeEntry>>,
     pub arm_root_exit_frees: Vec<ArmFreeEntry>,
@@ -326,6 +326,9 @@ pub struct ShapeFacts {
     pub origins: BTreeMap<NodeId, NodeId>,
     pub fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
+    /// Card P3g: the declaring owner per captured name (capturer fn
+    /// node keyed). NodeId/String only; never printed by dump.rs.
+    pub fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     pub fn_body_depths: BTreeMap<NodeId, usize>,
     pub boundary_elem: Option<Ty>,
     pub local_types: BTreeMap<(NodeId, InstanceId, String), Ty>,

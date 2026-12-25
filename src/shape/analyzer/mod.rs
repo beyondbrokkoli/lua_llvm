@@ -75,6 +75,9 @@ fn decl_pending_shape() -> TableShape {
 struct Binding {
     shape: TableShape,
     fn_ptr: Option<NodeId>,
+    /// Card P3g: the declaring function (None = the root chunk) — the
+    /// owner coordinate the capture maps resolve against.
+    decl_fn: Option<NodeId>,
     prov: Option<Prov>,
     scalar_node: Option<usize>,
     binding_gen: u64,
@@ -91,6 +94,7 @@ impl Binding {
         Binding {
             shape,
             fn_ptr: None,
+            decl_fn: None,
             prov: None,
             scalar_node: None,
             binding_gen: 0,
@@ -102,6 +106,7 @@ impl Binding {
         Binding {
             shape,
             fn_ptr,
+            decl_fn: None,
             prov: None,
             scalar_node: None,
             binding_gen: 0,
@@ -124,6 +129,9 @@ struct WalkState {
     // keep on another function's exit rows (the inline call's return
     // edge resolves before the housing's capture could ever run).
     scope_housed_ghosts: Vec<BTreeSet<usize>>,
+    /// Card P3g: the enclosing-function stack at the decl sites —
+    /// None = the root chunk. Pushed per walk_fn_def body.
+    owner_fn_stack: Vec<Option<NodeId>>,
     changed: bool,
     arm_depth: usize,
     boundary_fix: Option<Ty>,
@@ -152,6 +160,13 @@ enum Prov {
 }
 
 impl WalkState {
+    /// Card P3g: the function whose body the walk is currently inside
+    /// (None = the root chunk) — the owner stamped onto every binding
+    /// declared there.
+    fn current_decl_fn(&self) -> Option<NodeId> {
+        *self.owner_fn_stack.last().unwrap_or(&None)
+    }
+
     fn binding_at(&self, name: &str) -> Option<(usize, &Binding)> {
         self.scopes
             .iter()
@@ -275,7 +290,7 @@ struct OwnershipState {
     release_keeps: BTreeMap<NodeId, Vec<super::facts::Keep>>,
     rebind_releases: BTreeMap<NodeId, BTreeSet<String>>,
     rebind_release_keeps: BTreeMap<(NodeId, String), Vec<super::facts::Keep>>,
-    poisoned_cell_frees: BTreeSet<(usize, String)>,
+    poisoned_cell_frees: BTreeSet<(Option<NodeId>, usize, String)>,
     arm_free_sites: BTreeMap<NodeId, Vec<super::facts::ArmFreeEntry>>,
     arm_do_exit_frees: BTreeMap<(NodeId, u8), Vec<super::facts::ArmFreeEntry>>,
     arm_root_exit_frees: Vec<super::facts::ArmFreeEntry>,
@@ -523,6 +538,10 @@ struct Analyzer {
     step4_deferrals: Vec<super::own_facts::Step4Deferral>,
     fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
+    /// Card P3g: the declaring owner per captured name — the CAPTURER
+    /// fn node keys the outer map; the value names the binding's
+    /// OWNER function (None = root chunk). NodeId/String only (N3).
+    fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     fn_body_depths: BTreeMap<NodeId, usize>,
     loop_scope_entries: Vec<usize>,
 }
@@ -570,6 +589,7 @@ pub fn analyze_with_own(
         walk: WalkState {
             scopes: vec![boundary_root_scope()],
             scope_housed_ghosts: vec![BTreeSet::new()],
+            owner_fn_stack: vec![None],
             changed: false,
             arm_depth: 0,
             boundary_fix: None,
@@ -704,6 +724,7 @@ pub fn analyze_with_own(
         step4_deferrals: Vec::new(),
         fn_capture_depths: BTreeMap::new(),
         fn_capture_gens: BTreeMap::new(),
+        fn_capture_owners: BTreeMap::new(),
         fn_body_depths: BTreeMap::new(),
         loop_scope_entries: Vec::new(),
     };
@@ -719,11 +740,13 @@ pub fn analyze_with_own(
         a.walk.boundary_fix = None;
         a.walk.scopes = vec![boundary_root_scope()];
         a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
+        a.walk.owner_fn_stack = vec![None];
         a.fn_def_sites.clear();
         a.fn_captures.clear();
         a.step4_deferrals.clear();
         a.fn_capture_depths.clear();
         a.fn_capture_gens.clear();
+        a.fn_capture_owners.clear();
         a.walk_stmts(None, ctx.ast);
         let end = a.walk.scopes.clone();
         let stable = end == prev_end && !a.walk.changed;
@@ -943,18 +966,28 @@ pub fn analyze_with_own(
                 .all(|s| !captured_sites.contains(&s)),
             "a planned temp still dies under a captured cell"
         );
-        own_build::reconcile(&facts, &param_seeds, &mut a.own, &mut a.ledger.diagnostics);
+        own_build::reconcile(
+            &facts,
+            &chk_facts.instances,
+            &a.fn_capture_owners,
+            &a.fn_capture_depths,
+            &param_seeds,
+            &mut a.own,
+            &mut a.ledger.diagnostics,
+        );
         facts
     } else {
         own_facts::OwnFacts::empty()
     };
 
+    let fn_capture_owners = std::mem::take(&mut a.fn_capture_owners);
     let mut facts = a
         .into_recorded(
             adopt_lines,
             static_elems,
             elems_diags,
             chk_facts,
+            fn_capture_owners,
             nil_reads,
             trap_reads,
             trap_store_reads,
@@ -1051,6 +1084,8 @@ struct Recorded {
     static_elems: Vec<crate::shape::Ty>,
     elems_diags: Vec<Diagnostic>,
     chk: checker::CheckFacts,
+    /// Card P3g: carried into ShapeFacts (owner-scoped capture keys).
+    fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     nil_reads: BTreeSet<NodeId>,
     trap_reads: BTreeSet<NodeId>,
     trap_store_reads: BTreeSet<NodeId>,
@@ -1068,6 +1103,7 @@ impl Analyzer {
         static_elems: Vec<crate::shape::Ty>,
         elems_diags: Vec<Diagnostic>,
         chk: checker::CheckFacts,
+        fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
         nil_reads: BTreeSet<NodeId>,
         trap_reads: BTreeSet<NodeId>,
         trap_store_reads: BTreeSet<NodeId>,
@@ -1090,6 +1126,7 @@ impl Analyzer {
             static_elems,
             elems_diags,
             chk,
+            fn_capture_owners,
             nil_reads,
             trap_reads,
             trap_store_reads,
@@ -1284,6 +1321,7 @@ impl Recorded {
             env_face_gens: self.chk.env_face_gens,
             fn_capture_depths: self.chk.fn_capture_depths,
             fn_capture_gens: self.chk.fn_capture_gens,
+            fn_capture_owners: self.fn_capture_owners,
             closure_fields: self.chk.closure_fields,
             call_fns: self.chk.call_fns,
             ffi_verbs: self.chk.ffi_verbs,

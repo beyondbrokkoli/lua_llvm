@@ -30,6 +30,8 @@ pub struct OwnInputs<'a> {
     pub fn_body_depths: &'a BTreeMap<NodeId, usize>,
     pub fn_capture_depths: &'a BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: &'a BTreeMap<NodeId, BTreeMap<String, u64>>,
+    /// Card P3g: the declaring owner per captured name (capturer keyed).
+    pub fn_capture_owners: &'a BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     pub env_faces: &'a BTreeMap<NodeId, BTreeMap<String, crate::shape::Ty>>,
     pub env_face_depths: &'a BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub env_face_gens: &'a BTreeMap<NodeId, BTreeMap<String, u64>>,
@@ -88,6 +90,7 @@ impl<'a> OwnInputs<'a> {
             fn_body_depths: &a.fn_body_depths,
             fn_capture_depths: &a.fn_capture_depths,
             fn_capture_gens: &a.fn_capture_gens,
+            fn_capture_owners: &a.fn_capture_owners,
             env_faces: &chk.env_faces,
             env_face_depths: &chk.env_face_depths,
             env_face_gens: &chk.env_face_gens,

@@ -293,6 +293,7 @@ impl Analyzer {
                         .map(|b| b.binding_gen + 1)
                         .unwrap_or(0);
                     let mut bind = Binding::with_fn(decl_pending_shape(), ptr);
+                    bind.decl_fn = self.walk.current_decl_fn();
                     bind.binding_gen = binding_gen;
                     self.walk
                         .scopes
@@ -323,6 +324,7 @@ impl Analyzer {
                         .map(|b| b.binding_gen + 1)
                         .unwrap_or(0);
                     let mut bind = Binding::with_fn(decl_pending_shape(), None);
+                    bind.decl_fn = self.walk.current_decl_fn();
                     bind.binding_gen = binding_gen;
                     self.walk
                         .scopes
@@ -541,10 +543,9 @@ impl Analyzer {
                         None => {
                             pre_bound = true;
                             let depth = self.walk.scopes.len() - 1;
-                            self.walk.scopes[depth].insert(
-                                name.clone(),
-                                Binding::with_fn(decl_pending_shape(), Some(expr.id())),
-                            );
+                            let mut bind = Binding::with_fn(decl_pending_shape(), Some(expr.id()));
+                            bind.decl_fn = self.walk.current_decl_fn();
+                            self.walk.scopes[depth].insert(name.clone(), bind);
                             omni::fn_face_write(
                                 name,
                                 depth,

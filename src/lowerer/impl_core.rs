@@ -33,8 +33,14 @@ impl<'a> IrLowerer<'a> {
             fn_frames: Vec::new(),
             captured: shape
                 .fn_capture_depths
-                .values()
-                .flat_map(|m| m.iter().map(|(n, &d)| (d, n.clone())))
+                .iter()
+                .flat_map(|(f, depths)| {
+                    let owners = shape.fn_capture_owners.get(f);
+                    depths.iter().map(move |(n, &d)| {
+                        let owner = owners.and_then(|m| m.get(n)).copied().flatten();
+                        (owner, d, n.clone())
+                    })
+                })
                 .collect(),
             scope_cells: vec![BTreeSet::new()],
             for_latches: BTreeMap::new(),
@@ -75,10 +81,14 @@ impl<'a> IrLowerer<'a> {
     }
 
     fn free_cell_content(&mut self, cell: &Reg<Ptr>) {
-        let Some((depth, name, ty)) = self.cell_contents.get(&cell.id).cloned() else {
+        let Some((owner, depth, name, ty)) = self.cell_contents.get(&cell.id).cloned() else {
             return;
         };
-        if !self.shape.poisoned_cell_frees.contains(&(depth, name)) {
+        if !self
+            .shape
+            .poisoned_cell_frees
+            .contains(&(owner, depth, name))
+        {
             return;
         }
         let idx = self.next_reg();
@@ -157,20 +167,18 @@ impl<'a> IrLowerer<'a> {
         drain_scope: usize,
         dedup: bool,
     ) {
-        if self
-            .shape
-            .poisoned_cell_frees
-            .contains(&(depth, name.to_string()))
-        {
-            return;
-        }
         let envs = self.reachable_env_regs(env);
         let boxes: Vec<RegId> = self
             .cell_contents
             .iter()
-            .filter(|(box_id, (c_depth, c_name, _))| {
+            .filter(|(box_id, (c_owner, c_depth, c_name, _))| {
                 *c_depth == depth
                     && c_name == name
+                    && !self.shape.poisoned_cell_frees.contains(&(
+                        *c_owner,
+                        *c_depth,
+                        c_name.clone(),
+                    ))
                     && self.binding_cells.get(box_id).is_some_and(|holders| {
                         holders.iter().any(|x| envs.iter().any(|e| e.id == x.id))
                     })
@@ -259,13 +267,13 @@ impl<'a> IrLowerer<'a> {
             if !self.binding_cells.contains_key(&box_id) {
                 continue;
             }
-            let Some((depth, name, ty)) = self.cell_contents.get(&box_id).cloned() else {
+            let Some((owner, depth, name, ty)) = self.cell_contents.get(&box_id).cloned() else {
                 continue;
             };
             if self
                 .shape
                 .poisoned_cell_frees
-                .contains(&(depth, name.clone()))
+                .contains(&(owner, depth, name.clone()))
             {
                 continue;
             }
@@ -427,6 +435,25 @@ impl<'a> IrLowerer<'a> {
         let id = self.blocks.len();
         self.blocks.push(BasicBlock::new(id));
         id
+    }
+
+    /// Card P3g: the function whose body is currently lowering
+    /// (None = the root chunk) — the owner coordinate for capture
+    /// lookups.
+    pub(super) fn current_fn_node(&self) -> Option<NodeId> {
+        self.instance_chain
+            .last()
+            .and_then(|id| self.shape.instances.get(id))
+            .and_then(|info| info.fn_node)
+    }
+
+    /// Card P3g: is THIS carrier (by its live binding's declaring
+    /// owner + depth + name) a captured binding of the current fn?
+    pub(super) fn is_carrier_captured(&self, carrier: &str) -> bool {
+        self.peek_var(carrier).ok().is_some_and(|l| {
+            self.captured
+                .contains(&(l.decl_fn, l.decl_depth, carrier.to_string()))
+        })
     }
 
     pub(super) fn next_reg(&mut self) -> RegId {
@@ -828,6 +855,7 @@ impl<'a> IrLowerer<'a> {
             (local.scope_idx, name, local.binding_gen),
             PendingDeath {
                 reg,
+                decl_fn: local.decl_fn,
                 walk_depth: local.decl_depth,
                 orphaned,
                 displaced_allocs,
@@ -984,10 +1012,11 @@ impl<'a> IrLowerer<'a> {
         {
             let box_owned = local.cell.is_some()
                 && (local.cell_owns
-                    || self
-                        .shape
-                        .poisoned_cell_frees
-                        .contains(&(local.decl_depth, key.1.clone())));
+                    || self.shape.poisoned_cell_frees.contains(&(
+                        local.decl_fn,
+                        local.decl_depth,
+                        key.1.clone(),
+                    )));
             if covered.contains(&key.1) || box_owned {
                 if owning_exit {
                     self.keep_deaths.remove(&key);
@@ -1362,12 +1391,23 @@ impl<'a> IrLowerer<'a> {
     /// non-detached free row actually survives (a coverage-skipped row
     /// must not mint dead reads; the frozen IR goldens stay put).
     pub(super) fn closure_escape_keeps(&mut self) -> Vec<Reg<Ptr>> {
-        let names: Vec<String> = self.captured.iter().map(|(_, n)| n.clone()).collect();
         let mut keeps: BTreeMap<RegId, Reg<Ptr>> = BTreeMap::new();
-        for name in &names {
-            let Ok(carrier) = self.peek_var(name) else {
+        // Card P3g: each captured (owner, depth, name) resolves against
+        // the LIVE binding — a captured carrier of an ENCLOSING fn (a
+        // helper h() returning a closure over outer's r) is protected
+        // too, while unrelated same-name locals never match.
+        let entries: Vec<(Option<NodeId>, usize, String)> = self
+            .captured
+            .iter()
+            .map(|(o, d, n)| (*o, *d, n.clone()))
+            .collect();
+        for (owner, depth, name) in entries {
+            let Ok(carrier) = self.peek_var(&name) else {
                 continue;
             };
+            if carrier.decl_fn != owner || carrier.decl_depth != depth {
+                continue;
+            }
             if !matches!(carrier.ty, Ty::Tbl(_)) {
                 continue;
             }
@@ -1398,7 +1438,7 @@ impl<'a> IrLowerer<'a> {
         let mut releases: Vec<Reg<Ptr>> = Vec::new();
         let mut releases_kept: Vec<(Reg<Ptr>, Vec<Reg<Ptr>>)> = Vec::new();
         for f in frees {
-            if escape_return && f.detached && self.captured.iter().any(|(_, n)| n == &f.carrier) {
+            if escape_return && f.detached && self.is_carrier_captured(&f.carrier) {
                 continue;
             }
             let carrier = self.peek_var(&f.carrier)?;
@@ -1722,10 +1762,13 @@ impl<'a> IrLowerer<'a> {
             }
             None => 0,
         };
-        let boxed = matches!(
-            ty,
-            Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Any | Ty::Closure(_) | Ty::Tbl(_)
-        ) && self.captured.contains(&(decl_depth, name.clone()));
+        let boxed =
+            matches!(
+                ty,
+                Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Any | Ty::Closure(_) | Ty::Tbl(_)
+            ) && self
+                .captured
+                .contains(&(self.current_fn_node(), decl_depth, name.clone()));
         // O4b (the lift): the classification IS the owns verdict for
         // boxed table cells — the arms are the solve's verdicts
         // rendered, never the walk's name set. The lookup key is the
@@ -1781,8 +1824,10 @@ impl<'a> IrLowerer<'a> {
             self.table_set(box_reg, TableKey::Int(Reg::new(idx)), reg, &ty)?;
             self.binding_cells.insert(box_id, Vec::new());
             if !owns && matches!(ty, Ty::Tbl(_)) {
-                self.cell_contents
-                    .insert(box_id, (decl_depth, name.clone(), ty.clone()));
+                self.cell_contents.insert(
+                    box_id,
+                    (self.current_fn_node(), decl_depth, name.clone(), ty.clone()),
+                );
             }
             self.scope_cells
                 .last_mut()
@@ -1813,12 +1858,14 @@ impl<'a> IrLowerer<'a> {
                 (depth, name.clone(), binding_gen),
                 PendingDeath {
                     reg: Reg::new(bind_reg.id()),
+                    decl_fn: self.current_fn_node(),
                     walk_depth: decl_depth,
                     orphaned,
                     displaced_allocs,
                 },
             );
         }
+        let decl_owner = self.current_fn_node();
         self.scopes.last_mut().unwrap().insert(
             name,
             Local {
@@ -1826,6 +1873,7 @@ impl<'a> IrLowerer<'a> {
                 cell,
                 cell_owns: owns && cell.is_some(),
                 capture: None,
+                decl_fn: decl_owner,
                 ty,
                 layout,
                 binding_gen,
@@ -1846,6 +1894,7 @@ impl<'a> IrLowerer<'a> {
         layout: LayoutVerdict,
         cap_depth: usize,
         cap_gen: u64,
+        owner_fn: Option<NodeId>,
         env: Reg<Ptr>,
     ) {
         self.push_dbg_bind(&name, AnyReg::Ptr(cell), None);
@@ -1893,6 +1942,7 @@ impl<'a> IrLowerer<'a> {
                 cell: Some(cell),
                 cell_owns,
                 capture: None,
+                decl_fn: owner_fn,
                 ty,
                 layout,
                 binding_gen: cap_gen,
@@ -2008,6 +2058,7 @@ impl<'a> IrLowerer<'a> {
                     (local.scope_idx, name.to_string(), local.binding_gen),
                     PendingDeath {
                         reg: Reg::new(incoming),
+                        decl_fn: local.decl_fn,
                         walk_depth: local.decl_depth,
                         orphaned,
                         displaced_allocs: displaced_allocs.clone(),
@@ -2111,6 +2162,7 @@ impl<'a> IrLowerer<'a> {
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
+        let decl_fn = local.decl_fn;
         let scope_idx = local.scope_idx;
         let env_origin = local.env_origin;
         let mut local = Local {
@@ -2118,6 +2170,7 @@ impl<'a> IrLowerer<'a> {
             cell: None,
             cell_owns,
             capture: None,
+            decl_fn,
             ty,
             layout,
             binding_gen,
@@ -2158,6 +2211,7 @@ impl<'a> IrLowerer<'a> {
             cell: Some(cell),
             cell_owns: local.cell_owns,
             capture: None,
+            decl_fn: local.decl_fn,
             ty: local.ty.clone(),
             layout: local.layout,
             binding_gen: local.binding_gen,
@@ -2341,6 +2395,7 @@ impl<'a> IrLowerer<'a> {
         let binding_gen = local.binding_gen;
         let cell_owns = local.cell_owns;
         let decl_depth = local.decl_depth;
+        let decl_fn = local.decl_fn;
         let scope_idx = local.scope_idx;
         let env_origin = local.env_origin;
         let mut local = Local {
@@ -2348,6 +2403,7 @@ impl<'a> IrLowerer<'a> {
             cell: None,
             cell_owns,
             capture: None,
+            decl_fn,
             ty,
             layout,
             binding_gen,

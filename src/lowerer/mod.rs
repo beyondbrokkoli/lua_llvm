@@ -72,6 +72,8 @@ struct Local {
     reg: AnyReg,
     cell: Option<Reg<Ptr>>,
     cell_owns: bool,
+    /// Card P3g: the declaring function (None = the root chunk).
+    decl_fn: Option<NodeId>,
     capture: Option<usize>,
     ty: Ty,
     layout: LayoutVerdict,
@@ -132,6 +134,10 @@ struct BreakCtx {
 #[derive(Clone)]
 struct PendingDeath {
     reg: Reg<Ptr>,
+    /// Card P3g: the kept binding's DECLARING function — the escape
+    /// guard's owner coordinate (a helper fn's Closure-typed return
+    /// drops deaths whose decl_fn it captured, even across frames).
+    decl_fn: Option<NodeId>,
     /// Card P3b: the declaring binding's WALK depth — the coordinate
     /// `self.captured` (and the shape's own maps) are keyed in. The
     /// death's KEY is the declaring scope index (`scope_idx`); the
@@ -216,8 +222,8 @@ pub struct IrLowerer<'a> {
     reg_len_policies: BTreeMap<u32, LenPolicy>,
     binding_cells: BindingCells,
     fn_frames: Vec<FnFrame>,
-    captured: BTreeSet<(usize, String)>,
-    cell_contents: BTreeMap<RegId, (usize, String, Ty)>,
+    captured: BTreeSet<(Option<NodeId>, usize, String)>,
+    cell_contents: BTreeMap<RegId, (Option<NodeId>, usize, String, Ty)>,
     scope_cells: Vec<BTreeSet<RegId>>,
     for_latches: BTreeMap<String, (RegId, RegId)>,
     /// Card P3c: the shadowed bindings, ONE map per lowerer scope —

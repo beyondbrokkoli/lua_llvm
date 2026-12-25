@@ -1088,6 +1088,11 @@ impl<'a, 'u> Oracle<'a, 'u> {
             .and_then(|info| info.fn_node)
             .map(|f| self.inputs.fn_body_depths.get(&f).copied().unwrap_or(0))
             .unwrap_or(0);
+        let inst_fn = self
+            .inputs
+            .instances
+            .get(&inst)
+            .and_then(|info| info.fn_node);
         let boxed = self.inputs.fn_capture_depths.iter().any(|(f, caps)| {
             caps.get(key.name.as_ref())
                 .is_some_and(|&d| d == depth && d == key.depth)
@@ -1099,6 +1104,17 @@ impl<'a, 'u> Oracle<'a, 'u> {
                     .copied()
                     .unwrap_or(0)
                     == key.generation
+                // Card P3g: the capture must belong to THIS instance's
+                // declaring fn — a sibling function's capture of the
+                // same (name, depth, gen) never boxes another fn's
+                // local.
+                && self
+                    .inputs
+                    .fn_capture_owners
+                    .get(f)
+                    .and_then(|o| o.get(key.name.as_ref()))
+                    .copied()
+                    == Some(inst_fn)
         });
         if boxed {
             KeepShape::Slot
@@ -1292,11 +1308,25 @@ impl<'a, 'u> Oracle<'a, 'u> {
     pub(super) fn assemble(&self) -> OwnFacts {
         let mut facts = OwnFacts::empty();
         let lines = super::own_facts::line_index(self.inputs.ast);
-        let captured: BTreeSet<BindingKey> = self
-            .creation_captures
-            .values()
-            .flat_map(|m| m.values().cloned())
-            .collect();
+        // Card P3g: the captured keys scoped by DECLARING owner — the
+        // old flat union let a sibling function's capture contaminate
+        // another fn's same-name binding (the Helium face).
+        let mut captured_by_owner: BTreeMap<Option<NodeId>, BTreeSet<BindingKey>> = BTreeMap::new();
+        for (capturer, caps) in &self.creation_captures {
+            for (name, key) in caps {
+                let owner = self
+                    .inputs
+                    .fn_capture_owners
+                    .get(capturer)
+                    .and_then(|m| m.get(name))
+                    .copied()
+                    .flatten();
+                captured_by_owner
+                    .entry(owner)
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
         let outcomes = self.outcomes.borrow();
         let mut mixed: BTreeMap<InstanceId, BTreeMap<BindingKey, u32>> = BTreeMap::new();
         // The snapshot-only face joins (A4's refusal scope): a
@@ -1347,6 +1377,16 @@ impl<'a, 'u> Oracle<'a, 'u> {
         // derivation's complement (a keep-covered borrower accepts:
         // the pure-proof acceptance PF-4 ruled).
         self.derive_displace_refusals(&facts, &lines, &mut refusals);
+        let captured_here = |inst_fn: Option<NodeId>, key: &BindingKey| -> bool {
+            captured_by_owner
+                .get(&inst_fn)
+                .is_some_and(|s| s.contains(key))
+                || inst_fn.is_some_and(|f| {
+                    self.creation_captures
+                        .get(&f)
+                        .is_some_and(|m| m.values().any(|k| k == key))
+                })
+        };
         for (id, output) in outcomes.iter() {
             // The owner-cell classification (O2-Q2): the FULL
             // lifetime join (A4/H-2) — the declaration and rebind
@@ -1373,6 +1413,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 .get(id)
                 .map(|p| p.local_allocs.clone())
                 .unwrap_or_default();
+            let inst_fn = self.inputs.instances.get(id).and_then(|info| info.fn_node);
             let class_of = |state: &OwnState, allocs: &BTreeSet<AllocId>| -> CellClass {
                 if matches!(state, OwnState::Owned) && !allocs.is_empty() {
                     let any_ownable = allocs
@@ -1407,7 +1448,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 }
             };
             for (key, val) in &output.writes {
-                if !captured.contains(key) {
+                if !captured_here(inst_fn, key) {
                     continue;
                 }
                 let class = class_of(&val.own, &val.allocs);

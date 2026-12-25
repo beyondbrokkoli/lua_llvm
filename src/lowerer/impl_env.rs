@@ -112,7 +112,7 @@ impl<'a> IrLowerer<'a> {
                 self.binding_cells.insert(box_id, vec![env]);
                 if matches!(ty, Ty::Tbl(_)) {
                     self.cell_contents
-                        .insert(box_id, (depth, name.clone(), ty.clone()));
+                        .insert(box_id, (local.decl_fn, depth, name.clone(), ty.clone()));
                 }
                 self.table_set(
                     env,
@@ -171,6 +171,13 @@ impl<'a> IrLowerer<'a> {
                     )
                 })
                 .unwrap_or((self.cur_walk_depth(), 0));
+            let cap_owner = self
+                .shape
+                .fn_capture_owners
+                .get(&ptr)
+                .and_then(|m| m.get(&name))
+                .copied()
+                .flatten();
             self.declare_cell_view(
                 name,
                 cell,
@@ -178,6 +185,7 @@ impl<'a> IrLowerer<'a> {
                 LayoutVerdict::default(),
                 cap_depth,
                 cap_gen,
+                cap_owner,
                 origin,
             );
         }

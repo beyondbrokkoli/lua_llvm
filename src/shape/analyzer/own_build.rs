@@ -1048,6 +1048,9 @@ pub(super) fn param_seed_allocs(
 /// free is the teardown).
 pub(super) fn reconcile(
     facts: &OwnFacts,
+    instances: &BTreeMap<InstanceId, InstanceInfo>,
+    fn_capture_owners: &BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
+    fn_capture_depths: &BTreeMap<NodeId, BTreeMap<String, usize>>,
     param_seeds: &BTreeMap<InstanceId, BTreeSet<AllocId>>,
     own: &mut super::OwnershipState,
     diagnostics: &mut Vec<Diagnostic>,
@@ -1057,11 +1060,24 @@ pub(super) fn reconcile(
     // BoxedOwner trees joined with every `Owned` exit row set and the
     // param seeds (the rows whose frees the caller owns, so a param
     // borrower's teardown free must stay suppressed).
-    let mut pruned: BTreeSet<(usize, String)> = BTreeSet::new();
-    for (depth, name) in &own.poisoned_cell_frees {
+    let mut pruned: BTreeSet<(Option<NodeId>, usize, String)> = BTreeSet::new();
+    for (owner_fn, depth, name) in &own.poisoned_cell_frees {
         let mut entries: Vec<(&InstanceId, &BindingKey)> = Vec::new();
         let mut all_borrowers = true;
         for (inst, map) in &facts.cell_classes {
+            let inst_owner = instances.get(inst).and_then(|info| info.fn_node);
+            // Card P3g: the instance participates when its OWN fn owns
+            // the poisoned binding — or when its fn CAPTURES that
+            // binding at the poisoned depth (fail-closed: a missing
+            // census entry never matches).
+            let captures_binding = inst_owner.is_some_and(|f| {
+                fn_capture_depths.get(&f).and_then(|m| m.get(name)).copied() == Some(*depth)
+                    && fn_capture_owners.get(&f).and_then(|m| m.get(name)).copied()
+                        == Some(*owner_fn)
+            });
+            if inst_owner != *owner_fn && !captures_binding {
+                continue;
+            }
             for (key, class) in map {
                 if key.depth != *depth || key.name.as_ref() != name.as_str() {
                     continue;
@@ -1084,7 +1100,7 @@ pub(super) fn reconcile(
         }) {
             continue;
         }
-        pruned.insert((*depth, name.clone()));
+        pruned.insert((*owner_fn, *depth, name.clone()));
     }
     for key in pruned {
         own.poisoned_cell_frees.remove(&key);

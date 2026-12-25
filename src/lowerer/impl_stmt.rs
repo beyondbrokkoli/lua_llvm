@@ -1236,7 +1236,8 @@ impl<'a> IrLowerer<'a> {
                         .keep_deaths
                         .iter()
                         .filter(|((_, name, _), death)| {
-                            self.captured.contains(&(death.walk_depth, name.clone()))
+                            self.captured
+                                .contains(&(death.decl_fn, death.walk_depth, name.clone()))
                         })
                         .map(|(k, _)| k.clone())
                         .collect();
@@ -1357,7 +1358,7 @@ impl<'a> IrLowerer<'a> {
                             // Card P2a: the escape flag's keep-lane half
                             // — a captured carrier's detached row rides
                             // out with the returned closure.
-                            if escape_return && self.captured.iter().any(|(_, n)| n == &f.carrier) {
+                            if escape_return && self.is_carrier_captured(&f.carrier) {
                                 continue;
                             }
                             // Card P3f: the returned identifier's OWN

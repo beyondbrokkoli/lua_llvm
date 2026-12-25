@@ -12,6 +12,7 @@ impl<'a> IrLowerer<'a> {
                 cell: None,
                 cell_owns: false,
                 capture: None,
+                decl_fn: None,
                 ty: Ty::Tbl(Box::new(
                     self.shape.boundary_elem.clone().unwrap_or(Ty::Unknown(0)),
                 )),

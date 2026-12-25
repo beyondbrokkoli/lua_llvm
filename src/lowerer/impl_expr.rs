@@ -213,6 +213,7 @@ impl<'a> IrLowerer<'a> {
                                         cell: Some(cell),
                                         cell_owns: owner.cell_owns,
                                         capture: None,
+                                        decl_fn: owner.decl_fn,
                                         ty: owner.ty,
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
@@ -253,6 +254,7 @@ impl<'a> IrLowerer<'a> {
                                         cell: None,
                                         cell_owns: false,
                                         capture: Some(*d),
+                                        decl_fn: owner.decl_fn,
                                         ty: owner.ty,
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
@@ -354,6 +356,9 @@ impl<'a> IrLowerer<'a> {
                         key.clone(),
                         PendingDeath {
                             reg: Reg::new(result_id),
+                            // $ret# synthetic keys are never in
+                            // `self.captured` — the owner is moot here.
+                            decl_fn: None,
                             walk_depth: ret_walk_depth,
                             orphaned: *orphaned,
                             displaced_allocs: allocs.clone(),
