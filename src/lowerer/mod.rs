@@ -218,7 +218,7 @@ pub struct IrLowerer<'a> {
     instance_chain: Vec<InstanceId>,
     event_cursor: BTreeMap<(InstanceId, NodeId), usize>,
     env_memos: Vec<EnvMemo>,
-    env_regs: Vec<Reg<Ptr>>,
+    env_regs: Vec<ScopedEnv>,
     reg_len_policies: BTreeMap<u32, LenPolicy>,
     binding_cells: BindingCells,
     fn_frames: Vec<FnFrame>,
@@ -289,6 +289,21 @@ struct EnvMemo {
     reg: Reg<Ptr>,
     stored: BTreeSet<String>,
     depths: BTreeMap<String, usize>,
+}
+
+/// Card F2+F3: one minted env register with its DRAIN SCOPE — the
+/// lowerer scope index at whose close (or whose diverting edges out
+/// of the scope) the env's teardown fires, instead of only at the
+/// root exit. The stamp is the minting scope (`mint_env`); escape
+/// lifting (`lift_env_drain_scope`) LOWERS it when the env outlives
+/// its minting scope (a returned closure, an outer-assigned one), so
+/// every scope close frees exactly the envs whose lifetime ended
+/// with the scope and spares the escaped ones for their lifted
+/// drains.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScopedEnv {
+    pub(super) reg: Reg<Ptr>,
+    pub(super) drain_scope: usize,
 }
 
 /// Card P3e: one deferred borrower-box content death's drain plan —

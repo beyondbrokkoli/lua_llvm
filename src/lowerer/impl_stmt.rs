@@ -255,6 +255,18 @@ impl<'a> IrLowerer<'a> {
                     ty,
                 } = self.lower_expr(expr, Some(new_reg))?;
                 let layout = self.lookup_layout_for(expr)?;
+                // Card F2+F3: an outer-assigned closure's env outlives
+                // this scope — the assignment lifts the mint's drain
+                // stamp to the target binding's own declaring scope
+                // (the p1b face: `do g = function() ... end end`,
+                // `g()` after the close) so the env drains exactly
+                // where `g` dies, never inside the assigning scope.
+                if matches!(ty, Ty::Closure(_))
+                    && let crate::ir::AnyReg::Ptr(val_reg) = actual_reg
+                    && let Ok(local) = self.peek_var(name)
+                {
+                    self.lift_env_drain_scope(val_reg, local.scope_idx);
+                }
                 // O3b: a kept borrower's rebind — the detached row's
                 // release rides the legacy grant when one is planned,
                 // otherwise the keep's own pending death frees it here
@@ -340,6 +352,11 @@ impl<'a> IrLowerer<'a> {
             Stmt::IndexAssign {
                 obj, key, value, ..
             } => {
+                // Card F2+F3 (audit pass): the field-store face — the
+                // parser lowers the `rec.get = f` spelling to a String
+                // key (a field), `t[0] = f` to a computed index key.
+                // Captured before `lower_index_key` consumes the AST.
+                let key_is_field = matches!(key, Expr::String { .. });
                 let TypedReg { reg: t_any, .. } = self.lower_expr(obj, None)?;
                 let t_reg = ptr_of(t_any)?;
                 let key = self.lower_index_key(key)?;
@@ -393,7 +410,36 @@ impl<'a> IrLowerer<'a> {
                 }
 
                 let store_elem = self.elem_face_of(obj)?;
-                let v_reg = self.lower_expr(value, None)?.reg;
+                let TypedReg {
+                    reg: v_reg,
+                    ty: v_ty,
+                } = self.lower_expr(value, None)?;
+                // Card F2+F3 (audit pass): a closure stored INTO a
+                // table outlives this scope — the table's rows are
+                // readable past every close the store sits inside. A
+                // FIELD store (the `rec.get = f` spelling — the parser
+                // lowers the dot to a String key) or any chained /
+                // non-local object may escape arbitrarily (a returned
+                // `rec` rides its row), so the env lifts to the
+                // program exit; a plain index store on a simple local
+                // lifts to that table's own declaring scope.
+                if matches!(v_ty, Ty::Closure(_))
+                    && let AnyReg::Ptr(val_reg) = v_reg
+                {
+                    let field_store = key_is_field;
+                    let target_scope = if field_store {
+                        0
+                    } else {
+                        match obj {
+                            Expr::Identifier { name, .. } => self
+                                .peek_var(name)
+                                .map(|local| local.scope_idx)
+                                .unwrap_or(0),
+                            _ => 0,
+                        }
+                    };
+                    self.lift_env_drain_scope(val_reg, target_scope);
+                }
                 // O3.5 Fix #2b: the row register captured BEFORE the Any
                 // repack — the packed register id differs from the
                 // row's.
@@ -1078,6 +1124,13 @@ impl<'a> IrLowerer<'a> {
                 // loop frees the row exactly once and no later site
                 // re-fires it.
                 self.emit_detached_cell_frees_from(scope_base, false, None);
+                // Card F2+F3: the break edge's scoped env drain — the
+                // envs the edge's path leaves behind (their drain
+                // scopes sit at or below the loop's base and no escape
+                // lifted them) free on THIS path. take == false: the
+                // entry stays for the loop body's close, which fires
+                // the fall-through's copy and retires it.
+                self.emit_scoped_env_frees(scope_base, false);
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
                 self.emit_stmt_temp_frees(stmt)?;
                 self.emit_break_edge_cell_frees(scope_base);
@@ -1159,6 +1212,19 @@ impl<'a> IrLowerer<'a> {
                     crate::ir::AnyReg::Ptr(r) => Some(*r),
                     _ => None,
                 };
+                // Card F2+F3: a returned closure's env outlives this
+                // frame — its drain stamp lifts to the caller's scope
+                // (one below the frame's base) BEFORE this edge's
+                // drains fire, so the env free rides the caller's own
+                // exits instead of the callee's scope closes.
+                if escape_return && let Some(ret_env) = escape {
+                    let caller_scope = self
+                        .fn_frames
+                        .last()
+                        .map(|f| f.base.saturating_sub(1))
+                        .unwrap_or(0);
+                    self.lift_env_drain_scope(ret_env, caller_scope);
+                }
                 // Card P3f: the escape_key half of the rematch — a boxed
                 // borrower's `return b` loads a FRESH box slot at this
                 // edge, so the RegId rematch against the store-time
@@ -1267,8 +1333,14 @@ impl<'a> IrLowerer<'a> {
                     // closure's env escape with it — their deaths lift
                     // to the program exit (the closure outlives this
                     // frame; a later drain at this frame's scope would
-                    // free a row the closure still reads). The dedup
-                    // flag rides: escaped boxes can alias at the exit.
+                    // free a row the closure still reads). Card F2+F3:
+                    // a plan whose box an earlier-tearing env still
+                    // holds is consumed by THAT env's teardown (the
+                    // scoped drain consumes pending plans of the boxes
+                    // it removes), so the program-exit stamp here stays
+                    // the conservative upper bound exactly as before.
+                    // The dedup flag rides: escaped boxes can alias at
+                    // the drain.
                     if let Some(ret_env) = escape {
                         let envs = self.reachable_env_regs(ret_env);
                         let lift: Vec<RegId> = self
@@ -1322,6 +1394,14 @@ impl<'a> IrLowerer<'a> {
                         false,
                         if escape_return { escape } else { None },
                     );
+                    // Card F2+F3: the return edge's scoped env drain —
+                    // the frame's own still-dying envs free on THIS
+                    // path (the escaped closure's lifted stamp sits
+                    // below `crossed_base` and survives the edge).
+                    // take == false: the entry stays for the body
+                    // close, which fires the fall-through's copy and
+                    // retires it.
+                    self.emit_scoped_env_frees(crossed_base, false);
                 }
                 if !keep_frees.is_empty() {
                     // Card P2e: the keep lane needs the captured

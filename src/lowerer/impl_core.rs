@@ -58,9 +58,16 @@ impl<'a> IrLowerer<'a> {
         let dead: Vec<Reg<Ptr>> = cells
             .iter()
             .filter(|id| {
+                // Card F2+F3 (the pin-8 guard): a box whose deferred
+                // borrower-box plan still awaits an outer drain is not
+                // this close's kill either — the plan's detached free
+                // fires first at its own exit, and the root's `unheld`
+                // pass / the boundary's `orphans` pass free the box
+                // after it.
                 self.binding_cells
                     .get(id)
                     .is_some_and(|holders| holders.is_empty())
+                    && !self.detached_cell_frees.contains_key(*id)
             })
             .map(|&id| Reg::<Ptr>::new(id))
             .collect();
@@ -117,7 +124,7 @@ impl<'a> IrLowerer<'a> {
     /// one: a deferral must cover each env the escaped closure's value
     /// may name at runtime).
     pub(super) fn reachable_env_regs(&self, env: Reg<Ptr>) -> Vec<Reg<Ptr>> {
-        if self.env_regs.iter().any(|e| e.id == env.id) {
+        if self.env_regs.iter().any(|e| e.reg.id == env.id) {
             return vec![env];
         }
         let mut found: Vec<Reg<Ptr>> = Vec::new();
@@ -133,7 +140,7 @@ impl<'a> IrLowerer<'a> {
                         && target.id == id
                     {
                         for (_, input) in args {
-                            if self.env_regs.iter().any(|e| e.id == input.id) {
+                            if self.env_regs.iter().any(|e| e.reg.id == input.id) {
                                 if !found.iter().any(|e| e.id == input.id) {
                                     found.push(*input);
                                 }
@@ -148,6 +155,246 @@ impl<'a> IrLowerer<'a> {
         found
     }
 
+    /// Card F2+F3: the escape lift — the envs the escaping value
+    /// names (the mint itself plus the phi web's reachable mints, the
+    /// same walk `defer_env_borrower_box` rides) drain no earlier than
+    /// `target_scope`. Only LOWERS a stamp (the min): a lift past one
+    /// escape never raises another env's death back into a scope it
+    /// must have already survived. The deferred borrower-box PLANS are
+    /// deliberately untouched: a plan awaiting a box this env holds
+    /// fires with the box's actual teardown wherever it happens (the
+    /// scoped drain consumes pending plans of the boxes it removes —
+    /// the measured p3b do-escape face) — re-stamping plans here can
+    /// only fire a row a co-holder's closure still reads (the p3e
+    /// cross-frame shared-row fatal).
+    pub(super) fn lift_env_drain_scope(&mut self, reg: Reg<Ptr>, target_scope: usize) {
+        let reachable = self.reachable_env_regs(reg);
+        for e in &mut self.env_regs {
+            if reachable.iter().any(|r| r.id == e.reg.id) {
+                e.drain_scope = e.drain_scope.min(target_scope);
+            }
+        }
+    }
+
+    /// Card F2+F3: the scoped env drain — the minted envs whose drain
+    /// scope has died free here in mint order (the root drain's walk,
+    /// generalized per scope). Each dying env's held cells split into
+    /// keeps and dying cells: a cell a SURVIVING env or a LATER dying
+    /// env still holds is a keep on this env's free (its death belongs
+    /// to that env's own teardown), a cell an OUTER live scope owns
+    /// (`scope_cells[..drain_scope]`) is a keep too (the outer-cell
+    /// sparing — the box outlives the env and dies with its declaring
+    /// scope), and everything else dies with the env (the content
+    /// free rides this teardown, the parked keeps ride the env's
+    /// free — the P3a-2 contract). `take` retires the drained entries:
+    /// the env leaves `env_regs`, its id leaves every held cell's
+    /// holder list (so a later `free_dead_scope_cells` sees the exact
+    /// liveness), and the dying cells leave `binding_cells` entirely
+    /// (their teardown already owned the death — the sweep must never
+    /// double-fire). `take == false` is the diverting-edge form: the
+    /// edge fires ITS path's copy and keeps the entries for the
+    /// scope's own close, byte-identical to the boundary drains'
+    /// preview semantics. Card F2+F3 (audit pass): an env escaping
+    /// its minting scope is kept alive by PRECISE escape lifts at the
+    /// escape sites (the return value, an outer assignment, a table
+    /// literal element, a table store) — the drain itself stays a
+    /// pure stamp comparison with no frame floor.
+    pub(super) fn emit_scoped_env_frees(&mut self, drain_scope: usize, take: bool) {
+        // One dying env's classified teardown plan — the env itself,
+        // its keep cells, the cells dying with it, and every cell it
+        // held (for the take-time holder pruning).
+        struct DyingEnvPlan {
+            env: ScopedEnv,
+            keeps: Vec<Reg<Ptr>>,
+            dying_cells: Vec<Reg<Ptr>>,
+            held_cells: Vec<RegId>,
+        }
+        let (dying, surviving): (Vec<ScopedEnv>, Vec<ScopedEnv>) = self
+            .env_regs
+            .iter()
+            .copied()
+            .partition(|e| e.drain_scope >= drain_scope);
+        if dying.is_empty() {
+            return;
+        }
+        if take {
+            self.env_regs = surviving.clone();
+        }
+        // Card F2+F3 (the teardown-consumed plans): a box this pass
+        // removes whose P2d content death is still pending fires the
+        // detached free HERE — the plan's death is the box's actual
+        // teardown lane, and past the removal the plan could only
+        // strand (the root exit's ICE, the measured p3b do-escape
+        // face). The rows load ahead of every env free in DESCENDING
+        // RegId order (the P2d contract: an inner housed row no-ops
+        // while its detached housing is alive), and when any consumed
+        // plan is dedup-capable and more than one row loads, the P3e
+        // pointer-equality cascade frees a shared row exactly once.
+        let mut classified: Vec<DyingEnvPlan> = Vec::with_capacity(dying.len());
+        for (i, env) in dying.iter().enumerate() {
+            let mut keeps: Vec<Reg<Ptr>> = Vec::new();
+            let mut dying_cells: Vec<Reg<Ptr>> = Vec::new();
+            let mut held_cells: Vec<RegId> = Vec::new();
+            for (&cell_id, holders) in self.binding_cells.iter() {
+                let held_here = holders.iter().any(|h| h.id == env.reg.id);
+                if !held_here {
+                    continue;
+                }
+                held_cells.push(cell_id);
+                let held_by_surviving_env = holders.iter().any(|h| {
+                    surviving.iter().any(|s| s.reg.id == h.id)
+                        || dying[i + 1..].iter().any(|later| later.reg.id == h.id)
+                });
+                let owned_by_live_outer_scope = self.scope_cells[..drain_scope]
+                    .iter()
+                    .any(|set| set.contains(&cell_id));
+                // Card F2+F3 (the pin-8 guard): a box whose deferred
+                // borrower-box plan is dedup-capable AND waits for an
+                // outer drain (the escape-face deferrals stamp the
+                // program exit) never tears down here — the plan's row
+                // may be aliased into a box a longer-lived env still
+                // mounts (the p3e cross-frame shared row: `g0`'s env
+                // holds one box over the row, `g1`'s env another, ONE
+                // plan), so firing the plan at this close would free a
+                // row the far-side closure still reads. The box rides
+                // this env's free as a keep; the plan fires at its own
+                // outer exit with the pointer-dedup cascade, and the
+                // box's own death waits there too (the root's `unheld`
+                // pass / the boundary's `orphans` pass).
+                let deferred_to_outer_dedup = self
+                    .detached_cell_frees
+                    .get(&cell_id)
+                    .is_some_and(|p| p.dedup && p.drain_scope < drain_scope);
+                if held_by_surviving_env || owned_by_live_outer_scope || deferred_to_outer_dedup {
+                    keeps.push(Reg::new(cell_id));
+                } else {
+                    dying_cells.push(Reg::new(cell_id));
+                }
+            }
+            classified.push(DyingEnvPlan {
+                env: *env,
+                keeps,
+                dying_cells,
+                held_cells,
+            });
+        }
+        let mut torn: Vec<(RegId, DrainPlan)> = Vec::new();
+        for plan in &classified {
+            for cell in &plan.dying_cells {
+                if take {
+                    if let Some(pending) = self.detached_cell_frees.remove(&cell.id) {
+                        torn.push((cell.id, pending));
+                    }
+                } else if let Some(&pending) = self.detached_cell_frees.get(&cell.id)
+                    && pending.drain_scope < drain_scope
+                {
+                    torn.push((cell.id, pending));
+                }
+            }
+        }
+        if !torn.is_empty() {
+            torn.sort_by_key(|(id, _)| *id);
+            let dedup = torn.len() >= 2 && torn.iter().any(|(_, plan)| plan.dedup);
+            let mut rows: Vec<Reg<Ptr>> = Vec::new();
+            for (box_id, _) in torn.into_iter().rev() {
+                if !self.binding_cells.contains_key(&box_id) {
+                    continue;
+                }
+                let Some((owner, depth, name, ty)) = self.cell_contents.get(&box_id).cloned()
+                else {
+                    continue;
+                };
+                if self
+                    .shape
+                    .poisoned_cell_frees
+                    .contains(&(owner, depth, name.clone()))
+                {
+                    continue;
+                }
+                let idx = self.next_reg();
+                self.emit(bridges::load_int(Reg::new(idx), 0));
+                let row_reg = self.next_reg();
+                let row = Reg::<Ptr>::new(row_reg);
+                self.table_get(
+                    row_reg,
+                    Reg::<Ptr>::new(box_id),
+                    TableKey::Int(Reg::new(idx)),
+                    &ty,
+                );
+                let prior_count = rows.len();
+                rows.push(row);
+                if prior_count == 0 || !dedup {
+                    self.emit(bridges::table_free_detached(row));
+                    continue;
+                }
+                // Card P3e: the pointer-dedup cascade (see
+                // `emit_detached_cell_frees_from`) — skip the free when
+                // the row equals ANY previously emitted row.
+                let free_block = self.new_block();
+                let cont = self.new_block();
+                let mut j = 0;
+                while j + 1 < prior_count {
+                    let eq_reg = self.next_reg();
+                    self.emit(bridges::eq(Reg::new(eq_reg), row, rows[j]));
+                    let next = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Reg::new(eq_reg),
+                        true_block: cont,
+                        false_block: next,
+                    });
+                    self.current_block = next;
+                    j += 1;
+                }
+                let eq_reg = self.next_reg();
+                self.emit(bridges::eq(Reg::new(eq_reg), row, rows[prior_count - 1]));
+                self.terminate(Terminator::Branch {
+                    cond: Reg::new(eq_reg),
+                    true_block: cont,
+                    false_block: free_block,
+                });
+                self.current_block = free_block;
+                self.emit(bridges::table_free_detached(row));
+                self.terminate(Terminator::Jump(cont));
+                self.current_block = cont;
+            }
+        }
+        for plan in classified {
+            let DyingEnvPlan {
+                env,
+                mut keeps,
+                dying_cells,
+                held_cells,
+            } = plan;
+            for cell in &dying_cells {
+                self.free_cell_content(cell);
+            }
+            // Card P3a-2: the dying cells' parked keeps ride the env's
+            // free — the sweep must spare the housed rows the box-owned
+            // skips handed over.
+            for cell in &dying_cells {
+                keeps.extend(self.cell_teardown_keeps_of(cell.id));
+            }
+            keeps.sort_unstable_by_key(|k| k.id);
+            keeps.dedup_by_key(|k| k.id);
+            if keeps.is_empty() {
+                self.emit(bridges::table_free(env.reg));
+            } else if keeps.iter().any(|k| k.id == env.reg.id) {
+            } else {
+                self.emit(bridges::table_free_except(env.reg, keeps));
+            }
+            if take {
+                for cell_id in &held_cells {
+                    if let Some(holders) = self.binding_cells.get_mut(cell_id) {
+                        holders.retain(|h| h.id != env.reg.id);
+                    }
+                }
+                for cell in &dying_cells {
+                    self.binding_cells.remove(&cell.id);
+                }
+            }
+        }
+    }
+
     /// Card P2d: defer the borrower box's content-row death to the
     /// program's exit. The env-mounted view's registration gate (and
     /// the Closure-return escape guard) silence the kept row's death
@@ -159,6 +406,13 @@ impl<'a> IrLowerer<'a> {
     /// paths emit the detached free. Strict mutual exclusion with the
     /// poisoned path: a box the poison's `free_cell_content` already
     /// owns is never deferred (its content free is the poison's).
+    /// Card F2+F3: the plan the box's teardown can strand is consumed
+    /// by the teardown itself (`emit_scoped_env_frees`), so the
+    /// deferral stamps stay the pre-F2+F3 program-exit semantics — a
+    /// box whose envs all live to the root exits fires at the root's
+    /// detached drain exactly as before (byte-identical), and a box
+    /// whose env dies at a scope close has its pending plan consumed
+    /// by that close's teardown.
     pub(super) fn defer_env_borrower_box(
         &mut self,
         env: Reg<Ptr>,
@@ -330,40 +584,12 @@ impl<'a> IrLowerer<'a> {
     }
 
     pub(super) fn emit_return_path_drain(&mut self) {
-        let envs = self.env_regs.clone();
-        for (i, env) in envs.iter().enumerate() {
-            let mut keeps: Vec<Reg<Ptr>> = Vec::new();
-            let mut dying_cells: Vec<Reg<Ptr>> = Vec::new();
-            for (&cell_id, holders) in &self.binding_cells {
-                let held_here = holders.iter().any(|e| e.id == env.id);
-                let held_later_prefix = holders
-                    .iter()
-                    .any(|e| envs[i + 1..].iter().any(|later| later.id == e.id));
-                if held_here && held_later_prefix {
-                    keeps.push(Reg::new(cell_id));
-                } else if held_here {
-                    dying_cells.push(Reg::new(cell_id));
-                }
-            }
-            for cell in &dying_cells {
-                self.free_cell_content(cell);
-            }
-            // Card P3a-2: the dying cells' parked keeps ride the env's
-            // free — the sweep must spare the housed rows the box-owned
-            // skips handed over.
-            for cell in &dying_cells {
-                keeps.extend(self.cell_teardown_keeps_of(cell.id));
-            }
-            keeps.sort_unstable_by_key(|k| k.id);
-            keeps.dedup_by_key(|k| k.id);
-            if keeps.is_empty() {
-                self.emit(bridges::table_free(*env));
-            } else if keeps.iter().any(|k| k.id == env.id) {
-                continue;
-            } else {
-                self.emit(bridges::table_free_except(*env, keeps));
-            }
-        }
+        // Card F2+F3: the boundary's env drain rides the scoped
+        // helper (take == false preserves the preview semantics — the
+        // boundary path ends here, so the entries stay for the other
+        // exits).
+        self.emit_scoped_env_frees(0, false);
+        let envs: Vec<Reg<Ptr>> = self.env_regs.iter().map(|e| e.reg).collect();
         let orphans: Vec<Reg<Ptr>> = self
             .binding_cells
             .iter()
@@ -405,9 +631,18 @@ impl<'a> IrLowerer<'a> {
             let held_live = self.binding_cells.get(&cell_id).is_some_and(|holders| {
                 holders
                     .iter()
-                    .any(|h| self.env_regs.iter().any(|e| e.id == h.id))
+                    .any(|h| self.env_regs.iter().any(|e| e.reg.id == h.id))
             });
-            if !held_live {
+            // Card F2+F3 (the pin-8 guard): a box whose dedup-capable
+            // deferred plan waits for an outer drain is spared here
+            // too — a crossed cell freed ahead of its plan would take
+            // the plan's aliased row down before the far-side closure
+            // reads it (the p3e cross-frame shared row).
+            let deferred_outer = self
+                .detached_cell_frees
+                .get(&cell_id)
+                .is_some_and(|p| p.dedup && p.drain_scope < base);
+            if !held_live && !deferred_outer {
                 let cell = Reg::<Ptr>::new(cell_id);
                 self.free_cell_content(&cell);
                 // Card P3a-2: the parked keeps ride the cell's own free.
@@ -514,6 +749,13 @@ impl<'a> IrLowerer<'a> {
         // and an exit whose path never minted the box must never emit
         // its register.
         self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
+        // Card F2+F3: the block's minted envs drain at its close —
+        // after the keep deaths and the deferred-box drains, before
+        // the scope's own cell frees (the env teardown owns its cells'
+        // deaths; the escaped envs' stamps were lifted past this scope
+        // and stay). Every in_block close rides this — a fn body's
+        // FnExit, a while body's, an if arm's, an expansion's.
+        self.emit_scoped_env_frees(self.scopes.len() - 1, true);
         self.free_dead_scope_cells(&cells);
         self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
@@ -543,6 +785,10 @@ impl<'a> IrLowerer<'a> {
         // the do-block's dying boxes free their rows ahead of the
         // scope's own cell frees.
         self.emit_detached_cell_frees_from(self.scopes.len() - 1, true, None);
+        // Card F2+F3: the do block's minted envs drain at its close
+        // (see `in_block`) — the escaped envs' lifted stamps survive
+        // it, the block-local ones free here.
+        self.emit_scoped_env_frees(self.scopes.len() - 1, true);
         self.free_dead_scope_cells(&cells);
         self.scope_shadowed.pop().expect("index-aligned");
         self.scopes.pop();
@@ -1586,7 +1832,7 @@ impl<'a> IrLowerer<'a> {
                          pointer-carrying names",
                     );
                     debug_assert!(
-                        !self.env_regs.iter().any(|e| e.id == reg.id),
+                        !self.env_regs.iter().any(|e| e.reg.id == reg.id),
                         "an env register rode a root free's keeps — the env's one \
                          owner is its mint"
                     );
@@ -1598,40 +1844,11 @@ impl<'a> IrLowerer<'a> {
         for e in &arms {
             self.emit_arm_free(e)?;
         }
-        let envs = std::mem::take(&mut self.env_regs);
-        for (i, env) in envs.iter().enumerate() {
-            let mut keeps: Vec<Reg<Ptr>> = Vec::new();
-            let mut dying_cells: Vec<Reg<Ptr>> = Vec::new();
-            for (&cell_id, holders) in self.binding_cells.iter() {
-                let held_here = holders.iter().any(|e| e.id == env.id);
-                let held_later = holders
-                    .iter()
-                    .any(|e| envs[i + 1..].iter().any(|later| later.id == e.id));
-                if held_here && held_later {
-                    keeps.push(Reg::new(cell_id));
-                } else if held_here {
-                    dying_cells.push(Reg::new(cell_id));
-                }
-            }
-            for cell in &dying_cells {
-                self.free_cell_content(cell);
-            }
-            // Card P3a-2: the dying cells' parked keeps ride the env's
-            // free — the sweep must spare the housed rows the box-owned
-            // skips handed over.
-            for cell in &dying_cells {
-                keeps.extend(self.cell_teardown_keeps_of(cell.id));
-            }
-            keeps.sort_unstable_by_key(|k| k.id);
-            keeps.dedup_by_key(|k| k.id);
-            if keeps.is_empty() {
-                self.emit(bridges::table_free(*env));
-            } else if keeps.iter().any(|k| k.id == env.id) {
-                continue;
-            } else {
-                self.emit(bridges::table_free_except(*env, keeps));
-            }
-        }
+        // Card F2+F3: the env teardown rides the scoped drain — every
+        // env still live at the root exit drains here (the scope
+        // closes already retired their own), the root's unheld pass
+        // following exactly as before.
+        self.emit_scoped_env_frees(0, true);
         let unheld: Vec<Reg<Ptr>> = self
             .binding_cells
             .iter()
@@ -2279,7 +2496,7 @@ impl<'a> IrLowerer<'a> {
     /// stands for itself (the safe fallback: never pick one env
     /// arbitrarily). Anything else answers for itself the same way.
     pub(super) fn canonical_env_of(&self, env: Reg<Ptr>) -> Reg<Ptr> {
-        if self.env_regs.iter().any(|e| e.id == env.id) {
+        if self.env_regs.iter().any(|e| e.reg.id == env.id) {
             return env;
         }
         let mut seen: BTreeSet<RegId> = BTreeSet::new();
@@ -2295,7 +2512,7 @@ impl<'a> IrLowerer<'a> {
                         && target.id == id
                     {
                         for (_, input) in args {
-                            if self.env_regs.iter().any(|e| e.id == input.id) {
+                            if self.env_regs.iter().any(|e| e.reg.id == input.id) {
                                 match unique {
                                     None => unique = Some(*input),
                                     Some(prev) if prev.id == input.id => {}

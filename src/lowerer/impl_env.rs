@@ -40,7 +40,14 @@ impl<'a> IrLowerer<'a> {
             len_policy: LenPolicy::Reserve,
         };
         self.emit(bridges::table_new(env, Ty::Str, flags));
-        self.env_regs.push(env);
+        // Card F2+F3: the mint stamps the env's drain scope — the
+        // scope the env was minted into. A scope close frees the envs
+        // whose lifetime ended with it; escape lifting lowers the
+        // stamp when the env outlives the scope.
+        self.env_regs.push(ScopedEnv {
+            reg: env,
+            drain_scope: self.scopes.len().saturating_sub(1),
+        });
         let mut stored = BTreeSet::new();
         for name in faces.keys() {
             stored.insert(name.clone());

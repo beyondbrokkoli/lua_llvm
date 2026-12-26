@@ -398,7 +398,18 @@ impl<'a> IrLowerer<'a> {
 
                 let mut elem_regs = Vec::with_capacity(entries.len());
                 for (key, e) in entries {
-                    let TypedReg { reg: r, .. } = self.lower_expr(e, None)?;
+                    let TypedReg { reg: r, ty } = self.lower_expr(e, None)?;
+                    // Card F2+F3 (audit pass): a closure mounted into a
+                    // table literal escapes arbitrarily — the literal
+                    // can be returned or stored past every scope
+                    // (`return { Poll = Poll }`) — so its env's drain
+                    // lifts to the program exit, whatever scope minted
+                    // it.
+                    if matches!(ty, Ty::Closure(_))
+                        && let AnyReg::Ptr(val_reg) = r
+                    {
+                        self.lift_env_drain_scope(val_reg, 0);
+                    }
                     let is_closure_field = match key {
                         CtorKey::Str(n) => ctor_site.is_some_and(|s| {
                             self.shape.closure_fields.contains_key(&(s, n.clone()))
