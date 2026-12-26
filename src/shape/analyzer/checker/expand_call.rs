@@ -198,7 +198,13 @@ impl Checker {
         }
         self.push_return_ctx(def.ret.clone());
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        // Card F1: the callee's body-check frame base — a cond_floors
+        // entry at or above this base is an arm OF THIS CALLEE (its
+        // returns refuse), one below belongs to an outer caller (whose
+        // arms the callee legitimately outlives).
+        self.fn_base_frames.push(self.frames.len());
         self.check_block(lat, body);
+        self.fn_base_frames.pop();
         self.loop_depth = saved_loop_depth;
         let ret = match self.return_ctxs.pop() {
             Some(ReturnCtx::Internal(ty)) => lat.resolve(&ty),

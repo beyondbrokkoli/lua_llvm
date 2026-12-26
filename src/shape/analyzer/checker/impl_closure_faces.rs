@@ -42,12 +42,11 @@ impl Checker {
                  a closure cannot capture itself"
             )));
         }
-        if self.cond_depth > 0 {
-            return Err(Diagnostic::ty(format!(
-                "'{name}' cannot be created inside a conditional arm \
-                 or loop body — creations are straight-line (V1)"
-            )));
-        }
+        // Card F1: the V1 straight-line gate is OPEN — closures may be
+        // created inside conditional arms and loop bodies. Their
+        // Tier-1 boundary is the escape guards (Stmt::Return,
+        // Stmt::Assignment, record literals) reading `cond_floors` /
+        // `fn_base_frames`; F4's null-phi env teardown lifts it.
         let caps = self.ctx.fn_captures.get(&ptr).cloned().unwrap_or_default();
         let depths = self.ctx.fn_capture_depths.get(&ptr).cloned();
         let gens = self.ctx.fn_capture_gens.get(&ptr).cloned();

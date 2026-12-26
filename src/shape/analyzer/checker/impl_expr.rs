@@ -45,6 +45,20 @@ impl Checker {
                     }
                     let ty = self.check_expr(lat, e)?;
                     if let Ty::Closure(ptr) = ty {
+                        // Card F1 (the Tier-1 mount escape guard): a
+                        // closure mounted into a record literal inside
+                        // an arm/loop would carry its arm-minted env
+                        // register out on the record's row (the F2+F3
+                        // table-literal lift would park the free at the
+                        // program exit, non-dominating) — refuse until
+                        // F4.
+                        if !self.cond_floors.is_empty() {
+                            return Err(Diagnostic::ty(
+                                "cannot store a closure in a table \
+                                 literal inside a conditional arm or \
+                                 loop body (Tier 2 / F4)",
+                            ));
+                        }
                         match key {
                             CtorKey::Str(field) => {
                                 let Some(&site) = self.ctx.sites.get(&expr.id()) else {

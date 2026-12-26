@@ -52,6 +52,8 @@ impl Checker {
             instance_stack: Vec::new(),
             expansion_break_bases: Vec::new(),
             cond_depth: 0,
+            cond_floors: Vec::new(),
+            fn_base_frames: Vec::new(),
             ffi_verbs: BTreeMap::new(),
             builtin_verbs: BTreeMap::new(),
             ffi_mints: BTreeMap::new(),

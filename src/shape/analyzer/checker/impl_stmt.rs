@@ -59,6 +59,16 @@ impl Checker {
             }
             Stmt::Assignment { name, expr, .. } => {
                 if let Expr::Function { .. } = expr {
+                    // Card F1: a fn literal REBINDING an existing home
+                    // inside an arm/loop keeps the pre-F1 silent drop
+                    // (bind_function declares into the arm's frame,
+                    // end_scope buries it, the outer name keeps its old
+                    // binding) — the card's conditional tried the crisp
+                    // Tier-2 refusal and the locked corpus FAILED it
+                    // (fn_lexical_dead_branch / fn_lexical_while_false
+                    // pin the drop's semantics: the dead-branch closure
+                    // never materializes and the old fn answers), so
+                    // the refusal waits for F4's deliberate relock.
                     let ty = self.bind_function(lat, name, expr, true);
                     if let Some(frame) = self
                         .frames
@@ -96,6 +106,33 @@ impl Checker {
                     return Ok(());
                 }
                 let actual = self.check_expr(lat, expr)?;
+                // Card F1 (the Tier-1 assign escape guard): a closure
+                // value (an alias `g = f` or a call result `g = make()`
+                // — the literal face above) assigned INTO an outer
+                // local from inside an arm/loop would carry an
+                // arm-minted env register (or lift one) past the arm's
+                // dominance — refuse until F4.
+                if matches!(lat.resolve(&actual), Ty::Closure(_))
+                    && let Some(&floor) = self.cond_floors.last()
+                {
+                    // The declaring frame: the innermost frame holding
+                    // the name's type. A name NO frame holds is
+                    // declared outside every pushed frame (root-scope
+                    // locals ride `top`/the walk snapshot) — with an
+                    // arm floor open it is outer by definition.
+                    let target_is_outer =
+                        match self.frames.iter().rposition(|f| f.types.contains_key(name)) {
+                            Some(idx) => idx < floor,
+                            None => true,
+                        };
+                    if target_is_outer {
+                        return Err(Diagnostic::ty(format!(
+                            "cannot assign a closure to outer local '{name}' \
+                             from inside a conditional arm or loop body \
+                             (Tier 2 / F4)"
+                        )));
+                    }
+                }
                 Self::reject_face_extraction(expr, &actual)?;
                 self.track_mint_binding(name, expr);
                 if expected != actual {
@@ -171,11 +208,13 @@ impl Checker {
             } => {
                 self.check_condition(lat, condition, "while")?;
                 self.begin_scope();
+                self.cond_floors.push(self.frames.len() - 1);
                 self.loop_depth += 1;
                 self.cond_depth += 1;
                 self.check_block(lat, body);
                 self.cond_depth -= 1;
                 self.loop_depth -= 1;
+                self.cond_floors.pop();
                 self.end_scope();
             }
             Stmt::Break { .. } => {
@@ -191,14 +230,18 @@ impl Checker {
             } => {
                 self.check_condition(lat, condition, "if")?;
                 self.begin_scope();
+                self.cond_floors.push(self.frames.len() - 1);
                 self.cond_depth += 1;
                 self.check_block(lat, then_body);
                 self.cond_depth -= 1;
+                self.cond_floors.pop();
                 self.end_scope();
                 self.begin_scope();
+                self.cond_floors.push(self.frames.len() - 1);
                 self.cond_depth += 1;
                 self.check_block(lat, else_body);
                 self.cond_depth -= 1;
+                self.cond_floors.pop();
                 self.end_scope();
             }
             Stmt::Do { body, .. } => {
@@ -264,6 +307,50 @@ impl Checker {
                         }
                     };
                     let actual = self.check_expr(lat, expr)?;
+                    // Card F1 (the Tier-1 return escape guard, the
+                    // `!pre_arm_closure_val` predicate): a closure
+                    // returned from inside this function's own
+                    // conditional arm/loop (a cond_floors entry at or
+                    // above the body-check base) must be PROVEN
+                    // pre-arm — a plain identifier that neither mints
+                    // an env at this return (`resolves_to_fn` is
+                    // false: reading it never re-mints) nor is
+                    // declared at or inside the floor (its register
+                    // was minted before the arm opened, so it
+                    // dominates). Everything else — a use-site mint
+                    // (`return f`/`return Base`), an arm-local alias,
+                    // a call result — carries an arm-scoped env past
+                    // its dominance and refuses until F4's null-phi
+                    // teardown. A floor BELOW the base belongs to an
+                    // outer caller's arm: the callee legitimately
+                    // returns closures minted in its own linear body.
+                    // Pre-arm values pass through to the W6
+                    // divergent-expansions law, which keeps its own
+                    // refusal for those joins.
+                    if matches!(lat.resolve(&actual), Ty::Closure(_))
+                        && let Some(&floor) = self.cond_floors.last()
+                        && floor >= self.fn_base_frames.last().copied().unwrap_or(0)
+                    {
+                        let pre_arm_closure_val = matches!(
+                            expr,
+                            Expr::Identifier { name, .. }
+                                if !self.resolves_to_fn(name)
+                                    && match self
+                                        .frames
+                                        .iter()
+                                        .rposition(|f| f.types.contains_key(name))
+                                    {
+                                        Some(idx) => idx < floor,
+                                        None => true,
+                                    }
+                        );
+                        if !pre_arm_closure_val {
+                            return Err(Diagnostic::ty(
+                                "cannot return a closure from inside a \
+                                 conditional arm or loop body (Tier 2 / F4)",
+                            ));
+                        }
+                    }
                     lat.unify(&expected, &actual)?;
                     let resolved = lat.resolve(&actual);
                     if let Some(ReturnCtx::Internal(ty)) = self.return_ctxs.last_mut() {

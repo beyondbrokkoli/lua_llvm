@@ -165,6 +165,17 @@ pub(super) struct Checker {
     expansion_envs: Vec<Option<BTreeMap<String, Ty>>>,
     env_overrides: Vec<BTreeMap<String, Ty>>,
     cond_depth: usize,
+    /// Card F1: the frame index each open conditional arm/loop began
+    /// at (pushed at `begin_scope`, popped at `end_scope`) — the
+    /// Tier-1 escape guards read the innermost floor to refuse
+    /// closures escaping their arm/loop until F4's null-phi teardown.
+    cond_floors: Vec<usize>,
+    /// Card F1: the frame index each inlined callee's body was checked
+    /// under (pushed/popped around the expansion's `check_block`) — a
+    /// floor at or above this base belongs to THIS callee's own arms,
+    /// one below belongs to an outer caller's (whose closures the
+    /// callee legitimately returns).
+    fn_base_frames: Vec<usize>,
     ffi_verbs: BTreeMap<NodeId, FfiVerb>,
     builtin_verbs: BTreeMap<NodeId, BuiltinVerb>,
     ffi_mints: BTreeMap<NodeId, FfiMint>,
