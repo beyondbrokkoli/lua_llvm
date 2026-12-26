@@ -120,6 +120,21 @@ impl Checker {
             .find_map(|f| f.types.get(name).cloned())
     }
 
+    /// Card F4: the conservative boxing proxy — does ANY accepted fn
+    /// capture this name (the walk's capture sets are precomputed)?
+    /// A captured carrier rides a box whose slot rewrites per path,
+    /// so a join-carried closure rebind onto it has no dominating env
+    /// register to fold; the assign face's residual refuses those.
+    /// The proxy over-approximates (a capture in a never-executed fn
+    /// counts too) — every shape it refuses was already refused at
+    /// baseline, so the lift stays drift-free by construction.
+    pub(super) fn name_is_boxed_capture(&self, name: &str) -> bool {
+        self.ctx
+            .fn_captures
+            .values()
+            .any(|caps| caps.contains(name))
+    }
+
     pub(super) fn var_type(
         &mut self,
         lat: &mut UnknownStore,

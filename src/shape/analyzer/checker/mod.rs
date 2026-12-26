@@ -122,6 +122,12 @@ pub(super) struct CheckFacts {
     pub env_face_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     pub fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
+    /// Card F4 (W4): the straight-line fn-literal rebinds whose
+    /// literal captures a block-local — the binding rides the ENV
+    /// route (the lowerer eager-mints at the assignment and mounts the
+    /// env face at every call through the name). Keyed by the
+    /// assignment statement, valued by the fn literal's node.
+    pub env_route_rebinds: BTreeMap<NodeId, NodeId>,
     pub closure_fields: BTreeMap<(usize, String), NodeId>,
     pub ffi_verbs: BTreeMap<NodeId, FfiVerb>,
     pub builtin_verbs: BTreeMap<NodeId, BuiltinVerb>,
@@ -161,6 +167,10 @@ pub(super) struct Checker {
     env_face_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     env_face_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     capture_tys: BTreeMap<NodeId, BTreeMap<String, Ty>>,
+    /// Card F4 (W4): the straight-line fn-literal rebinds whose
+    /// literal captures a block-local — stamped at the rebind so the
+    /// lowerer eager-mints and the calls mount the env face.
+    env_route_rebinds: BTreeMap<NodeId, NodeId>,
     closure_fields: BTreeMap<(usize, String), NodeId>,
     expansion_envs: Vec<Option<BTreeMap<String, Ty>>>,
     env_overrides: Vec<BTreeMap<String, Ty>>,

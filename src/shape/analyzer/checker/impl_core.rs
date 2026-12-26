@@ -46,6 +46,7 @@ impl Checker {
             env_face_depths: BTreeMap::new(),
             env_face_gens: BTreeMap::new(),
             capture_tys: BTreeMap::new(),
+            env_route_rebinds: BTreeMap::new(),
             closure_fields: BTreeMap::new(),
             expansion_envs: Vec::new(),
             env_overrides: Vec::new(),
@@ -378,7 +379,7 @@ impl Checker {
         self.replay_len_deferrals(lat);
     }
 
-    pub(crate) fn into_facts(self) -> CheckFacts {
+    pub(crate) fn into_facts(mut self) -> CheckFacts {
         let Self {
             local_types,
             fn_defs,
@@ -408,6 +409,7 @@ impl Checker {
             env_face_gens,
             fn_capture_depths: ctx.fn_capture_depths,
             fn_capture_gens: ctx.fn_capture_gens,
+            env_route_rebinds: std::mem::take(&mut self.env_route_rebinds),
             closure_fields,
             ffi_verbs,
             builtin_verbs,

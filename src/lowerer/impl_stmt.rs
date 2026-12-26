@@ -125,6 +125,18 @@ impl<'a> IrLowerer<'a> {
                         if displaced.cell.is_some() {
                             continue;
                         }
+                        // Card F4: a CLOSURE-typed displaced value is the
+                        // minted env itself — it has one owner (its
+                        // mint's ScopedEnv machinery) and no rebind/move
+                        // grant may free it. The alias-of-closure
+                        // declaration face (`local alias = f` inside an
+                        // escaping arm) never compiled before F4 lifted
+                        // the guards, so the solver's move analysis for
+                        // it was never exercised; the skip is drift-free
+                        // by the same argument.
+                        if matches!(displaced.ty, Ty::Closure(_)) {
+                            continue;
+                        }
                         let table = ptr_of(displaced.reg)?;
                         let keep_regs = self.resolve_keeps(keeps)?;
                         if keep_regs.iter().any(|k| k.id == table.id) {
@@ -150,6 +162,35 @@ impl<'a> IrLowerer<'a> {
                     let TypedReg { reg, ty } = self.lower_expr(expr, Some(target_reg))?;
                     let layout = self.lookup_layout_for(expr)?;
                     self.declare_var(name.clone(), reg, ty, layout, false)?;
+                    return Ok(());
+                }
+                // Card F4 (W4): the stamped env-route rebind — a
+                // straight-line fn literal capturing a block-local
+                // assigns the outer name the ENV ITSELF (the eager
+                // mint at the assignment): every later call through
+                // the name mounts the env face from this register
+                // (the p2d_6 do-local capture escape), and the
+                // displaced env — a prior closure value in the name —
+                // reclaims here exactly like the join-carried
+                // rebinds. The arm/loop fn-literal rebinds keep the
+                // silent drop (the oversight ruling) and the
+                // non-capturing straight-line rebinds keep the
+                // load_null + use-site mint — byte-for-byte.
+                if matches!(expr, Expr::Function { .. })
+                    && let Some(&fn_ptr) = self.shape.env_route_rebinds.get(&stmt.id())
+                    && self.has_var(name)
+                {
+                    let env = self.mint_env(fn_ptr)?;
+                    let layout = self.lookup_layout_for(expr)?;
+                    if let Ok(target) = self.peek_var(name)
+                        && let AnyReg::Ptr(old_reg) = target.reg
+                    {
+                        self.emit_env_reclaim(old_reg, true);
+                        self.lift_env_drain_scope(env, target.scope_idx);
+                    }
+                    self.update_var(name, AnyReg::Ptr(env), Ty::Closure(fn_ptr), layout)?;
+                    self.null_moves_of(stmt)?;
+                    self.emit_stmt_temp_frees(stmt)?;
                     return Ok(());
                 }
                 if matches!(expr, Expr::Nil { .. }) {
@@ -266,6 +307,94 @@ impl<'a> IrLowerer<'a> {
                     && let Ok(local) = self.peek_var(name)
                 {
                     self.lift_env_drain_scope(val_reg, local.scope_idx);
+                    // Card F4: the pre-overwrite reclaim — a closure
+                    // rebind of a join-carried name (an `If` merge's or
+                    // a `While` header's phi_order entry) displaces the
+                    // previous env; it drains HERE, with the exact
+                    // scoped-drain classification, so the join's
+                    // register carries only the surviving env and no
+                    // displaced table leaks past its last reader. In a
+                    // `While` body the reclaim rides the loop carrier
+                    // (its folded entry answers for the previous trip's
+                    // env, and the header phi dominates every trip),
+                    // then the freshly minted env folds into the
+                    // carrier — the invariant "one entry per
+                    // loop-carried env" holds when the loop's exit
+                    // collapses. In an `If` arm this fires on the
+                    // overwriting arm's path ONLY (the other arm still
+                    // holds the old env; the merge collapse
+                    // re-registers whatever survived). Straight-line
+                    // rebinds never reach here (no join names open):
+                    // both envs keep their root-drain pair exactly as
+                    // before, byte-for-byte.
+                    let loop_carrier = self
+                        .loop_carriers
+                        .last()
+                        .and_then(|carriers| carriers.get(name.as_str()))
+                        .copied();
+                    if let Some(carrier) = loop_carrier {
+                        // A carrier with a folded entry (the pre-arm env
+                        // rode the header re-registration) classifies
+                        // exactly; a BARE-DECL carrier has no entry yet
+                        // — the displaced env exists only at runtime —
+                        // so the sweep is unconditional with the
+                        // conservative keeps.
+                        let has_entry = self
+                            .env_closure_regs(carrier)
+                            .iter()
+                            .any(|reg| self.env_regs.iter().any(|e| e.reg.id == reg.id));
+                        if has_entry {
+                            self.emit_env_reclaim(carrier, true);
+                        } else {
+                            self.emit_carrier_sweep(carrier, val_reg);
+                        }
+                        self.collapse_env_entries(carrier, &[val_reg]);
+                        // Card F4: inside an expansion the folded entry
+                        // leaves `env_regs` and rides the frame's
+                        // carrier deaths — an expansion body's scope
+                        // close lands in the post-return orphan block,
+                        // a deeper stamp would preview-free on every
+                        // return edge and then free the same table
+                        // again at the root, and the carrier PHI names
+                        // the pre-update slot on every path that
+                        // bypasses the back-edge. Each return edge
+                        // frees the binding's PATH-LOCAL register
+                        // instead (see the Return arm); at the ROOT
+                        // level the entry stays in `env_regs` — the
+                        // root's own fallthrough path is the only exit
+                        // and the phi is exact there.
+                        if let Some(frame) = self.fn_frames.last_mut() {
+                            // Card F4 (audit 2, Bug 2.3): dedup by
+                            // binding name — multiple rebinds or nested
+                            // loops on one name push ONE death (the
+                            // edge free reads the LIVE binding's
+                            // register, so the stored carrier only
+                            // feeds the classification).
+                            if !frame.carrier_deaths.iter().any(|(n, _)| n == name) {
+                                frame.carrier_deaths.push((name.clone(), carrier));
+                            }
+                            self.env_regs.retain(|e| e.reg.id != carrier.id);
+                            // Card F4 (audit 2, e4 receipt): the box
+                            // holders naming this carrier stay — the
+                            // keeps classification needs them on every
+                            // path free, and the root exits prune
+                            // holders whose env is no longer registered
+                            // (see `prune_dead_env_holders`), handing
+                            // the box to the unheld pass exactly once,
+                            // after all user code.
+                        }
+                    } else if self
+                        .join_names
+                        .iter()
+                        .any(|names| names.contains(name.as_str()))
+                        && let crate::ir::AnyReg::Ptr(old_reg) = local.reg
+                    {
+                        // Card F4 (audit 2, Bug 1): PATH-LOCAL — the
+                        // sibling arm may displace the same env; the
+                        // merge retires the entries silently once both
+                        // arms' frees have lowered.
+                        self.emit_env_reclaim(old_reg, false);
+                    }
                 }
                 // O3b: a kept borrower's rebind — the detached row's
                 // release rides the legacy grant when one is planned,
@@ -304,6 +433,10 @@ impl<'a> IrLowerer<'a> {
                             if !matches!(displaced.ty, Ty::Tbl(_)) {
                                 continue;
                             }
+                            // (the Closure-typed cell face cannot arise:
+                            // a captured closure rides a box whose slot
+                            // rewrites per path — the assign face's
+                            // captured residual refuses the rebind)
                             if displaced.cell_owns {
                                 let keep_regs = self.resolve_keeps(keeps)?;
                                 owning_store_keeps.extend(keep_regs);
@@ -322,6 +455,12 @@ impl<'a> IrLowerer<'a> {
                             } else {
                                 self.emit(bridges::table_free_except(row, keep_regs));
                             }
+                            continue;
+                        }
+                        // Card F4: a CLOSURE-typed displaced value is the
+                        // minted env — one owner, its mint's ScopedEnv
+                        // machinery; no rebind grant frees it.
+                        if matches!(displaced.ty, Ty::Closure(_)) {
                             continue;
                         }
                         let table = ptr_of(displaced.reg)?;
@@ -545,6 +684,15 @@ impl<'a> IrLowerer<'a> {
                     (a.reg.id(), name_a).cmp(&(b.reg.id(), name_b))
                 });
 
+                // Card F4: the loop's join-carried names — closure
+                // rebinds of any of them inside the body fire the
+                // pre-overwrite reclaim each iteration (the header phi
+                // carries only the surviving env into the next trip).
+                // Popped when the loop's exit has lowered.
+                self.join_names
+                    .push(phi_order.iter().map(|(n, _)| n.clone()).collect());
+                self.loop_carriers.push(BTreeMap::new());
+
                 let plan: Option<(String, &ReservePlan)> = match condition {
                     Expr::BinaryOp {
                         op: BinOp::LessThan,
@@ -682,6 +830,26 @@ impl<'a> IrLowerer<'a> {
                         pre_loop_local.ty.clone(),
                         pre_loop_local.layout,
                     )?;
+                    // Card F4 (J3 header): a pre-loop env riding a
+                    // loop-carried name re-registers onto the header
+                    // phi — the body's reads and the per-iteration
+                    // reclaim must name a register that dominates
+                    // every trip (on the zero-iteration path the phi
+                    // holds the pre-loop env itself, and the post-loop
+                    // drain frees it through the same register). The
+                    // match rides the PHI WEB (`env_closure_regs`), not
+                    // exact register identity: a W2 callee's result is
+                    // its single-edge return phi whose entry names the
+                    // body mint — the web reaches it.
+                    if let AnyReg::Ptr(pre_reg) = pre_loop_local.reg
+                        && !self.env_closure_regs(pre_reg).is_empty()
+                    {
+                        self.collapse_env_entries(Reg::new(phi_reg), &[pre_reg]);
+                    }
+                    self.loop_carriers
+                        .last_mut()
+                        .expect("the loop's carrier map was pushed with its join names")
+                        .insert(var.clone(), Reg::new(phi_reg));
                     phis.push((var, phi_reg, pre_loop_local.layout));
                 }
 
@@ -734,6 +902,23 @@ impl<'a> IrLowerer<'a> {
                     breaks: Vec::new(),
                     scope_base: self.scope_cells.len(),
                 });
+                // Card F4: the body's env census — the mints that
+                // survive the body close (their escape lifts moved the
+                // drain stamps out) are the ones the latch must carry.
+                // The loop's OWN carrier registers seed the census: a
+                // body rebind FOLDS its mint's entry onto the header
+                // phi mid-body, and without the seed the delta would
+                // mistake the header phi for a body-minted env — a
+                // phantom latch carrier over it would capture the
+                // phi-parallel PRE-update slot and double-free the
+                // displaced env the sweep already took down.
+                let mut body_envs_before: Vec<RegId> =
+                    self.env_regs.iter().map(|e| e.reg.id).collect();
+                if let Some(carriers) = self.loop_carriers.last() {
+                    for reg in carriers.values() {
+                        body_envs_before.push(reg.id);
+                    }
+                }
                 self.current_block = body_block;
                 let step: Option<(&str, SourceLoc)> = match (&fork, body.last()) {
                     (
@@ -910,6 +1095,80 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
 
+                // Card F4 (J3 latch): the body's ANONYMOUS escaped
+                // envs — a mount into a record literal rides no
+                // loop-carried name, so no header phi carries it, and
+                // its raw body register would not dominate the
+                // post-loop drain. A null-armed carrier phi joins the
+                // latch — appended to the header's phi group (phis
+                // render before every other instruction there), with
+                // the null arm minting in the pre-header's tail and
+                // the fork's two back-edge preds fed explicitly — and
+                // the mount env's entry folds onto it. On the
+                // zero-iteration path the carrier holds null, and the
+                // runtime's null-safe free no-ops the drain.
+                let mut mount_carriers: Vec<Reg<Ptr>> = Vec::new();
+                {
+                    let body_escaped: Vec<Reg<Ptr>> = self
+                        .env_regs
+                        .iter()
+                        .filter(|e| !body_envs_before.contains(&e.reg.id))
+                        .map(|e| e.reg)
+                        .collect();
+                    let mut carrier_consumed: Vec<RegId> = Vec::new();
+                    for (var, _, _) in &phis {
+                        if let Ok(local) = self.read_var(var)
+                            && let AnyReg::Ptr(p) = local.reg
+                        {
+                            for reg in self.env_closure_regs(p) {
+                                carrier_consumed.push(reg.id);
+                            }
+                        }
+                    }
+                    // An env an open RETURN EDGE carries rides the result
+                    // phi (J4's fold — the representative that dominates
+                    // every path past the call); the latch must not carry
+                    // it again.
+                    for ctx in &self.return_ctxs {
+                        for (_, reg) in &ctx.args {
+                            if let AnyReg::Ptr(p) = reg {
+                                for reg in self.env_closure_regs(*p) {
+                                    carrier_consumed.push(reg.id);
+                                }
+                            }
+                        }
+                    }
+                    let mount_envs: Vec<Reg<Ptr>> = body_escaped
+                        .into_iter()
+                        .filter(|r| !carrier_consumed.contains(&r.id))
+                        .collect();
+                    for env_reg in mount_envs {
+                        let null_reg = self.next_reg();
+                        self.current_block = pre_header;
+                        self.emit(bridges::load_null(Reg::new(null_reg)));
+                        let mut args: Vec<(BlockId, AnyReg)> =
+                            vec![(pre_header, AnyReg::Ptr(Reg::new(null_reg)))];
+                        if let (Some(step_n), Some(step_w_go)) = (fork_step_n, fork_step_w_go) {
+                            args.push((step_n, AnyReg::Ptr(env_reg)));
+                            args.push((step_w_go, AnyReg::Ptr(env_reg)));
+                        } else {
+                            args.push((end_of_body, AnyReg::Ptr(env_reg)));
+                        }
+                        let carrier_reg = self.next_reg();
+                        let phi_instr = bridges::phi(RegKind::Ptr, carrier_reg, args);
+                        let insert_at = self.blocks[header_block]
+                            .instrs
+                            .iter()
+                            .take_while(|ins| matches!(ins.view(), Instr::Phi(_)))
+                            .count();
+                        self.blocks[header_block]
+                            .instrs
+                            .insert(insert_at, phi_instr);
+                        self.collapse_env_entries(Reg::new(carrier_reg), &[env_reg]);
+                        mount_carriers.push(Reg::new(carrier_reg));
+                    }
+                }
+
                 for (var, phi_reg, pre_layout) in &phis {
                     let local = self.read_var(var)?;
                     let layout = pre_layout.join(local.layout);
@@ -946,6 +1205,56 @@ impl<'a> IrLowerer<'a> {
                         self.update_var(var, repr.reg(exit_phi), local.ty.clone(), layout)?;
                     }
                 }
+
+                // Card F4 (J3 exit): the mount carriers join an exit
+                // phi when breaks or the fork give the loop exit more
+                // than one predecessor — the carrier (defined in the
+                // header) dominates the normal path, and every
+                // non-normal pred (a break edge, the fork's at-limit
+                // exit, the reserve-fatal edge) feeds null (the
+                // constant mints in that pred's tail): a break path's
+                // mounted env rides in its record, whose own teardown
+                // owns it, and the fatal edge pre-dates any mount.
+                // Then the name-carried envs fold onto their post-loop
+                // register (the exit phi, or the header phi the
+                // repoint installed) — with every body mint already
+                // folded into its carrier at its assignment, the phi
+                // web's fold reaches the whole loop.
+                if (!break_ctx.breaks.is_empty() || fork.is_some()) && !mount_carriers.is_empty() {
+                    let normal_pred = fork_header_n.unwrap_or(header_block);
+                    for carrier in &mount_carriers {
+                        let mut args: Vec<(BlockId, AnyReg)> =
+                            vec![(normal_pred, AnyReg::Ptr(*carrier))];
+                        if let Some(step_w) = fork_step_w {
+                            args.push((step_w, AnyReg::Ptr(*carrier)));
+                        }
+                        if let Some(fatal) = fork_fatal {
+                            let null_reg = self.next_reg();
+                            self.current_block = fatal;
+                            self.emit(bridges::load_null(Reg::new(null_reg)));
+                            args.push((fatal, AnyReg::Ptr(Reg::new(null_reg))));
+                        }
+                        for (brk_block, _) in &break_ctx.breaks {
+                            let null_reg = self.next_reg();
+                            self.current_block = *brk_block;
+                            self.emit(bridges::load_null(Reg::new(null_reg)));
+                            args.push((*brk_block, AnyReg::Ptr(Reg::new(null_reg))));
+                        }
+                        self.current_block = exit_block;
+                        let exit_phi = self.next_reg();
+                        self.emit(bridges::phi(RegKind::Ptr, exit_phi, args));
+                        self.collapse_env_entries(Reg::new(exit_phi), &[*carrier]);
+                    }
+                }
+                for (var, phi_reg, _) in &phis {
+                    if let Ok(local) = self.peek_var(var)
+                        && let AnyReg::Ptr(post_reg) = local.reg
+                    {
+                        self.collapse_env_entries(post_reg, &[Reg::new(*phi_reg)]);
+                    }
+                }
+                self.join_names.pop();
+                self.loop_carriers.pop();
 
                 if let (Some((_, plan)), Some(b_reg), Some(entry_reg)) =
                     (&plan, conv_bound_reg, guard_entry_reg)
@@ -1402,6 +1711,68 @@ impl<'a> IrLowerer<'a> {
                     // close, which fires the fall-through's copy and
                     // retires it.
                     self.emit_scoped_env_frees(crossed_base, false);
+                    // Card F4: the frame's loop-carried env deaths —
+                    // each edge frees the binding's PATH-LOCAL register
+                    // (the dominating representative on this path: the
+                    // early-return edge names the just-assigned mint,
+                    // the post-loop edge names the carrier phi), so the
+                    // env this path held dies here exactly once. The
+                    // sweep at each rebind already took the DISPLACED
+                    // envs down per trip; this is the survivor's own
+                    // death. The list is edge-set-wide (fired without
+                    // removal — every edge is its own path, and no root
+                    // drain ever sees these entries).
+                    let carrier_deaths = self
+                        .fn_frames
+                        .last()
+                        .map(|f| f.carrier_deaths.clone())
+                        .unwrap_or_default();
+                    for (name, carrier) in &carrier_deaths {
+                        let Ok(local) = self.peek_var(name) else {
+                            continue;
+                        };
+                        let AnyReg::Ptr(live_reg) = local.reg else {
+                            continue;
+                        };
+                        // Card F4 (audit 2, Bug 2): a returned carrier
+                        // does NOT free here — the env escapes on this
+                        // path, so the edge re-registers it onto the
+                        // path-local value register at the caller's
+                        // drain scope and queues it for the result
+                        // phi's fold; a non-returned carrier dies
+                        // through the CLASSIFIED path free (keeps for
+                        // surviving envs / outer cells / deferred
+                        // plans, poisoned content frees, detached
+                        // previews — never a raw table_free over an
+                        // env that holds or rides them).
+                        let returned = match escape {
+                            Some(ret) => {
+                                ret.id == live_reg.id
+                                    || self
+                                        .env_closure_regs(ret)
+                                        .iter()
+                                        .any(|r| r.id == live_reg.id)
+                            }
+                            None => false,
+                        };
+                        if returned {
+                            self.env_regs.retain(|e| e.reg.id != carrier.id);
+                            let frame_caller = self
+                                .fn_frames
+                                .last()
+                                .map(|f| f.base.saturating_sub(1))
+                                .unwrap_or(0);
+                            self.env_regs.push(ScopedEnv {
+                                reg: live_reg,
+                                drain_scope: frame_caller,
+                            });
+                            if let Some(ret) = escape {
+                                self.returned_carrier_folds.push(ret);
+                            }
+                            continue;
+                        }
+                        self.emit_carrier_death_free(*carrier, live_reg, crossed_base);
+                    }
                 }
                 if !keep_frees.is_empty() {
                     // Card P2e: the keep lane needs the captured
@@ -1619,11 +1990,24 @@ impl<'a> IrLowerer<'a> {
                     .collect::<Result<Vec<_>, LowerError>>()?;
                 phi_order.sort_by(|(name_a, a), (name_b, b)| (a, name_a).cmp(&(b, name_b)));
 
+                // Card F4: the merge's join-carried names — closure
+                // rebinds of any of them inside the arms fire the
+                // pre-overwrite reclaim (the join's register carries
+                // only the surviving env). Popped when the join has
+                // lowered.
+                self.join_names
+                    .push(phi_order.iter().map(|(n, _)| n.clone()).collect());
+                // Card F4 (audit 2, Bug 1): the arms' path-local
+                // reclaim record — consumed (silently retired) when the
+                // join has lowered.
+                self.path_reclaimed.push(Vec::new());
+
                 let snapshot = self.scopes.clone();
                 // Card P3c: scope_shadowed rides scopes — restore the
                 // pair together so the maps stay index-aligned.
                 let snapshot_shadowed = self.scope_shadowed.clone();
 
+                let then_envs_before: Vec<RegId> = self.env_regs.iter().map(|e| e.reg.id).collect();
                 self.current_block = then_block;
                 self.in_block(|an| {
                     for s in then_body {
@@ -1642,6 +2026,16 @@ impl<'a> IrLowerer<'a> {
                     )
                 })?;
                 let then_end = self.current_block;
+                // Card F4: the then arm's escaped envs — the mints the
+                // arm's close did not drain (their escape lifts moved
+                // their drain stamps out of the arm). These are the
+                // registers the merge must carry dominators for.
+                let then_escaped: Vec<ScopedEnv> = self
+                    .env_regs
+                    .iter()
+                    .filter(|e| !then_envs_before.contains(&e.reg.id))
+                    .copied()
+                    .collect();
                 let then_regs: Vec<(String, AnyReg, Ty, LayoutVerdict)> = phi_order
                     .iter()
                     .map(|(name, _)| {
@@ -1659,6 +2053,7 @@ impl<'a> IrLowerer<'a> {
 
                 self.scopes = snapshot;
                 self.scope_shadowed = snapshot_shadowed;
+                let else_envs_before: Vec<RegId> = self.env_regs.iter().map(|e| e.reg.id).collect();
                 self.current_block = else_block;
                 self.in_block(|an| {
                     for s in else_body {
@@ -1677,6 +2072,14 @@ impl<'a> IrLowerer<'a> {
                     )
                 })?;
                 let else_end = self.current_block;
+                // Card F4: the else arm's escaped envs (see the then
+                // arm's delta).
+                let else_escaped: Vec<ScopedEnv> = self
+                    .env_regs
+                    .iter()
+                    .filter(|e| !else_envs_before.contains(&e.reg.id))
+                    .copied()
+                    .collect();
                 let else_regs: Vec<(String, AnyReg, Ty, LayoutVerdict)> = phi_order
                     .iter()
                     .map(|(name, _)| {
@@ -1713,7 +2116,121 @@ impl<'a> IrLowerer<'a> {
                         vec![(then_end, then_regs[i].1), (else_end, else_regs[i].1)],
                     ));
                     self.update_var(name, joined.reg(phi_reg), ty, layout)?;
+                    // Card F4 (J1): the env entries the joined inputs
+                    // carry fold onto the merge phi — the joined
+                    // register dominates the merge and every drain
+                    // past it, exactly one arm's env exists at runtime
+                    // (the phi holds it), and the runtime's null-safe
+                    // free no-ops the paths where the join fed null.
+                    // An input whose entry the pre-overwrite reclaim
+                    // already retired folds as nothing: its table was
+                    // freed on the overwriting arm's path, and on the
+                    // other arm it now rides THIS phi.
+                    let mut join_inputs: Vec<Reg<Ptr>> = Vec::new();
+                    for r in [&then_regs[i].1, &else_regs[i].1] {
+                        if let AnyReg::Ptr(p) = r {
+                            join_inputs.push(*p);
+                        }
+                    }
+                    self.collapse_env_entries(Reg::new(phi_reg), &join_inputs);
                 }
+                // Card F4 (J2): the anonymous mounts — an arm-minted
+                // env that escaped into a record literal rides no
+                // name, so no merge phi carries it; its raw register
+                // would not dominate any post-merge drain. A null-armed
+                // phi per mount env carries it out (the null constant
+                // mints in the opposite arm's tail — appending to a
+                // closed block renders before its terminator, and a
+                // bare null load has no ownership semantics). Envs an
+                // open RETURN EDGE already carries are consumed too:
+                // the result phi (J4's fold) is the dominating
+                // representative for every path past the call, and a
+                // second carriage on the join would dominate only the
+                // join's path.
+                let mut consumed: Vec<RegId> = Vec::new();
+                for regs in [&then_regs, &else_regs] {
+                    for r in regs.iter() {
+                        if let AnyReg::Ptr(p) = &r.1 {
+                            for reg in self.env_closure_regs(*p) {
+                                consumed.push(reg.id);
+                            }
+                        }
+                    }
+                }
+                for ctx in &self.return_ctxs {
+                    for (_, reg) in &ctx.args {
+                        if let AnyReg::Ptr(p) = reg {
+                            for reg in self.env_closure_regs(*p) {
+                                consumed.push(reg.id);
+                            }
+                        }
+                    }
+                }
+                let then_mounts: Vec<Reg<Ptr>> = then_escaped
+                    .iter()
+                    .map(|e| e.reg)
+                    .filter(|r| !consumed.contains(&r.id))
+                    .collect();
+                let else_mounts: Vec<Reg<Ptr>> = else_escaped
+                    .iter()
+                    .map(|e| e.reg)
+                    .filter(|r| !consumed.contains(&r.id))
+                    .collect();
+                let mounts = then_mounts
+                    .into_iter()
+                    .map(|r| (r, then_end, else_end))
+                    .chain(else_mounts.into_iter().map(|r| (r, else_end, then_end)));
+                for (env_reg, from_end, other_end) in mounts {
+                    let null_reg = self.next_reg();
+                    self.current_block = other_end;
+                    self.emit(bridges::load_null(Reg::new(null_reg)));
+                    self.current_block = join_block;
+                    let phi_reg = self.next_reg();
+                    self.emit(bridges::phi(
+                        RegKind::Ptr,
+                        phi_reg,
+                        vec![
+                            (from_end, AnyReg::Ptr(env_reg)),
+                            (other_end, AnyReg::Ptr(Reg::new(null_reg))),
+                        ],
+                    ));
+                    self.collapse_env_entries(Reg::new(phi_reg), &[env_reg]);
+                }
+                // Card F4 (audit 2, Bug 1): both arms' path-local
+                // reclaims have lowered — each displaced env's free
+                // emitted on its own displacing path — so the recorded
+                // entries retire silently. A survivor would double-free
+                // at the root on the displacing path; a dropped entry
+                // whose free never ran cannot exist (every reclaim
+                // emits on its own path).
+                if let Some(reclaimed) = self.path_reclaimed.pop() {
+                    for reg in &reclaimed {
+                        self.env_regs.retain(|e| e.reg.id != *reg);
+                    }
+                    // Card F4 (audit 2, e1 receipt): the retired envs'
+                    // boxes leave `binding_cells` too — their deaths
+                    // were emitted per-path by the reclaims, and a
+                    // stale holder would hand the box to a root pass
+                    // (the unheld sweep, or a holder-pruning drain) a
+                    // SECOND time. A box a SURVIVING env shares keeps
+                    // that association: only the retired holder prunes.
+                    let retired: BTreeSet<RegId> = reclaimed.iter().copied().collect();
+                    let mut orphaned: Vec<RegId> = Vec::new();
+                    for (&cell, holders) in self.binding_cells.iter() {
+                        if holders.iter().any(|h| retired.contains(&h.id))
+                            && holders.iter().all(|h| retired.contains(&h.id))
+                        {
+                            orphaned.push(cell);
+                        }
+                    }
+                    for cell in orphaned {
+                        self.binding_cells.remove(&cell);
+                    }
+                    for holders in self.binding_cells.values_mut() {
+                        holders.retain(|h| !retired.contains(&h.id));
+                    }
+                }
+                self.join_names.pop();
             }
         }
         // O3.5 Fix #2a: the enclosing statement's end resolves the

@@ -161,6 +161,14 @@ type InheritedDeath = ((usize, String, u64), bool, BTreeSet<AllocId>);
 struct FnFrame {
     base: usize,
     walk_depth: usize,
+    /// Card F4: the expansion's loop-carried env deaths — (binding
+    /// name, carrier register). An env folded onto a loop carrier
+    /// inside an expansion leaves `env_regs` (the root drain would
+    /// fire it on paths whose survivor named a different slot) and
+    /// rides this list instead: every return edge frees the binding's
+    /// PATH-LOCAL register (the dominating representative on that
+    /// path), so each exit takes down exactly the env its path held.
+    carrier_deaths: Vec<(String, Reg<Ptr>)>,
     /// Card P2c: each rematched death carries the edge's `orphaned`
     /// verdict — the returned row was kept at the return edge ONLY by
     /// the return's escape keep (no facts-known co-owner keep on any
@@ -281,6 +289,44 @@ pub struct IrLowerer<'a> {
     /// the resolution drops the covered and emits the rest (a binding
     /// consumer re-keys first).
     pending_return_deaths: Vec<CarriedDeath>,
+    /// Card F4: the pre-existing (outer) names the open `If` merges and
+    /// `While` loops will phi-join — one set per open construct, pushed
+    /// when the construct's `phi_order` is computed and popped when its
+    /// join lowers. A closure rebind of one of these names displaces an
+    /// env the join's register must carry, so the pre-overwrite reclaim
+    /// fires (the straight-line rebinds stay on the root drain — zero
+    /// drift on compiling code, which cannot reach here: the Tier-1
+    /// guards refuse every closure rebind inside an arm/loop).
+    join_names: Vec<BTreeSet<String>>,
+    /// Card F4: the open `While` loops' loop-carried env carriers —
+    /// one map per loop (name → header phi register). Every env a body
+    /// rebind mints folds into its carrier at the assignment, so the
+    /// invariant "one entry per loop-carried env, named by a register
+    /// that dominates every trip" holds at the loop exit's collapse.
+    loop_carriers: Vec<BTreeMap<String, Reg<Ptr>>>,
+    /// Card F4 (audit 2): the open `If` merges' PATH-LOCAL reclaims —
+    /// one slot per merge, pushed when the arms begin and consumed at
+    /// the join. An arm's displaced env frees on ITS OWN path only
+    /// (`emit_env_reclaim` with `take == false` keeps the entry alive
+    /// for the sibling arm's reclaim); at the join the entries retire
+    /// silently — every path already emitted its copy, and a surviving
+    /// entry would double-free at the root on the displacing path.
+    path_reclaimed: Vec<Vec<RegId>>,
+    /// Card F4 (audit 2): the returned loop carriers' registers — a
+    /// return edge whose value names a carrier binding re-registers
+    /// the env onto the edge's path register; the result phi's fold
+    /// consumes these unconditionally (single-edge bodies included —
+    /// only F4's returned-carrier shapes ever carry entries here).
+    returned_carrier_folds: Vec<Reg<Ptr>>,
+    /// Card F4 (Option b): arm-minted borrower boxes whose env was
+    /// phi-joined at a merge — the box's raw register does not dominate
+    /// a post-join drain, so every drain-site read re-derives the box
+    /// THROUGH the joined env register (`alm_tbl_get_skey(%phi_env,
+    /// face)` — a fresh dominating load; the runtime's
+    /// `null_table_reads_zero!` makes the untaken path read a null box,
+    /// and the detached free of a null row is a verified no-op).
+    /// Values: (joined env register, the env face key the box rides).
+    joined_boxes: BTreeMap<RegId, (Reg<Ptr>, Option<String>)>,
     cur_stmt: Option<NodeId>,
 }
 

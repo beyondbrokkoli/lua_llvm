@@ -69,7 +69,28 @@ impl Checker {
                     // pin the drop's semantics: the dead-branch closure
                     // never materializes and the old fn answers), so
                     // the refusal waits for F4's deliberate relock.
+                    // Card F4 (W4): a STRAIGHT-LINE fn-literal rebind
+                    // whose literal captures a block-local routes
+                    // through the ENV — the lowerer eager-mints at this
+                    // assignment and the calls through the name mount
+                    // the env face (the old W4 refusal's escape). The
+                    // arm/loop faces keep the silent drop above: the
+                    // oversight ruling defers divergent fn joins to
+                    // F5/F6.
                     let ty = self.bind_function(lat, name, expr, true);
+                    if self.cond_depth == 0
+                        && self
+                            .ctx
+                            .fn_capture_depths
+                            .get(&expr.id())
+                            .is_some_and(|depths| depths.values().any(|&d| d > 0))
+                    {
+                        self.env_route_rebinds.insert(stmt.id(), expr.id());
+                        // The face rides the rebind: the eager mint and
+                        // every call through the name read it from here
+                        // on.
+                        self.stamp_rebind_env_face(lat, expr.id())?;
+                    }
                     if let Some(frame) = self
                         .frames
                         .iter_mut()
@@ -106,14 +127,22 @@ impl Checker {
                     return Ok(());
                 }
                 let actual = self.check_expr(lat, expr)?;
-                // Card F1 (the Tier-1 assign escape guard): a closure
-                // value (an alias `g = f` or a call result `g = make()`
-                // — the literal face above) assigned INTO an outer
-                // local from inside an arm/loop would carry an
-                // arm-minted env register (or lift one) past the arm's
-                // dominance — refuse until F4.
+                // Card F4: the Tier-1 assign escape guard is LIFTED —
+                // a closure assigned to an outer local from inside an
+                // arm/loop carries its env through F4's null-phi joins
+                // (the merge collapses the surviving mints onto the
+                // join register) and the pre-overwrite reclaims. The
+                // narrow residual: a CAPTURED (boxed) carrier has no
+                // dominating env register for the join — its box slot
+                // rewrites per path and the displaced envs' entries
+                // cannot fold — those wait for F5/F6 and keep the
+                // verbatim refusal. `fn_captures` is the conservative
+                // boxing proxy (any fn capturing the name); every
+                // shape it refuses was already refused at baseline, so
+                // the lift is drift-free by construction.
                 if matches!(lat.resolve(&actual), Ty::Closure(_))
                     && let Some(&floor) = self.cond_floors.last()
+                    && self.name_is_boxed_capture(name)
                 {
                     // The declaring frame: the innermost frame holding
                     // the name's type. A name NO frame holds is
@@ -307,49 +336,29 @@ impl Checker {
                         }
                     };
                     let actual = self.check_expr(lat, expr)?;
-                    // Card F1 (the Tier-1 return escape guard, the
-                    // `!pre_arm_closure_val` predicate): a closure
-                    // returned from inside this function's own
-                    // conditional arm/loop (a cond_floors entry at or
-                    // above the body-check base) must be PROVEN
-                    // pre-arm — a plain identifier that neither mints
-                    // an env at this return (`resolves_to_fn` is
-                    // false: reading it never re-mints) nor is
-                    // declared at or inside the floor (its register
-                    // was minted before the arm opened, so it
-                    // dominates). Everything else — a use-site mint
-                    // (`return f`/`return Base`), an arm-local alias,
-                    // a call result — carries an arm-scoped env past
-                    // its dominance and refuses until F4's null-phi
-                    // teardown. A floor BELOW the base belongs to an
-                    // outer caller's arm: the callee legitimately
-                    // returns closures minted in its own linear body.
-                    // Pre-arm values pass through to the W6
-                    // divergent-expansions law, which keeps its own
-                    // refusal for those joins.
+                    // Card F4: the Tier-1 return escape guard (the
+                    // `!pre_arm_closure_val` predicate) is LIFTED — a
+                    // closure returned from inside a conditional
+                    // arm/loop carries its env on the return edge, and
+                    // with more than one real return edge the edges'
+                    // envs fold onto the result phi (the one register
+                    // that dominates every path past the call); a
+                    // single-edge body's mint already dominates the
+                    // exit. Every internal return carries a value
+                    // (the R15 gate), so an arm return always implies
+                    // a second edge — the fold always covers the
+                    // arm-minted faces. A boxed carrier cannot reach
+                    // here: its assignment was already refused by the
+                    // assign face's captured residual. The
+                    // `resolves_to_fn` probe stays as pure omni
+                    // TELEMETRY — the sealed census rows pin its event
+                    // stream, and the refusal no longer keys on it.
                     if matches!(lat.resolve(&actual), Ty::Closure(_))
                         && let Some(&floor) = self.cond_floors.last()
                         && floor >= self.fn_base_frames.last().copied().unwrap_or(0)
+                        && let Expr::Identifier { name, .. } = expr
                     {
-                        let pre_arm_closure_val = matches!(
-                            expr,
-                            Expr::Identifier { name, .. }
-                                if !self.resolves_to_fn(name)
-                                    && match self
-                                        .frames
-                                        .iter()
-                                        .rposition(|f| f.types.contains_key(name))
-                                    {
-                                        Some(idx) => idx < floor,
-                                        None => true,
-                                    }
-                        );
-                        if !pre_arm_closure_val {
-                            return Err(Diagnostic::ty(
-                                "cannot return a closure from inside a \
-                                 conditional arm or loop body (Tier 2 / F4)",
-                            ));
-                        }
+                        let _ = self.resolves_to_fn(name);
                     }
                     lat.unify(&expected, &actual)?;
                     let resolved = lat.resolve(&actual);

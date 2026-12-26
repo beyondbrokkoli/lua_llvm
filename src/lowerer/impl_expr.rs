@@ -190,6 +190,7 @@ impl<'a> IrLowerer<'a> {
                 self.fn_frames.push(FnFrame {
                     base: frame_base,
                     walk_depth: frame_depth,
+                    carrier_deaths: Vec::new(),
                     return_deaths: Vec::new(),
                     return_escape: false,
                 });

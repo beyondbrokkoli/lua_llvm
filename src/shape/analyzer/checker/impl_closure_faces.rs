@@ -125,6 +125,66 @@ impl Checker {
         Ok(Ty::Closure(ptr))
     }
 
+    /// Card F4 (W4): the rebind-time face stamp — a fn literal
+    /// assigned to an outer name must carry its env face from the
+    /// ASSIGNMENT on (the lowerer's eager mint reads it; the calls
+    /// through the name mount it), not lazily at a first value use.
+    /// Mirrors `create_closure`'s construction: the face resolves the
+    /// captured bindings while they are alive, stamps depths/gens,
+    /// and unifies against any earlier creation site's face.
+    pub(super) fn stamp_rebind_env_face(
+        &mut self,
+        lat: &mut UnknownStore,
+        ptr: NodeId,
+    ) -> Result<(), Diagnostic> {
+        let caps = self.ctx.fn_captures.get(&ptr).cloned().unwrap_or_default();
+        let depths = self.ctx.fn_capture_depths.get(&ptr).cloned();
+        let gens = self.ctx.fn_capture_gens.get(&ptr).cloned();
+        let mut face: BTreeMap<String, Ty> = BTreeMap::new();
+        for cap in &caps {
+            let archived = depths.as_ref().and_then(|m| m.get(cap)).and_then(|&d| {
+                let g = gens.as_ref().and_then(|m| m.get(cap)).copied().unwrap_or(0);
+                let key = BindingKey {
+                    depth: d,
+                    name: cap.as_str().into(),
+                    generation: g,
+                };
+                self.displaced.get(&key).cloned()
+            });
+            let resolved = match archived {
+                Some(ty) => Ok(ty),
+                None => match depths.as_ref().and_then(|m| m.get(cap)) {
+                    Some(&d) => self.var_type_at_depth(lat, cap, d),
+                    None => self.var_type(lat, cap),
+                },
+            };
+            let ty = resolved?;
+            face.insert(cap.clone(), lat.resolve(&ty));
+        }
+        match self.env_faces.get(&ptr) {
+            None => {
+                self.env_face_depths.insert(ptr, depths.unwrap_or_default());
+                self.env_face_gens.insert(ptr, gens.unwrap_or_default());
+                self.env_faces.insert(ptr, face);
+            }
+            Some(prev) => {
+                for (n, t) in &face {
+                    match prev.get(n) {
+                        Some(p) => {
+                            lat.unify(p, t)?;
+                        }
+                        None => panic!(
+                            "capture '{n}' missing from an earlier creation \
+                             site's face — captures are fixed body text: one \
+                             body, one face set"
+                        ),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn reject_face_extraction(expr: &Expr, ty: &Ty) -> Result<(), Diagnostic> {
         if matches!(expr, Expr::Field { .. }) && matches!(ty, Ty::Closure(_)) {
             return Err(Diagnostic::ty(

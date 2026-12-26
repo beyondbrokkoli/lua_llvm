@@ -50,6 +50,11 @@ impl<'a> IrLowerer<'a> {
             keep_deaths: BTreeMap::new(),
             detached_cell_frees: BTreeMap::new(),
             pending_return_deaths: Vec::new(),
+            join_names: Vec::new(),
+            loop_carriers: Vec::new(),
+            path_reclaimed: Vec::new(),
+            returned_carrier_folds: Vec::new(),
+            joined_boxes: BTreeMap::new(),
             cur_stmt: None,
         }
     }
@@ -98,10 +103,14 @@ impl<'a> IrLowerer<'a> {
         {
             return;
         }
+        // Card F4 (Option b): a phi-joined env's arm-minted box
+        // re-derives through the joined register — its raw register
+        // does not dominate a post-join drain.
+        let cell = self.rederive_box_load(cell.id);
         let idx = self.next_reg();
         self.emit(bridges::load_int(Reg::new(idx), 0));
         let row = self.next_reg();
-        self.table_get(row, *cell, TableKey::Int(Reg::new(idx)), &ty);
+        self.table_get(row, cell, TableKey::Int(Reg::new(idx)), &ty);
         self.emit(bridges::table_free(Reg::<Ptr>::new(row)));
     }
 
@@ -134,6 +143,14 @@ impl<'a> IrLowerer<'a> {
             if !seen.insert(id) {
                 continue;
             }
+            // Card F4: the walk sees through MOVES (`emit_move_into`'s
+            // provenance) — a returned/assigned alias carries its
+            // source env, and a lift that misses the move would leave
+            // the mint at its arm-local stamp for the return edge's
+            // drain to take down under the caller.
+            if let Some(&src) = self.move_srcs.get(&id) {
+                stack.push(src);
+            }
             for block in &self.blocks {
                 for instr in &block.instrs {
                     if let Instr::Phi(crate::ir::PhiRegs::Ptr { target, args }) = instr.view()
@@ -153,6 +170,174 @@ impl<'a> IrLowerer<'a> {
             }
         }
         found
+    }
+
+    /// Card F4: the env registers a value may name — the register
+    /// itself when it carries an `env_regs` entry (a mint, or a joined
+    /// representative from an earlier collapse), otherwise the phi
+    /// web's entry-carrying members. The same walk `reachable_env_regs`
+    /// rides, widened to collect joined representatives too: the
+    /// collapse, reclaim, and join decisions must see entries at BOTH
+    /// levels of a nested join, and a joined representative already
+    /// answers for its whole web (its members' entries were folded
+    /// away when it was minted).
+    pub(super) fn env_closure_regs(&self, reg: Reg<Ptr>) -> Vec<Reg<Ptr>> {
+        let mut found: Vec<Reg<Ptr>> = Vec::new();
+        let mut seen: BTreeSet<RegId> = BTreeSet::new();
+        let mut stack = vec![reg];
+        while let Some(next) = stack.pop() {
+            if !seen.insert(next.id) {
+                continue;
+            }
+            let carries = self.env_regs.iter().any(|e| e.reg.id == next.id);
+            if carries {
+                found.push(next);
+                continue;
+            }
+            // Card F4: moves are followed like phis — an aliased env
+            // names its source (see `reachable_env_regs`).
+            if let Some(&src) = self.move_srcs.get(&next.id) {
+                stack.push(Reg::<Ptr>::new(src));
+            }
+            for block in &self.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Phi(crate::ir::PhiRegs::Ptr { target, args }) = instr.view()
+                        && target.id == next.id
+                    {
+                        for (_, input) in args {
+                            stack.push(Reg::<Ptr>::new(input.id));
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Card F4: the join collapse — every env entry the join's inputs
+    /// may carry folds into ONE entry naming the joined register.
+    /// Exactly one env exists at runtime (the phi holds whichever
+    /// arm's table ran; the untaken arms' tables never materialized),
+    /// so the joined entry's drain frees it exactly once, and the
+    /// runtime's null-safe free no-ops the paths where the join fed
+    /// null. The folded stamp is the MIN across the fold (an escape
+    /// lift on any member must keep protecting the whole join), the
+    /// holder lists rewrite onto the joined register (the drain's
+    /// classification and the keeps machinery read holders), and the
+    /// arm-minted boxes riding the folded envs record their joined
+    /// env for the Option-b drain-time re-derivation. An entry the
+    /// reclaim already retired folds as nothing; a joined register
+    /// that already carries its entry (the no-break `While` exit
+    /// re-pointing onto the header phi) just re-stamps to the min.
+    pub(super) fn collapse_env_entries(&mut self, joined: Reg<Ptr>, inputs: &[Reg<Ptr>]) {
+        let mut fold: Vec<Reg<Ptr>> = Vec::new();
+        for input in inputs {
+            for reg in self.env_closure_regs(*input) {
+                if !fold.iter().any(|f| f.id == reg.id) {
+                    fold.push(reg);
+                }
+            }
+        }
+        if fold.is_empty() {
+            return;
+        }
+        let mut removed: Vec<ScopedEnv> = Vec::new();
+        let mut joined_entry: Option<ScopedEnv> = None;
+        let mut kept: Vec<ScopedEnv> = Vec::new();
+        for e in self.env_regs.iter().copied() {
+            if e.reg.id == joined.id {
+                joined_entry = Some(e);
+            } else if fold.iter().any(|f| f.id == e.reg.id) {
+                removed.push(e);
+            } else {
+                kept.push(e);
+            }
+        }
+        let mut min_scope = joined_entry.map(|e| e.drain_scope);
+        if let Some(member_min) = removed.iter().map(|e| e.drain_scope).min() {
+            min_scope = Some(match min_scope {
+                Some(joined_scope) => joined_scope.min(member_min),
+                None => member_min,
+            });
+        }
+        self.env_regs = kept;
+        if let Some(mut entry) = joined_entry {
+            if let Some(scope) = min_scope {
+                entry.drain_scope = scope;
+            }
+            self.env_regs.push(entry);
+        } else if let Some(scope) = min_scope {
+            self.env_regs.push(ScopedEnv {
+                reg: joined,
+                drain_scope: scope,
+            });
+        }
+        let from: Vec<RegId> = fold.iter().map(|r| r.id).collect();
+        self.rewrite_env_holders(&from, joined);
+    }
+
+    /// Card F4: the holder-list rewrite — every box held by a folded
+    /// env re-homes onto the joined representative, so the drain's
+    /// `held_here` classification, the surviving-env keeps, and the
+    /// outer-cell sparing all keep answering for the boxes the joined
+    /// env holds at runtime.
+    fn rewrite_env_holders(&mut self, from: &[RegId], to: Reg<Ptr>) {
+        let mut rehomed: Vec<(RegId, Reg<Ptr>)> = Vec::new();
+        for (&box_id, holders) in self.binding_cells.iter_mut() {
+            if !holders.iter().any(|h| from.contains(&h.id)) {
+                continue;
+            }
+            holders.retain(|h| !from.contains(&h.id));
+            if !holders.iter().any(|h| h.id == to.id) {
+                holders.push(to);
+            }
+            rehomed.push((box_id, to));
+        }
+        // Card F4 (Option b): the arm-minted boxes riding the folded
+        // envs re-derive through the joined register at every
+        // drain-site read — their raw registers do not dominate a
+        // post-join drain. The face key rides `cell_contents` (the
+        // captured binding's name IS the env face key); a box without
+        // an entry never reaches the drain passes and answers as
+        // itself.
+        for (box_id, env) in rehomed {
+            let face = self
+                .cell_contents
+                .get(&box_id)
+                .map(|(_, _, name, _)| name.clone());
+            self.joined_boxes.insert(box_id, (env, face));
+        }
+    }
+
+    /// Card F4 (Option b): the drain-site box read — a box whose env
+    /// was phi-joined re-derives THROUGH the joined env register
+    /// (`alm_tbl_get_skey(%phi_env, face)`): a fresh, dominating load
+    /// by construction. On the untaken paths the joined env reads
+    /// null, `null_table_reads_zero!` renders the box null, and the
+    /// detached free of a null row is a verified no-op
+    /// (`alm_tbl_free_detached`, `table.rs:526–529`) — the whole chain
+    /// degrades to nothing where nothing was minted. Unmapped boxes
+    /// answer as themselves (the zero-drift path).
+    fn rederive_box_load(&mut self, box_id: RegId) -> Reg<Ptr> {
+        let Some((env, face)) = self.joined_boxes.get(&box_id) else {
+            return Reg::new(box_id);
+        };
+        let (env, face) = (*env, face.clone());
+        let Some(face) = face else {
+            return Reg::new(box_id);
+        };
+        let key = self.next_reg();
+        self.emit(bridges::str_key_const(
+            Reg::new(key),
+            crate::abi::str_key_of_bytes(face.as_bytes()),
+        ));
+        let out = self.next_reg();
+        self.emit(bridges::table_get::<Ptr>(
+            Reg::new(out),
+            env,
+            TableKey::Str(Reg::new(key)),
+        ));
+        Reg::new(out)
     }
 
     /// Card F2+F3: the escape lift — the envs the escaping value
@@ -200,15 +385,6 @@ impl<'a> IrLowerer<'a> {
     /// literal element, a table store) — the drain itself stays a
     /// pure stamp comparison with no frame floor.
     pub(super) fn emit_scoped_env_frees(&mut self, drain_scope: usize, take: bool) {
-        // One dying env's classified teardown plan — the env itself,
-        // its keep cells, the cells dying with it, and every cell it
-        // held (for the take-time holder pruning).
-        struct DyingEnvPlan {
-            env: ScopedEnv,
-            keeps: Vec<Reg<Ptr>>,
-            dying_cells: Vec<Reg<Ptr>>,
-            held_cells: Vec<RegId>,
-        }
         let (dying, surviving): (Vec<ScopedEnv>, Vec<ScopedEnv>) = self
             .env_regs
             .iter()
@@ -217,8 +393,261 @@ impl<'a> IrLowerer<'a> {
         if dying.is_empty() {
             return;
         }
+        self.drain_envs(dying, &surviving, drain_scope, take);
+    }
+
+    /// Card F4: the pre-overwrite reclaim — the displaced env of a
+    /// loop/branch-rebound closure local drains at the rebind site,
+    /// with the exact classification the scoped drain uses (surviving
+    /// envs, the outer-cell sparing at the current scope, the
+    /// `deferred_to_outer_dedup` guard) and `take == true` semantics:
+    /// the entry (or entries — a joined representative retires its
+    /// whole closure) leaves `env_regs`, holders prune, dying boxes
+    /// leave `binding_cells`, pending plans consume. A join-carried
+    /// name's displaced env must drain HERE: past the overwrite, its
+    /// raw mint register no longer rides any binding, and the join's
+    /// register carries only the surviving env — skipping the reclaim
+    /// would leak the displaced table (allocated, unreachable) on the
+    /// overwriting path. Straight-line rebinds never reach here (no
+    /// join names open): both envs keep their root-drain pair exactly
+    /// as before, byte-for-byte.
+    ///
+    /// Card F4 (audit 2, Bug 1): `take == false` is the `If`-arm form —
+    /// the reclaim is PATH-LOCAL (the frees emit, the detached plans
+    /// preview under the runtime's repeat no-op contract, and the
+    /// entries stay in `env_regs`): retiring at the first arm would
+    /// leave the sibling arm's reclaim nothing to emit and leak the
+    /// displaced env on the sibling's path. The merge consumes the
+    /// recorded entries silently (the join's collapse carries only the
+    /// surviving envs).
+    pub(super) fn emit_env_reclaim(&mut self, old: Reg<Ptr>, take: bool) {
+        let closure = self.env_closure_regs(old);
+        let mut dying: Vec<ScopedEnv> = Vec::new();
+        let mut surviving: Vec<ScopedEnv> = Vec::new();
+        for e in self.env_regs.iter().copied() {
+            if closure.iter().any(|c| c.id == e.reg.id) {
+                dying.push(e);
+            } else {
+                surviving.push(e);
+            }
+        }
+        if dying.is_empty() {
+            // The old value carried no env (a bare-decl null
+            // placeholder) — nothing is owed, and freeing the null
+            // register would be a pointless emission.
+            return;
+        }
+        if !take && let Some(slot) = self.path_reclaimed.last_mut() {
+            for e in &dying {
+                slot.push(e.reg.id);
+            }
+        }
+        let drain_scope = self.scopes.len().saturating_sub(1);
+        self.drain_envs(dying, &surviving, drain_scope, take);
+    }
+
+    /// Card F4: the bare-decl loop carrier's per-trip sweep — the
+    /// displaced env exists only at RUNTIME (the previous trip's; the
+    /// compile-time map has no entry for a carrier that never held a
+    /// pre-loop env), so the reclaim is emitted unconditionally and
+    /// the classification is the conservative union: the current
+    /// trip's mint is surviving (its held cells ride out), the
+    /// outer-scope cells are spared (the outer-cell sparing
+    /// invariant), and the dedup-deferred boxes wait for their own
+    /// exits. Everything else in the displaced env dies with it. The
+    /// runtime's null-safe free no-ops the first trip, where the
+    /// carrier still holds the bare-decl NULL.
+    pub(super) fn emit_carrier_sweep(&mut self, carrier: Reg<Ptr>, current: Reg<Ptr>) {
+        let drain_scope = self.scopes.len().saturating_sub(1);
+        let current_envs = self.env_closure_regs(current);
+        let mut keeps: Vec<Reg<Ptr>> = Vec::new();
+        for (&cell, holders) in &self.binding_cells {
+            let held_by_current = holders
+                .iter()
+                .any(|h| current_envs.iter().any(|e| e.id == h.id));
+            let outer_owned = self.scope_cells[..drain_scope]
+                .iter()
+                .any(|set| set.contains(&cell));
+            let deferred = self
+                .detached_cell_frees
+                .get(&cell)
+                .is_some_and(|p| p.dedup && p.drain_scope < drain_scope);
+            if held_by_current || outer_owned || deferred {
+                keeps.push(Reg::new(cell));
+            }
+        }
+        keeps.sort_unstable_by_key(|k| k.id);
+        keeps.dedup_by_key(|k| k.id);
+        // Card F4 (audit 2, Bug 3): the displaced trip's env-face boxes
+        // carry rows that die only through explicit content frees — the
+        // compile-time box registers name the SURVIVING trip's tables,
+        // so each face's box loads THROUGH the carrier (the runtime
+        // value is the displaced env; trip 0 reads NULL → null box →
+        // null row → verified no-ops). Poisoned faces release plain
+        // (the `free_cell_content` form), deferred-plan faces detached
+        // (the contract no-ops the repeats at the owning exit).
+        let mut face_rows: Vec<(String, bool)> = Vec::new();
+        for (&cell, holders) in &self.binding_cells {
+            if !holders.iter().any(|h| h.id == carrier.id) {
+                continue;
+            }
+            let Some((owner, depth, face, _)) = self.cell_contents.get(&cell) else {
+                continue;
+            };
+            let poisoned = self
+                .shape
+                .poisoned_cell_frees
+                .contains(&(*owner, *depth, face.clone()));
+            let planned = self.detached_cell_frees.contains_key(&cell);
+            if poisoned || planned {
+                face_rows.push((face.clone(), poisoned));
+            }
+        }
+        for (face, poisoned) in face_rows {
+            let key = self.next_reg();
+            self.emit(bridges::str_key_const(
+                Reg::new(key),
+                crate::abi::str_key_of_bytes(face.as_bytes()),
+            ));
+            let box_reg = self.next_reg();
+            self.emit(bridges::table_get::<Ptr>(
+                Reg::new(box_reg),
+                carrier,
+                TableKey::Str(Reg::new(key)),
+            ));
+            let idx = self.next_reg();
+            self.emit(bridges::load_int(Reg::new(idx), 0));
+            let row = self.next_reg();
+            self.emit(bridges::table_get::<Ptr>(
+                Reg::new(row),
+                Reg::new(box_reg),
+                TableKey::Int(Reg::new(idx)),
+            ));
+            if poisoned {
+                self.emit(bridges::table_free(Reg::new(row)));
+            } else {
+                self.emit(bridges::table_free_detached(Reg::new(row)));
+            }
+        }
+        if keeps.is_empty() {
+            self.emit(bridges::table_free(carrier));
+        } else {
+            self.emit(bridges::table_free_except(carrier, keeps));
+        }
+    }
+
+    /// Card F4 (audit 2, Bug 2): the classified death of a NON-returned
+    /// loop carrier on one return edge — `classification` is the
+    /// carrier register the holders name, `emit` the edge's PATH-LOCAL
+    /// register (the dominating representative on this path), `base`
+    /// the crossed frame base. The classification mirrors the scoped
+    /// drain: boxes held by surviving envs, owned by outer live cells,
+    /// or riding dedup-deferred plans are KEPT (their deaths belong to
+    /// their own exits); the dying boxes' poisoned contents free first
+    /// (the P3f descending order), their detached rows preview under
+    /// the runtime's repeat no-op contract, and the parked cell
+    /// teardown keeps ride the env's own free. Never a raw
+    /// `table_free` over an env that holds or rides rows.
+    pub(super) fn emit_carrier_death_free(
+        &mut self,
+        classification: Reg<Ptr>,
+        emit: Reg<Ptr>,
+        base: usize,
+    ) {
+        // Card F4 (audit 2): the classification snapshots first (pure
+        // reads), then the emission pass runs on the snapshot — the
+        // rederivations and row loads borrow `self` mutably.
+        let base_clamped = base.min(self.scope_cells.len());
+        let mut keeps_raw: Vec<RegId> = Vec::new();
+        let mut dying_cells: Vec<Reg<Ptr>> = Vec::new();
+        let mut detached_previews: Vec<RegId> = Vec::new();
+        let mut parked_keeps: Vec<Reg<Ptr>> = Vec::new();
+        for (&cell, holders) in &self.binding_cells {
+            if !holders.iter().any(|h| h.id == classification.id) {
+                continue;
+            }
+            let by_surviving = holders.iter().any(|h| {
+                h.id != classification.id && self.env_regs.iter().any(|e| e.reg.id == h.id)
+            });
+            let outer = self.scope_cells[..base_clamped]
+                .iter()
+                .any(|set| set.contains(&cell));
+            let deferred = self
+                .detached_cell_frees
+                .get(&cell)
+                .is_some_and(|p| p.dedup && p.drain_scope < base);
+            if by_surviving || outer || deferred {
+                keeps_raw.push(cell);
+            } else {
+                dying_cells.push(Reg::new(cell));
+                if self
+                    .detached_cell_frees
+                    .get(&cell)
+                    .is_some_and(|p| p.drain_scope < base)
+                {
+                    detached_previews.push(cell);
+                }
+                if let Some(parked) = self.cell_teardown_keeps.get(&cell) {
+                    parked_keeps.extend(parked.iter().copied());
+                }
+            }
+        }
+        let mut keeps: Vec<Reg<Ptr>> = keeps_raw
+            .iter()
+            .map(|&id| self.rederive_box_load(id))
+            .collect();
+        keeps.extend(parked_keeps);
+        dying_cells.sort_unstable_by_key(|c| std::cmp::Reverse(c.id));
+        for cell in &dying_cells {
+            self.free_cell_content(cell);
+        }
+        for cell in &detached_previews {
+            let idx = self.next_reg();
+            self.emit(bridges::load_int(Reg::new(idx), 0));
+            let row = self.next_reg();
+            let box_reg = self.rederive_box_load(*cell);
+            self.emit(bridges::table_get::<Ptr>(
+                Reg::new(row),
+                box_reg,
+                TableKey::Int(Reg::new(idx)),
+            ));
+            self.emit(bridges::table_free_detached(Reg::new(row)));
+        }
+        keeps.sort_unstable_by_key(|k| k.id);
+        keeps.dedup_by_key(|k| k.id);
+        if keeps.iter().any(|k| k.id == emit.id) {
+            return;
+        }
+        if keeps.is_empty() {
+            self.emit(bridges::table_free(emit));
+        } else {
+            self.emit(bridges::table_free_except(emit, keeps));
+        }
+    }
+
+    /// The shared drain core (`emit_scoped_env_frees`' body, and Card
+    /// F4's reclaims): one env's classified teardown plan — the env
+    /// itself, its keep cells, the cells dying with it, and every cell
+    /// it held (for the take-time holder pruning).
+    fn drain_envs(
+        &mut self,
+        dying: Vec<ScopedEnv>,
+        surviving: &[ScopedEnv],
+        drain_scope: usize,
+        take: bool,
+    ) {
+        struct DyingEnvPlan {
+            env: ScopedEnv,
+            // Card F4 (audit 2): the keeps as RAW box ids — converted
+            // through `rederive_box_load` at emission, so a surviving
+            // env holding an arm-minted (phi-joined) box never emits a
+            // non-dominating keep register.
+            keeps_raw: Vec<RegId>,
+            dying_cells: Vec<Reg<Ptr>>,
+            held_cells: Vec<RegId>,
+        }
         if take {
-            self.env_regs = surviving.clone();
+            self.env_regs = surviving.to_vec();
         }
         // Card F2+F3 (the teardown-consumed plans): a box this pass
         // removes whose P2d content death is still pending fires the
@@ -232,7 +661,7 @@ impl<'a> IrLowerer<'a> {
         // pointer-equality cascade frees a shared row exactly once.
         let mut classified: Vec<DyingEnvPlan> = Vec::with_capacity(dying.len());
         for (i, env) in dying.iter().enumerate() {
-            let mut keeps: Vec<Reg<Ptr>> = Vec::new();
+            let mut keeps_raw: Vec<RegId> = Vec::new();
             let mut dying_cells: Vec<Reg<Ptr>> = Vec::new();
             let mut held_cells: Vec<RegId> = Vec::new();
             for (&cell_id, holders) in self.binding_cells.iter() {
@@ -266,14 +695,14 @@ impl<'a> IrLowerer<'a> {
                     .get(&cell_id)
                     .is_some_and(|p| p.dedup && p.drain_scope < drain_scope);
                 if held_by_surviving_env || owned_by_live_outer_scope || deferred_to_outer_dedup {
-                    keeps.push(Reg::new(cell_id));
+                    keeps_raw.push(cell_id);
                 } else {
                     dying_cells.push(Reg::new(cell_id));
                 }
             }
             classified.push(DyingEnvPlan {
                 env: *env,
-                keeps,
+                keeps_raw,
                 dying_cells,
                 held_cells,
             });
@@ -315,12 +744,10 @@ impl<'a> IrLowerer<'a> {
                 self.emit(bridges::load_int(Reg::new(idx), 0));
                 let row_reg = self.next_reg();
                 let row = Reg::<Ptr>::new(row_reg);
-                self.table_get(
-                    row_reg,
-                    Reg::<Ptr>::new(box_id),
-                    TableKey::Int(Reg::new(idx)),
-                    &ty,
-                );
+                // Card F4 (Option b): the joined env's arm-minted box
+                // re-derives through the joined register at the drain.
+                let box_reg = self.rederive_box_load(box_id);
+                self.table_get(row_reg, box_reg, TableKey::Int(Reg::new(idx)), &ty);
                 let prior_count = rows.len();
                 rows.push(row);
                 if prior_count == 0 || !dedup {
@@ -361,10 +788,14 @@ impl<'a> IrLowerer<'a> {
         for plan in classified {
             let DyingEnvPlan {
                 env,
-                mut keeps,
+                keeps_raw,
                 dying_cells,
                 held_cells,
             } = plan;
+            let mut keeps: Vec<Reg<Ptr>> = keeps_raw
+                .iter()
+                .map(|&id| self.rederive_box_load(id))
+                .collect();
             for cell in &dying_cells {
                 self.free_cell_content(cell);
             }
@@ -535,12 +966,10 @@ impl<'a> IrLowerer<'a> {
             self.emit(bridges::load_int(Reg::new(idx), 0));
             let row_reg = self.next_reg();
             let row = Reg::<Ptr>::new(row_reg);
-            self.table_get(
-                row_reg,
-                Reg::<Ptr>::new(box_id),
-                TableKey::Int(Reg::new(idx)),
-                &ty,
-            );
+            // Card F4 (Option b): the joined env's arm-minted box
+            // re-derives through the joined register at the drain.
+            let box_reg = self.rederive_box_load(box_id);
+            self.table_get(row_reg, box_reg, TableKey::Int(Reg::new(idx)), &ty);
             let prior_count = rows.len();
             rows.push(row);
             if prior_count == 0 || !dedup {
@@ -1207,6 +1636,9 @@ impl<'a> IrLowerer<'a> {
     ) -> Reg<Ptr> {
         if let Some(local) = self.lookup_live_local(key).cloned() {
             if let Some(box_reg) = local.cell {
+                // Card F4 (Option b): the joined env's arm-minted box
+                // re-derives through the joined register at the drain.
+                let box_reg = self.rederive_box_load(box_reg.id);
                 let idx = self.next_reg();
                 self.emit(bridges::load_int(Reg::new(idx), 0));
                 let row_reg = self.next_reg();
@@ -1660,6 +2092,9 @@ impl<'a> IrLowerer<'a> {
             let Some(boxed) = carrier.cell else {
                 continue;
             };
+            // Card F4 (Option b): the joined env's arm-minted box
+            // re-derives through the joined register at the drain.
+            let boxed = self.rederive_box_load(boxed.id);
             if let Ok(row) = self.unbox_cell_row(boxed, &carrier.ty) {
                 keeps.insert(row.id, row);
             }
@@ -1800,6 +2235,26 @@ impl<'a> IrLowerer<'a> {
     }
 
     pub(super) fn emit_root_frees(&mut self) -> Result<(), LowerError> {
+        // Card F4 (audit 2, e4 receipt): ROOT-DECLARED cells (they
+        // dominate the root exit) drop holders whose envs are no
+        // longer registered — an expansion's loop-carrier entries
+        // moved to its frame's carrier deaths, and the stale holder
+        // would block the unheld pass below forever, leaking the box
+        // and its row past the expansion. The root exits run after ALL
+        // user code, so the pruned box dies exactly once here. Cells
+        // minted inside expansions or loops (NOT dominating the root)
+        // keep their holders untouched: their deaths are the carrier
+        // deaths' per-edge path frees, and an unheld-pass free here
+        // would name a non-dominating register. Live carriers
+        // (root-level loops' phis are registered entries) keep their
+        // holders and their exact existing drains.
+        if !self.scope_cells[0].is_empty() {
+            for (&cell, holders) in self.binding_cells.iter_mut() {
+                if self.scope_cells[0].contains(&cell) {
+                    holders.retain(|h| self.env_regs.iter().any(|e| e.reg.id == h.id));
+                }
+            }
+        }
         // O3b: the root scope's derived-keep pending deaths — the
         // detached rows the root's borrowers still hold die here; the
         // root's own exit frees are the coverage (the deaths emit

@@ -103,6 +103,14 @@ impl<'a> IrLowerer<'a> {
             ReturnKind::Inline { ty } => (repr_of(ty), false, Some(ty)),
         };
         let mut args = ctx.args;
+        // Card F4: the REAL return-edge count, before the synthesized
+        // fallthrough below — a single-edge body's value register
+        // dominates the exit, so its locked drains must keep naming
+        // the mint byte-for-byte; a multi-edge body's arms (an early
+        // `return f` inside an arm, plus the straight-line
+        // fallthrough `return h` AFTER it) need not dominate the exit
+        // block, and only the phi does.
+        let real_edges = args.len();
         if self.blocks[self.current_block].terminator.is_none() {
             let fallthrough = if boundary {
                 let r = self.next_reg();
@@ -118,6 +126,37 @@ impl<'a> IrLowerer<'a> {
             args.push((self.current_block, fallthrough));
         }
         let phi_reg = self.next_reg();
+        // Card F4 (audit 2, Bug 2): a returned loop carrier's env was
+        // re-registered onto its edge's path register at the return
+        // edge; fold it onto the result phi unconditionally — the phi
+        // is the dominating representative every caller-side drain
+        // consumes (single-edge bodies included; only F4's
+        // returned-carrier shapes ever carry entries here, so the
+        // locked single-edge factories fold nothing).
+        let returned_folds = std::mem::take(&mut self.returned_carrier_folds);
+        if !returned_folds.is_empty() {
+            self.collapse_env_entries(Reg::new(phi_reg), &returned_folds);
+        }
+        // Card F4 (J4): with more than one real return edge, the
+        // edges' envs fold onto the result phi — the phi is the one
+        // register that dominates every path past the call, exactly
+        // one returned env exists at runtime (the phi holds whichever
+        // edge returned), and the runtime's null-safe free no-ops the
+        // edges that fed the zero fallthrough. Single-edge bodies
+        // (the locked straight-line factories, W2 callees included)
+        // fold nothing — their mint register already dominates the
+        // exit. The boundary face carries flat cells only (W13) — the
+        // scan no-ops there, byte-for-byte.
+        if real_edges > 1 {
+            let join_inputs: Vec<Reg<Ptr>> = args
+                .iter()
+                .filter_map(|(_, r)| match r {
+                    AnyReg::Ptr(p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            self.collapse_env_entries(Reg::new(phi_reg), &join_inputs);
+        }
         self.current_block = exit;
         self.emit(bridges::phi(kind, phi_reg, args));
         if boundary {

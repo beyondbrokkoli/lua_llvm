@@ -326,6 +326,13 @@ pub struct ShapeFacts {
     pub origins: BTreeMap<NodeId, NodeId>,
     pub fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
+    /// Card F4 (W4): the straight-line fn-literal rebinds whose
+    /// literal captures a block-local — the assignment statement
+    /// keyed to the fn literal's node. The lowerer eager-mints the
+    /// env at the assignment; the calls through the name mount the
+    /// env face. NodeId keys only; never printed by dump.rs
+    /// (--dump-shape stays byte-identical).
+    pub env_route_rebinds: BTreeMap<NodeId, NodeId>,
     /// Card P3g: the declaring owner per captured name (capturer fn
     /// node keyed). NodeId/String only; never printed by dump.rs.
     pub fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,

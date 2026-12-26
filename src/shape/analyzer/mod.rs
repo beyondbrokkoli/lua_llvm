@@ -1321,6 +1321,7 @@ impl Recorded {
             env_face_gens: self.chk.env_face_gens,
             fn_capture_depths: self.chk.fn_capture_depths,
             fn_capture_gens: self.chk.fn_capture_gens,
+            env_route_rebinds: self.chk.env_route_rebinds,
             fn_capture_owners: self.fn_capture_owners,
             closure_fields: self.chk.closure_fields,
             call_fns: self.chk.call_fns,

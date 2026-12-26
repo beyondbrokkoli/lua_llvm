@@ -26,6 +26,14 @@ impl Checker {
                  their call sites, so a call chain may not reach back into itself"
             )));
         }
+        // Card F4 (W4): the call-through-capture resolution's escape —
+        // a capture that no longer resolves in the frames (its
+        // declaring block-local died with its scope) is carried by the
+        // escaped closure's ENV when the env face covers it: the route
+        // mounts the face instead of refusing (the p2d_6 do-local
+        // capture escape). A capture outside any env face keeps the
+        // verbatim refusal.
+        let mut env_route = call_through;
         if !call_through
             && let Some(caps) = self.ctx.fn_captures.get(&fn_ptr)
             && !caps.is_empty()
@@ -39,6 +47,14 @@ impl Checker {
                     && self.active_env_override(cap).is_none()
                     && self.active_env_face(cap).is_none()
                 {
+                    if self
+                        .env_faces
+                        .get(&fn_ptr)
+                        .is_some_and(|f| f.contains_key(cap))
+                    {
+                        env_route = true;
+                        continue;
+                    }
                     return Err(Diagnostic::ty(format!(
                         "'{name}' is a closure — call it through its value"
                     )));
@@ -82,7 +98,7 @@ impl Checker {
 
         let call_ptr = expr.id();
 
-        let env_face = if call_through {
+        let env_face = if env_route {
             match self.env_faces.get(&fn_ptr) {
                 Some(face) => face
                     .iter()
@@ -126,7 +142,7 @@ impl Checker {
                 body: body.to_vec(),
                 frame_base: self.frames.len(),
                 break_base,
-                env_face: if call_through {
+                env_face: if env_route {
                     Some(env_face.clone())
                 } else {
                     None
@@ -142,7 +158,7 @@ impl Checker {
         );
         self.instance_stack.push(instance);
         self.expansion_envs
-            .push(if call_through { Some(env_face) } else { None });
+            .push(if env_route { Some(env_face) } else { None });
         self.env_overrides.push(BTreeMap::new());
         self.begin_scope();
         let param_depth = self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0);
@@ -156,7 +172,10 @@ impl Checker {
             self.declare_var(lat, p.clone(), pty.clone(), Some(key))?;
             lat.unify(&pty, &aty)?;
         }
-        if !call_through && let Some(depths) = self.ctx.fn_capture_depths.get(&fn_ptr).cloned() {
+        // Card F4 (W4): a mounted route declares its captures from the
+        // env face (the plain name-route's live-frame declarations
+        // below cannot resolve a dead block-local).
+        if !env_route && let Some(depths) = self.ctx.fn_capture_depths.get(&fn_ptr).cloned() {
             for (n, &d) in &depths {
                 if def.params.contains(n) {
                     continue;
