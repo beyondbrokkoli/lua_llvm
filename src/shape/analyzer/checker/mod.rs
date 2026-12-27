@@ -23,7 +23,11 @@ mod impl_scopes;
 mod impl_stmt;
 mod type_helpers;
 
-fn snap_of(walk: &WalkState, severed: &BTreeMap<String, BTreeSet<usize>>) -> WalkSnap {
+fn snap_of(
+    walk: &WalkState,
+    severed: &BTreeMap<String, BTreeSet<usize>>,
+    capture_severed: &BTreeSet<String>,
+) -> WalkSnap {
     let mut binds = BTreeMap::new();
     let mut scalars = BTreeMap::new();
     let mut fns = BTreeMap::new();
@@ -38,6 +42,11 @@ fn snap_of(walk: &WalkState, severed: &BTreeMap<String, BTreeSet<usize>>) -> Wal
         binds,
         scalars,
         fns,
+        capture_severed: capture_severed
+            .iter()
+            .filter(|name| walk.scopes[0].contains_key(*name))
+            .cloned()
+            .collect(),
         severed: severed
             .iter()
             .filter(|(name, _)| walk.scopes[0].contains_key(*name))
@@ -96,6 +105,10 @@ pub(super) struct WalkSnap {
     scalars: BTreeMap<String, usize>,
     fns: BTreeMap<String, Option<NodeId>>,
     severed: BTreeMap<String, BTreeSet<usize>>,
+    /// Card F6a hardening (compile-diff S3): the severed CAPTURED
+    /// bindings (post-relaxation) — a compiled fn's capture of one
+    /// rides the poison whose env-drain contract is per-creation.
+    capture_severed: BTreeSet<String>,
 }
 
 pub(super) struct CheckCtx {
@@ -116,6 +129,10 @@ pub(super) struct CheckCtx {
     /// pre-expansion marking pass (never by a source annotation).
     pub compiled_calls: BTreeSet<NodeId>,
     pub compiled_scc: BTreeMap<NodeId, NodeId>,
+    /// Card F6a Stage 2: every compiled-marked fn (the graph targets —
+    /// the compiled mode's whole mark set). The S3 capture walls read
+    /// it to count a binding's compiled capturers.
+    pub compiled_fns: BTreeSet<NodeId>,
 }
 
 pub(super) struct CheckFacts {
@@ -187,6 +204,19 @@ pub(super) struct Checker {
     /// per-SCC intra-cycle types the finish-time table-cycle check
     /// resolves.
     body_checked: BTreeSet<NodeId>,
+    /// Card F6a hardening (compile-diff S3): per compiled fn, the
+    /// table-typed parameters its body stores into — the call-site
+    /// wall (W1) reads it at every dispatch.
+    compiled_stored_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Card F6a hardening (compile-diff S3): the root-stream tracker —
+    /// locals bound to a compiled-marked call's table return, and the
+    /// (base, key) slots a same-frame local row-borrowed off one. The
+    /// store wall reads it under `--compile=compiled` only.
+    call_result_locals: BTreeSet<String>,
+    frame_row_borrows: BTreeMap<(String, String), BTreeSet<String>>,
+    /// Card F6a hardening (compile-diff S3): fn-value aliases of
+    /// compiled-marked fns — their calls dispatch compiled too.
+    compiled_fn_aliases: BTreeSet<String>,
     scc_faces_applied: BTreeSet<NodeId>,
     checking_compiled: Option<NodeId>,
     cycle_call_tys: BTreeMap<NodeId, Vec<Ty>>,

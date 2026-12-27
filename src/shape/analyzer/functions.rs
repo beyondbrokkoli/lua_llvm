@@ -392,6 +392,11 @@ impl Analyzer {
         // keep their sever (measured: the eight corpus sever sites).
         severed.retain(|(_, cap)| !self.sever_relaxable(cap));
         for (d, cap) in &severed {
+            // Card F6a hardening (compile-diff S3): the plain sever
+            // verdict, before any alias-site visibility filter — the
+            // compiled capture wall reads it (the env-drain contract
+            // of a severed capture is per-creation).
+            self.holds.capture_severed_all.insert(cap.clone());
             if let Ok((_, bind)) = self.resolve(cap) {
                 let sites: BTreeSet<usize> = bind
                     .aliases

@@ -1,11 +1,11 @@
 use super::super::constraints::UnknownStore;
 use super::type_helpers::body_has_valued_return;
 use super::{Checker, ReturnCtx};
-use crate::ast::{Expr, NodeId, Stmt};
+use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::ty::Ty;
-use crate::visit::{Visitor, walk_stmts};
-use std::collections::BTreeMap;
+use crate::visit::{Visitor, walk_expr, walk_stmts};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Ruling 4's probe: does this statement subtree create a fn literal?
 struct FnLiteralProbe {
@@ -78,6 +78,54 @@ impl Checker {
         // The compiled ABI's only capture channel is the env face:
         // stamp it (empty for capture-free fns) before the body check.
         self.ensure_compiled_env_face(lat, fn_ptr, name)?;
+        // Card F6a hardening (compile-diff S3): the capture-channel
+        // walls. A severed capture's poison and the compiled env drain
+        // disagree across frames (the drain's contract is
+        // per-creation), and a capture shared by two or more compiled
+        // fns rides one binding through two env mints — each mint
+        // boxes a cell-less binding for itself, and the box's death
+        // law is per-inline-instance. Both refuse with the F7
+        // citation; fn-valued captures stay exempt (the SCC's shared
+        // env is the design). UNGATED on the surface mode: every
+        // compiled fn — recursive fns under `--compile=auto`
+        // included — rides the same holes.
+        let face = self.env_faces.get(&fn_ptr).cloned().unwrap_or_default();
+        for (cap, ty) in &face {
+            if matches!(lat.resolve(ty), Ty::Closure(_)) {
+                continue;
+            }
+            if self.snap.capture_severed.contains(cap) {
+                return Err(Diagnostic::ty(format!(
+                    "a compiled fn captures the severed binding \
+                     '{cap}' — the sever's poison and the compiled \
+                     env drain disagree across frames (F7's \
+                     interprocedural ownership summaries)"
+                )));
+            }
+            if matches!(lat.resolve(ty), Ty::Tbl(_)) && self.call_result_locals.contains(cap) {
+                return Err(Diagnostic::ty(format!(
+                    "a compiled fn captures the call-initialized binding \
+                     '{cap}' — the capture's cell borrows the call's \
+                     return, and the env-drain contract is per-creation \
+                     (F7's interprocedural ownership summaries)"
+                )));
+            }
+            let mut sharers = 0;
+            for (f, caps) in &self.ctx.fn_captures {
+                if caps.contains(cap) && self.ctx.compiled_fns.contains(f) {
+                    sharers += 1;
+                }
+            }
+            if sharers >= 2 {
+                return Err(Diagnostic::ty(format!(
+                    "the capture '{cap}' is shared by {sharers} \
+                     compiled fns — each compiled env mints its own \
+                     box for the binding, and the box's death law is \
+                     per-inline-instance (F7's interprocedural \
+                     ownership summaries)"
+                )));
+            }
+        }
         // Ruling 5: the per-SCC union face (memoized per fn).
         self.apply_scc_union_face(lat, fn_ptr, name)?;
 
@@ -88,7 +136,66 @@ impl Checker {
 
         // The call→fn edge: the lowerer's compiled dispatch reads it.
         self.call_fns.entry(expr.id()).or_default().insert(fn_ptr);
-        Ok(lat.resolve(&def.ret.clone()))
+        // Card F6a hardening (compile-diff S3, W1): the call-site
+        // param-store wall. A table argument bound to a parameter the
+        // callee's body stores rows into must be a locally constructed
+        // table — the trap-3 mint flag covers the callee's STORED rows
+        // only; the rows the store DISPLACES are the caller's, and
+        // their borrower verdicts are per-inline-instance (F7's
+        // interprocedural ownership summaries). A parameter
+        // pass-through is exempt: its mint was already flagged (or
+        // refused) at the call that introduced it.
+        let stored = self
+            .compiled_stored_params
+            .get(&fn_ptr)
+            .cloned()
+            .unwrap_or_default();
+        if !stored.is_empty() {
+            for (i, arg) in args.iter().enumerate() {
+                let Some(p) = def.params.get(i) else {
+                    continue;
+                };
+                if !stored.contains(p) {
+                    continue;
+                }
+                if !matches!(lat.resolve(&arg_tys[i]), Ty::Tbl(_)) {
+                    continue;
+                }
+                if matches!(arg, Expr::TableCtor { .. }) {
+                    continue;
+                }
+                if let Some(cfn) = self.checking_compiled
+                    && let Expr::Identifier { name: aname, .. } = arg
+                    && self
+                        .fn_defs
+                        .get(&cfn)
+                        .is_some_and(|d| d.params.contains(aname))
+                {
+                    continue;
+                }
+                return Err(Diagnostic::ty(format!(
+                    "the compiled fn '{name}' stores into its parameter \
+                     '{p}' — the argument's rows may be borrowed across \
+                     the compiled frame, and the displacement verdicts are \
+                     per-inline-instance (F7's interprocedural ownership \
+                     summaries); pass a locally constructed table"
+                )));
+            }
+        }
+        // Card F6a hardening (compile-diff RC-1b): the call's type is
+        // the body check's OWN verdict. `def` was cloned before the
+        // once-guard body check, whose fn_defs.ret write-back is the
+        // only reader the compiled path trusts (the boundary-seed early
+        // return skips the finish-time resolution) — returning the
+        // stale clone typed every first-dispatch call result with the
+        // fresh Unknown seed, and any expression that read the result
+        // (an index, a field) refused "cannot index ?" or typed loose.
+        let ret = self
+            .fn_defs
+            .get(&fn_ptr)
+            .map(|d| d.ret.clone())
+            .unwrap_or_else(|| def.ret.clone());
+        Ok(lat.resolve(&ret))
     }
 
     /// The once-guard body check: the inline expansion's frame/return
@@ -115,6 +222,36 @@ impl Checker {
                 )));
             }
         }
+
+        // Card F6a hardening (compile-diff S3): the frame-borrow probe.
+        // The compiled body is shared by every call site, and the
+        // displacement / release / park verdicts over its tables'
+        // rows are per-inline-instance solve outputs — for a compiled
+        // body they do not exist. The probe classifies each local
+        // against the frame's caller-owned tables (table-typed
+        // parameters and env-face captures) and their alias chains,
+        // and refuses the mutation shapes whose ownership verdict
+        // would have to cross the frame (F7's interprocedural
+        // ownership summaries). UNGATED on the surface mode: every
+        // compiled fn rides this path — a recursive fn's compiled
+        // dispatch under `--compile=auto` carries the same holes.
+        let mut borrow_probe = FrameBorrowProbe::new(
+            &def.params,
+            arg_tys,
+            &self.env_faces.get(&fn_ptr).cloned().unwrap_or_default(),
+        );
+        for stmt in body {
+            let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
+        }
+        if !borrow_probe.diags.is_empty() {
+            let mut diags = std::mem::take(&mut borrow_probe.diags);
+            return Err(diags.remove(0));
+        }
+        // The fn-level fact the call-site wall (W1) reads at every
+        // dispatch: which table-typed parameters this body stores
+        // rows into.
+        self.compiled_stored_params
+            .insert(fn_ptr, std::mem::take(&mut borrow_probe.stored_params));
 
         let rep = self.ctx.compiled_scc.get(&fn_ptr).copied();
 
@@ -245,9 +382,22 @@ impl Checker {
                 name: cap.as_str().into(),
                 generation: g,
             };
-            let ty = match self.displaced.get(&key) {
+            // Card F6a hardening (compile-diff RC-1): the face types the
+            // CREATION-site capture stamp — the same tier order the
+            // inline capture declaration reads (capture_tys first,
+            // expand_call.rs's declaration tiers) — never the live
+            // call-site resolution alone, which a root rebind, a
+            // shadow, or the body's own sub-walk records can taint
+            // under the bare name. capture_tys already folded the
+            // creation-time displaced verdict in (impl_core's stamp
+            // prefers displaced), so the displaced lookup below stays
+            // the fallback for a capture the stamp never typed.
+            let ty = match self.capture_tys.get(&fn_ptr).and_then(|m| m.get(cap)) {
                 Some(ty) => Ok(ty.clone()),
-                None => self.var_type_at_depth(lat, cap, d),
+                None => match self.displaced.get(&key) {
+                    Some(ty) => Ok(ty.clone()),
+                    None => self.var_type_at_depth(lat, cap, d),
+                },
             }?;
             face.insert(cap.clone(), lat.resolve(&ty));
         }
@@ -434,5 +584,436 @@ impl Checker {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- frame-borrow probe
+
+/// Card F6a hardening (compile-diff S3): how a compiled body's local
+/// relates to the frame's caller-owned tables. Table-typed parameters
+/// and env-face captures ride the caller's frame; the displacement,
+/// release, and park verdicts over their rows are per-inline-instance
+/// solve outputs and do not exist for the shared compiled body (F7's
+/// interprocedural ownership summaries).
+#[derive(Clone, Copy, PartialEq)]
+enum FrameOrigin {
+    Param,
+    Capture,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FrameKind {
+    /// A table whose housing lives in the caller's frame: a table
+    /// parameter, a table-typed env capture, or a local alias chain
+    /// of one.
+    Frame(FrameOrigin),
+    /// A local bound to a row read out of a frame table (`local r =
+    /// t[0]`) — the borrower lives in this frame, the housing does
+    /// not.
+    FrameRow,
+    /// A local bound to a call result — its ownership contract is
+    /// interprocedural.
+    CallResult,
+    Other,
+}
+
+/// The one-pass probe over a compiled body. Collects the refusals
+/// (the first one becomes the compile's diagnostic) and the fn-level
+/// fact the call-site wall reads at every dispatch: the table-typed
+/// parameters the body stores rows into.
+struct FrameBorrowProbe {
+    scopes: Vec<BTreeMap<String, FrameKind>>,
+    /// (base, key-spelling) -> the same-frame locals borrowing the
+    /// slot's row; a later store over the slot displaces a borrowed
+    /// row (W7). A nil rebind of the borrower retires its claims.
+    borrowed: BTreeMap<(String, String), BTreeSet<String>>,
+    /// local -> the frame's canonical root binding the local aliases
+    /// (a param or capture name; seeds map to themselves). The
+    /// stored-param fact records the ROOT's name, so an alias-chain
+    /// store credits the parameter the call site bound.
+    frame_root: BTreeMap<String, String>,
+    /// The table-typed parameters the body stores rows into (W1's
+    /// per-fn fact).
+    stored_params: BTreeSet<String>,
+    cond_depth: usize,
+    diags: Vec<Diagnostic>,
+}
+
+impl FrameBorrowProbe {
+    fn new(params: &[String], arg_tys: &[Ty], face: &BTreeMap<String, Ty>) -> Self {
+        let mut seed = BTreeMap::new();
+        let mut frame_root = BTreeMap::new();
+        for (p, ty) in params.iter().zip(arg_tys.iter()) {
+            if matches!(ty, Ty::Tbl(_)) {
+                seed.insert(p.clone(), FrameKind::Frame(FrameOrigin::Param));
+                frame_root.insert(p.clone(), p.clone());
+            }
+        }
+        for (cap, ty) in face {
+            if matches!(ty, Ty::Tbl(_)) {
+                seed.insert(cap.clone(), FrameKind::Frame(FrameOrigin::Capture));
+                frame_root.insert(cap.clone(), cap.clone());
+            }
+        }
+        Self {
+            scopes: vec![seed],
+            borrowed: BTreeMap::new(),
+            frame_root,
+            stored_params: BTreeSet::new(),
+            cond_depth: 0,
+            diags: Vec::new(),
+        }
+    }
+
+    fn kind_of(&self, name: &str) -> FrameKind {
+        for scope in self.scopes.iter().rev() {
+            if let Some(kind) = scope.get(name) {
+                return *kind;
+            }
+        }
+        FrameKind::Other
+    }
+
+    fn key_spelling(key: &Expr) -> String {
+        match key {
+            Expr::Integer { value, .. } => format!("{value}"),
+            Expr::String { value, .. } => format!("s:{value}"),
+            _ => "?".to_string(),
+        }
+    }
+
+    fn base_name(obj: &Expr) -> Option<String> {
+        match obj {
+            Expr::Identifier { name, .. } => Some(name.clone()),
+            Expr::Index { obj: inner, .. } | Expr::Field { obj: inner, .. } => {
+                Self::base_name(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// A row read out of `obj`'s table: the declared local becomes the
+    /// slot's same-frame borrower (W7's subject), and the local's own
+    /// kind follows the base.
+    fn note_borrow(&mut self, obj: &Expr, kspel: &str, borrower: &str) -> FrameKind {
+        let Some(base) = Self::base_name(obj) else {
+            return FrameKind::Other;
+        };
+        match self.kind_of(&base) {
+            FrameKind::Frame(_) => {
+                self.borrowed
+                    .entry((base, kspel.to_string()))
+                    .or_default()
+                    .insert(borrower.to_string());
+                FrameKind::FrameRow
+            }
+            FrameKind::CallResult => {
+                self.borrowed
+                    .entry((base, kspel.to_string()))
+                    .or_default()
+                    .insert(borrower.to_string());
+                FrameKind::CallResult
+            }
+            other => other,
+        }
+    }
+
+    fn classify_init(&mut self, expr: &Expr, borrower: &str) -> FrameKind {
+        match expr {
+            Expr::Identifier { name, .. } => self.kind_of(name),
+            Expr::Index { obj, key, .. } => {
+                self.note_borrow(obj, &Self::key_spelling(key), borrower)
+            }
+            Expr::Field { obj, name, .. } => self.note_borrow(obj, &format!("s:{name}"), borrower),
+            Expr::Call { .. } => FrameKind::CallResult,
+            _ => FrameKind::Other,
+        }
+    }
+
+    fn retire_borrower(&mut self, name: &str) {
+        self.borrowed.retain(|_, borrowers| {
+            borrowers.remove(name);
+            !borrowers.is_empty()
+        });
+    }
+}
+
+impl Visitor for FrameBorrowProbe {
+    type Break = std::convert::Infallible;
+
+    fn visit_local_decl(
+        &mut self,
+        names: &[String],
+        exprs: &[Expr],
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        for (i, name) in names.iter().enumerate() {
+            let kind = exprs
+                .get(i)
+                .map(|e| self.classify_init(e, name))
+                .unwrap_or(FrameKind::Other);
+            if matches!(kind, FrameKind::Frame(_))
+                && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
+            {
+                let root = self
+                    .frame_root
+                    .get(src)
+                    .cloned()
+                    .unwrap_or_else(|| src.clone());
+                self.frame_root.insert(name.clone(), root);
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(name.clone(), kind);
+            }
+        }
+        for e in exprs {
+            walk_expr(self, e)?;
+        }
+        Ok(())
+    }
+
+    fn visit_assignment(
+        &mut self,
+        name: &str,
+        expr: &Expr,
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        match self.kind_of(name) {
+            FrameKind::Frame(_) => {
+                if matches!(expr, Expr::Nil { .. }) {
+                    self.diags.push(Diagnostic::ty(format!(
+                        "a compiled fn releases '{name}' — the table's \
+                         housing lives in the caller's frame, and the \
+                         cross-frame release needs the interprocedural \
+                         ownership summaries (F7)"
+                    )));
+                    return Ok(());
+                }
+                if self.cond_depth > 0 {
+                    self.diags.push(Diagnostic::ty(format!(
+                        "a compiled fn rebinds the borrowed alias '{name}' \
+                         on a conditional path — its scope-exit ownership \
+                         diverges across the compiled frame (F7's \
+                         interprocedural ownership summaries)"
+                    )));
+                    return Ok(());
+                }
+            }
+            FrameKind::FrameRow if self.cond_depth == 0 => {
+                // The retirement is unconditional ONLY on a
+                // straight-line path: inside a conditional arm the
+                // borrow may survive (the arm may not run), so the
+                // claim stands and a later store still refuses (W7).
+                self.retire_borrower(name);
+            }
+            FrameKind::FrameRow => {}
+            _ => {}
+        }
+        let kind = self.classify_init(expr, name);
+        if matches!(kind, FrameKind::Frame(_))
+            && let Expr::Identifier { name: src, .. } = expr
+        {
+            let root = self
+                .frame_root
+                .get(src)
+                .cloned()
+                .unwrap_or_else(|| src.clone());
+            self.frame_root.insert(name.to_string(), root);
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), kind);
+        }
+        walk_expr(self, expr)
+    }
+
+    fn visit_index_assign(
+        &mut self,
+        obj: &Expr,
+        key: &Expr,
+        value: &Expr,
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        let kspel = Self::key_spelling(key);
+        if let Some(base) = Self::base_name(obj) {
+            match self.kind_of(&base) {
+                FrameKind::Frame(_) => {
+                    // W4: parking a frame table into a slot moves a row
+                    // whose owner stays in the caller's frame (the p5c
+                    // interproc move law's compiled face).
+                    if let Expr::Identifier { name: v, .. } = value
+                        && matches!(self.kind_of(v), FrameKind::Frame(_))
+                    {
+                        self.diags.push(Diagnostic::ty(format!(
+                            "a compiled fn moves '{v}' into a table slot — \
+                             the moved row's owner stays in the caller's \
+                             frame (F7's interprocedural ownership summaries)"
+                        )));
+                        return Ok(());
+                    }
+                    // W2: a fresh row stored into a caller-owned CAPTURE
+                    // (or its alias) displaces the slot's occupant — the
+                    // displaced row's verdict is per-inline-instance.
+                    // The param-origin stores' law is the call-site wall
+                    // (W1), whose mint flag covers locally constructed
+                    // arguments.
+                    if matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
+                        && matches!(value, Expr::TableCtor { .. })
+                    {
+                        self.diags.push(Diagnostic::ty(format!(
+                            "a compiled fn stores a fresh row into the \
+                             captured table '{base}' — the displaced row's \
+                             owner lives in the caller's frame, and the \
+                             displacement verdicts are per-inline-instance \
+                             (F7's interprocedural ownership summaries)"
+                        )));
+                        return Ok(());
+                    }
+                }
+                FrameKind::FrameRow => {
+                    // W2 (row alias): a fresh row stored through a row
+                    // read of a frame table mutates the caller-housed
+                    // row itself.
+                    if matches!(value, Expr::TableCtor { .. }) {
+                        self.diags.push(Diagnostic::ty(format!(
+                            "a compiled fn stores through the borrowed row \
+                             '{base}' — the row's housing lives in the \
+                             caller's frame (F7's interprocedural \
+                             ownership summaries)"
+                        )));
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+            // W7: a same-frame borrow of this slot followed by a store
+            // displaces a row a local of this frame still borrows.
+            if self
+                .borrowed
+                .keys()
+                .any(|(b, k)| *b == base && (*k == kspel || *k == "?" || kspel == "?"))
+            {
+                self.diags.push(Diagnostic::ty(format!(
+                    "a compiled fn overwrites '{base}[{kspel}]' while a \
+                     local of this frame still borrows the row it held — \
+                     the displacement's keep verdict is \
+                     per-inline-instance (F7's interprocedural ownership \
+                     summaries)"
+                )));
+                return Ok(());
+            }
+            if matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Param))
+                && matches!(value, Expr::TableCtor { .. })
+            {
+                let root = self.frame_root.get(&base).cloned().unwrap_or(base);
+                self.stored_params.insert(root);
+            }
+        }
+        walk_expr(self, obj)?;
+        walk_expr(self, key)?;
+        walk_expr(self, value)
+    }
+
+    fn visit_table_ctor(
+        &mut self,
+        entries: &[(CtorKey, Expr)],
+        _line: u32,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        for (k, v) in entries {
+            if let Expr::Identifier { name: vname, .. } = v
+                && matches!(self.kind_of(vname), FrameKind::Frame(_))
+            {
+                self.diags.push(Diagnostic::ty(format!(
+                    "a compiled fn parks '{vname}' into a record field — \
+                     the parked row's owner stays in the caller's frame \
+                     (F7's interprocedural ownership summaries)"
+                )));
+                return Ok(());
+            }
+            if let CtorKey::Expr(ke) = k {
+                walk_expr(self, ke)?;
+            }
+            walk_expr(self, v)?;
+        }
+        Ok(())
+    }
+
+    fn visit_while(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        self.scopes.push(BTreeMap::new());
+        self.cond_depth += 1;
+        let roots = self.frame_root.clone();
+        let r = walk_expr(self, condition).and_then(|_| walk_stmts(self, body));
+        self.cond_depth -= 1;
+        self.frame_root = roots;
+        self.scopes.pop();
+        r
+    }
+
+    fn visit_if(
+        &mut self,
+        condition: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        walk_expr(self, condition)?;
+        // Each arm walks against the PRE-ARM borrow set and root map:
+        // a then-arm borrow must not bleed into the else arm, and an
+        // arm's inner-scope aliases die with the arm. The arms' NEW
+        // borrows union afterwards — the store after the `if` cannot
+        // know which arm ran, so a borrow minted on either path
+        // stands.
+        self.scopes.push(BTreeMap::new());
+        self.cond_depth += 1;
+        let roots = self.frame_root.clone();
+        let borrowed_before = self.borrowed.clone();
+        let r = walk_stmts(self, then_body);
+        self.cond_depth -= 1;
+        let then_borrows = std::mem::replace(&mut self.borrowed, borrowed_before);
+        self.frame_root = roots;
+        self.scopes.pop();
+        r?;
+        self.scopes.push(BTreeMap::new());
+        self.cond_depth += 1;
+        let roots = self.frame_root.clone();
+        let r = walk_stmts(self, else_body);
+        self.cond_depth -= 1;
+        self.frame_root = roots;
+        self.scopes.pop();
+        r?;
+        for (slot, borrowers) in then_borrows {
+            self.borrowed.entry(slot).or_default().extend(borrowers);
+        }
+        Ok(())
+    }
+
+    fn visit_do(&mut self, body: &[Stmt], _loc: Loc, _id: NodeId) -> Result<(), Self::Break> {
+        self.scopes.push(BTreeMap::new());
+        let roots = self.frame_root.clone();
+        let r = walk_stmts(self, body);
+        self.frame_root = roots;
+        self.scopes.pop();
+        r
+    }
+
+    fn visit_function(
+        &mut self,
+        _params: &[String],
+        _body: &[Stmt],
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // Ruling 4 refuses fn literals inside compiled bodies before
+        // this probe runs; the probe never descends into one.
+        Ok(())
     }
 }

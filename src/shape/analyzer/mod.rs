@@ -321,6 +321,11 @@ struct HoldsState {
     nil_severed: BTreeMap<String, BTreeSet<usize>>,
     moved_severed: BTreeMap<String, BTreeSet<usize>>,
     capture_severed: BTreeMap<String, BTreeSet<usize>>,
+    /// Card F6a hardening (compile-diff S3): the severed CAPTURED
+    /// bindings, UNFILTERED by alias-site visibility — the S3
+    /// capture wall reads the plain sever verdict; the rebind law
+    /// keeps its site-filtered view above.
+    capture_severed_all: BTreeSet<String>,
     ref_keys: BTreeMap<NodeId, BindingKey>,
     bind_keys: BTreeMap<(NodeId, String), BindingKey>,
     stmt_binds: BTreeMap<String, BindingKey>,
@@ -679,6 +684,7 @@ pub fn analyze_with_own_plan(
             nil_severed: BTreeMap::new(),
             moved_severed: BTreeMap::new(),
             capture_severed: BTreeMap::new(),
+            capture_severed_all: BTreeSet::new(),
             ref_keys: BTreeMap::new(),
             bind_keys: BTreeMap::new(),
             stmt_binds: BTreeMap::new(),
@@ -884,6 +890,7 @@ pub fn analyze_with_own_plan(
         fn_body_depths: a.fn_body_depths.clone(),
         compiled_calls: marks.compiled_calls.clone(),
         compiled_scc: marks.compiled_scc.clone(),
+        compiled_fns: marks.compiled_fns.clone(),
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;
@@ -902,7 +909,11 @@ pub fn analyze_with_own_plan(
                     "the interleaving broke: the walk moved between the checker's snapshots"
                 );
             }
-            chk.snapshot_pre(&a.walk, &a.holds.moved_severed);
+            chk.snapshot_pre(
+                &a.walk,
+                &a.holds.moved_severed,
+                &a.holds.capture_severed_all,
+            );
             a.holds.stmt_binds.clear();
             a.holds.stmt_refs.clear();
             if let Err(err) = a.walk_stmt(rec, stmt) {
@@ -913,7 +924,11 @@ pub fn analyze_with_own_plan(
                 walk_completed = false;
                 break;
             }
-            chk.snapshot_post(&a.walk, &a.holds.moved_severed);
+            chk.snapshot_post(
+                &a.walk,
+                &a.holds.moved_severed,
+                &a.holds.capture_severed_all,
+            );
             last_post = Some(a.walk.scopes.clone());
             let stmt_binds = a.holds.stmt_binds.clone();
             let stmt_refs = a.holds.stmt_refs.clone();

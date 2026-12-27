@@ -21,12 +21,14 @@ impl Checker {
                 scalars: BTreeMap::new(),
                 fns: BTreeMap::new(),
                 severed: BTreeMap::new(),
+                capture_severed: BTreeSet::new(),
             },
             decl_snap: WalkSnap {
                 binds: BTreeMap::new(),
                 scalars: BTreeMap::new(),
                 fns: BTreeMap::new(),
                 severed: BTreeMap::new(),
+                capture_severed: BTreeSet::new(),
             },
             ctx,
             return_ctxs: vec![ReturnCtx::Boundary],
@@ -54,6 +56,10 @@ impl Checker {
             expansion_break_bases: Vec::new(),
             cond_depth: 0,
             body_checked: BTreeSet::new(),
+            compiled_stored_params: BTreeMap::new(),
+            call_result_locals: BTreeSet::new(),
+            frame_row_borrows: BTreeMap::new(),
+            compiled_fn_aliases: BTreeSet::new(),
             scc_faces_applied: BTreeSet::new(),
             checking_compiled: None,
             cycle_call_tys: BTreeMap::new(),
@@ -104,15 +110,17 @@ impl Checker {
         &mut self,
         walk: &WalkState,
         severed: &BTreeMap<String, BTreeSet<usize>>,
+        capture_severed: &BTreeSet<String>,
     ) {
-        self.snap = snap_of(walk, severed);
+        self.snap = snap_of(walk, severed, capture_severed);
     }
     pub(crate) fn snapshot_post(
         &mut self,
         walk: &WalkState,
         severed: &BTreeMap<String, BTreeSet<usize>>,
+        capture_severed: &BTreeSet<String>,
     ) {
-        self.decl_snap = snap_of(walk, severed);
+        self.decl_snap = snap_of(walk, severed, capture_severed);
     }
 
     pub(super) fn elem_of(&self, lat: &mut UnknownStore, ctor: &Expr) -> Ty {

@@ -1,7 +1,7 @@
 use super::super::constraints::UnknownStore;
 use super::type_helpers::type_name;
 use super::{Checker, ReturnCtx, omni};
-use crate::ast::{Expr, Stmt};
+use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::facts::InstanceId;
 use crate::shape::ty::Ty;
@@ -44,6 +44,9 @@ impl Checker {
                     // from an env capture's table (or from another
                     // such alias) is itself env-borrowed.
                     self.note_env_borrowed_table(lat, name, expr, ty);
+                    // Card F6a hardening (compile-diff S3): the
+                    // compiled-call fresh-table tracker.
+                    self.track_frame_borrow(name, expr, ty);
                 }
                 for name in &names[exprs.len()..] {
                     let inst = self
@@ -137,6 +140,9 @@ impl Checker {
                 // Card F6a round 2 (Ruling 6): the assigned value's
                 // provenance decides the alias verdict.
                 self.note_env_borrowed_table(lat, name, expr, &actual);
+                // Card F6a hardening (compile-diff S3): the
+                // compiled-call fresh-table tracker.
+                self.track_frame_borrow(name, expr, &actual);
                 // Card F4: the Tier-1 assign escape guard is LIFTED —
                 // a closure assigned to an outer local from inside an
                 // arm/loop carries its env through F4's null-phi joins
@@ -186,6 +192,10 @@ impl Checker {
             Stmt::IndexAssign {
                 obj, key, value, ..
             } => {
+                // Card F6a hardening (compile-diff S3): the
+                // compiled-call fresh-table store wall (root-stream
+                // class; mode-gated in the check itself).
+                self.refuse_compiled_call_result_store(obj, key)?;
                 let (elem, _obj_desc) = self.check_index_base(lat, obj)?;
                 let _key_ty = self.check_index_key(lat, key)?;
                 self.check_mint_bounds(obj, key)?;
@@ -349,25 +359,17 @@ impl Checker {
                     // Card F6a (Ruling 6): a compiled fn cannot return
                     // an env-borrowed table — the row's housing is the
                     // callee's env, and the caller would share its
-                    // ownership across the frame boundary.
+                    // ownership across the frame boundary. The
+                    // hardening extends the face to ROW reads: `return
+                    // cap[k]` returns a row whose housing is the env's
+                    // table (measured: the row double-frees at exit in
+                    // the compiled twin).
                     if let Some(cfn) = self.checking_compiled
-                        && let Expr::Identifier { name, .. } = expr
-                        && (self
-                            .ctx
-                            .fn_captures
-                            .get(&cfn)
-                            .is_some_and(|caps| caps.contains(name))
-                            // Card F6a round 2 (Ruling 6): the alias
-                            // law — `local alias = cap_tbl; return
-                            // alias` refuses like the direct return.
-                            || self
-                                .compiled_env_aliases
-                                .get(&cfn)
-                                .is_some_and(|set| set.contains(name)))
+                        && let Some(base) = self.env_borrowed_source(cfn, expr)
                         && matches!(lat.resolve(&actual), Ty::Tbl(_))
                     {
                         return Err(Diagnostic::ty(format!(
-                            "'{name}' is an env-borrowed table — a \
+                            "'{base}' is an env-borrowed table — a \
                              compiled fn cannot return it (the caller \
                              would share the callee's env housing; F6b \
                              lifts this)"
@@ -409,6 +411,180 @@ impl Checker {
         Ok(())
     }
 
+    /// Card F6a hardening (compile-diff S3): the fn-home lookup the
+    /// tracker uses, WITHOUT the omni resolution telemetry — the
+    /// tracker's bookkeeping must not move the census (the F4 law).
+    /// Mirrors resolve_fn_binding's frames / creation-chain / root
+    /// tiers silently.
+    pub(super) fn compiled_fn_home(&self, name: &str) -> Option<NodeId> {
+        let base = self.expansion_frame_bases.last().copied().unwrap_or(0);
+        self.frames[base..]
+            .iter()
+            .rev()
+            .find_map(|f| f.fns.get(name).copied())
+            .flatten()
+            .or_else(|| {
+                self.inline_stack.last().and_then(|cur| {
+                    self.ctx
+                        .fn_def_sites
+                        .get(cur)
+                        .and_then(|chain| chain.get(name).copied())
+                        .flatten()
+                })
+            })
+            .or_else(|| self.root_fns.get(name).copied().flatten())
+    }
+
+    /// Card F6a hardening (compile-diff S3): the root-stream tracker
+    /// for the compiled-call fresh-table return class. A local bound
+    /// to a compiled-marked call's table return rides an ownership
+    /// contract the per-instance solve cannot model across the
+    /// compiled dispatch (no instance exists for it), so a later
+    /// store over a slot that a same-frame local row-borrowed refuses
+    /// (the pd_escape class). The bookkeeping is mode-independent;
+    /// the wall itself fires only under `--compile=compiled`.
+    pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty) {
+        // The claims a binding drops die with the rebind ONLY on a
+        // straight-line path: inside a conditional arm the old value
+        // may survive, so the row-borrow claims (and the alias
+        // verdicts) stand until the join.
+        if self.cond_depth == 0 {
+            self.call_result_locals.remove(name);
+            self.frame_row_borrows.retain(|_, borrowers| {
+                borrowers.remove(name);
+                !borrowers.is_empty()
+            });
+            if !matches!(
+                expr,
+                Expr::Identifier { .. }
+                    | Expr::Call { .. }
+                    | Expr::Index { .. }
+                    | Expr::Field { .. }
+            ) {
+                self.compiled_fn_aliases.remove(name);
+            }
+        }
+        match expr {
+            Expr::Identifier { name: src, .. } => {
+                // A fn-value alias of a compiled-marked fn: the alias's
+                // calls are compiled dispatches too. A non-compiled
+                // rebind clears the alias verdict on the straight-line
+                // path.
+                let compiled = self
+                    .compiled_fn_home(src)
+                    .is_some_and(|ptr| self.ctx.compiled_fns.contains(&ptr))
+                    || self.compiled_fn_aliases.contains(src);
+                if compiled {
+                    self.compiled_fn_aliases.insert(name.to_string());
+                } else if self.cond_depth == 0 {
+                    self.compiled_fn_aliases.remove(name);
+                }
+            }
+            Expr::Call { callee, .. } => {
+                if matches!(ty, Ty::Tbl(_))
+                    && let Expr::Identifier { name: cn, .. } = callee.as_ref()
+                    && (self
+                        .compiled_fn_home(cn)
+                        .is_some_and(|ptr| self.ctx.compiled_fns.contains(&ptr))
+                        || self.compiled_fn_aliases.contains(cn))
+                {
+                    self.call_result_locals.insert(name.to_string());
+                } else if self.cond_depth == 0 {
+                    self.compiled_fn_aliases.remove(name);
+                }
+            }
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => {
+                let kspel = match expr {
+                    Expr::Index { key, .. } => Self::store_key_spelling(key),
+                    Expr::Field { name: fname, .. } => format!("s:{fname}"),
+                    _ => unreachable!("the or-pattern bounds one of these two"),
+                };
+                if matches!(ty, Ty::Tbl(_))
+                    && let Expr::Identifier { name: base, .. } = obj.as_ref()
+                    && self.call_result_locals.contains(base)
+                {
+                    self.frame_row_borrows
+                        .entry((base.clone(), kspel))
+                        .or_default()
+                        .insert(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn store_key_spelling(key: &Expr) -> String {
+        match key {
+            Expr::Integer { value, .. } => format!("{value}"),
+            Expr::String { value, .. } => format!("s:{value}"),
+            _ => "?".to_string(),
+        }
+    }
+
+    /// Card F6a hardening (compile-diff S3): the store-side face of
+    /// the compiled-call fresh-table tracker — UNGATED on the surface
+    /// mode: under `--compile=auto` a compiled-marked (recursive) fn's
+    /// dispatch carries the same hole; the wall reads the tracker's
+    /// compiled-call bindings, which only exist where a compiled
+    /// dispatch produced them.
+    pub(super) fn refuse_compiled_call_result_store(
+        &self,
+        obj: &Expr,
+        key: &Expr,
+    ) -> Result<(), Diagnostic> {
+        if let Expr::Identifier { name: base, .. } = obj
+            && self.call_result_locals.contains(base)
+        {
+            let kspel = Self::store_key_spelling(key);
+            let live = self
+                .frame_row_borrows
+                .keys()
+                .any(|(b, k)| b == base && (*k == kspel || *k == "?" || kspel == "?"));
+            if live {
+                return Err(Diagnostic::ty(format!(
+                    "a compiled call's fresh table '{base}' is stored over \
+                     while a local of this frame still borrows the row it \
+                     held — the displacement's keep verdict is \
+                     per-inline-instance and the compiled dispatch mints \
+                     none (F7's interprocedural ownership summaries)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Card F6a hardening (compile-diff S3): the env-borrowed source
+    /// of a returned expression — the capture (or env-borrowed alias)
+    /// whose housing the returned table/row shares. Direct
+    /// identifiers ride the existing law; the ROW-READ face (`return
+    /// cap[k]`, `return cap.field`) borrows the env's housing too
+    /// (measured: the row double-frees at exit in the compiled twin).
+    fn env_borrowed_source(&self, cfn: NodeId, expr: &Expr) -> Option<String> {
+        let is_borrowed = |n: &str| {
+            self.ctx
+                .fn_captures
+                .get(&cfn)
+                .is_some_and(|caps| caps.contains(n))
+                || self
+                    .compiled_env_aliases
+                    .get(&cfn)
+                    .is_some_and(|set| set.contains(n))
+        };
+        match expr {
+            Expr::Identifier { name, .. } => is_borrowed(name).then(|| name.clone()),
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => {
+                if let Expr::Identifier { name: base, .. } = obj.as_ref()
+                    && is_borrowed(base)
+                {
+                    Some(base.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Card F6a round 2 (Ruling 6): record or clear the env-borrowed
     /// table verdict for one body local of the compiled fn being
     /// checked. A local whose value IS an env capture's table —
@@ -419,7 +595,10 @@ impl Checker {
     /// initializer (a fresh ctor, a call result, nil) REPLACES the
     /// verdict — the binding no longer rides the env. The tracking is
     /// name-scoped per fn (the direct-alias law this card charters;
-    /// scope-shadowed redeclarations of one name stay beyond it).
+    /// scope-shadowed redeclarations of one name stay beyond it). The
+    /// hardening adds the ROW-READ face: `local alias = cap[k]` binds
+    /// a row of the env's housing — returning it shares the env's
+    /// ownership exactly like the table itself.
     fn note_env_borrowed_table(&mut self, lat: &UnknownStore, name: &str, expr: &Expr, ty: &Ty) {
         let Some(cfn) = self.checking_compiled else {
             return;
@@ -431,23 +610,26 @@ impl Checker {
                 .remove(name);
             return;
         }
-        let Expr::Identifier { name: src, .. } = expr else {
-            self.compiled_env_aliases
-                .entry(cfn)
-                .or_default()
-                .remove(name);
-            return;
+        let src: Option<&str> = match expr {
+            Expr::Identifier { name, .. } => Some(name.as_str()),
+            // the ROW-READ face: `local alias = cap[k]` binds a row of
+            // the env's housing — env-borrowed like the table itself.
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => match obj.as_ref() {
+                Expr::Identifier { name, .. } => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
         };
-        let src = src.as_str();
-        let borrowed = self
-            .ctx
-            .fn_captures
-            .get(&cfn)
-            .is_some_and(|caps| caps.contains(src))
-            || self
-                .compiled_env_aliases
+        let borrowed = src.is_some_and(|src| {
+            self.ctx
+                .fn_captures
                 .get(&cfn)
-                .is_some_and(|set| set.contains(src));
+                .is_some_and(|caps| caps.contains(src))
+                || self
+                    .compiled_env_aliases
+                    .get(&cfn)
+                    .is_some_and(|set| set.contains(src))
+        });
         if borrowed {
             self.compiled_env_aliases
                 .entry(cfn)

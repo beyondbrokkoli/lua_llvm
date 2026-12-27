@@ -1337,7 +1337,32 @@ impl<'a> IrLowerer<'a> {
         for k in keeps {
             match k {
                 Keep::Name(n) => {
-                    let local = self.read_var(n)?;
+                    let local = match self.read_var(n) {
+                        Ok(local) => local,
+                        Err(e) => {
+                            // Card F6a hardening (compile-diff RC-2): a
+                            // keep whose borrower is not in this scope
+                            // stack names a CALLER binding when a
+                            // compiled body lowers — the inline splice
+                            // resolves it against the live caller
+                            // scopes, but the isolated compiled body
+                            // cannot (one body, many callers). The
+                            // cross-frame keep is the interprocedural
+                            // ownership question; refuse it by name
+                            // instead of the resolver's bare Undeclared.
+                            if self.current_compiled_fn.is_some() {
+                                return Err(LowerError(Diagnostic::lifetime(format!(
+                                    "a compiled fn's keep names '{}' outside its \
+                                     frame — the row's borrower lives in the \
+                                     caller's scopes, and the cross-frame keep \
+                                     needs the interprocedural ownership \
+                                     summaries (F7)",
+                                    n
+                                ))));
+                            }
+                            return Err(e);
+                        }
+                    };
                     let reg = ptr_of(local.reg).expect(
                         "a borrower planned as a keep holds a non-pointer \
                          register — the analyzer plans keeps only over \
