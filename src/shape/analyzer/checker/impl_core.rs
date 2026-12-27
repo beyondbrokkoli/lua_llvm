@@ -53,6 +53,11 @@ impl Checker {
             instance_stack: Vec::new(),
             expansion_break_bases: Vec::new(),
             cond_depth: 0,
+            body_checked: BTreeSet::new(),
+            scc_faces_applied: BTreeSet::new(),
+            checking_compiled: None,
+            cycle_call_tys: BTreeMap::new(),
+            compiled_env_aliases: BTreeMap::new(),
             cond_floors: Vec::new(),
             fn_base_frames: Vec::new(),
             ffi_verbs: BTreeMap::new(),
@@ -377,6 +382,9 @@ impl Checker {
         self.replay_closure_elem_deferrals(lat);
         self.resolve_recorded_facts(lat);
         self.replay_len_deferrals(lat);
+        // Card F6a (Ruling 5): table-carrying mutual-recursion cycles
+        // refuse once every return lattice node has resolved.
+        self.refuse_table_cycles(lat);
     }
 
     pub(crate) fn into_facts(mut self) -> CheckFacts {

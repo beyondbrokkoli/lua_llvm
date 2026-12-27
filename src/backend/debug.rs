@@ -16,9 +16,11 @@ pub(super) fn llvm_bytes(bytes: &[u8]) -> String {
     out
 }
 
-const DI_FILE: usize = 3;
-const DI_CU: usize = 4;
-const DI_SP: usize = 5;
+pub(super) const DI_FILE: usize = 3;
+pub(super) const DI_CU: usize = 4;
+/// The root `@alm_exec` subprogram's node — its metadata stays pinned
+/// byte-for-byte; compiled fns mint their own subprograms below it.
+pub(super) const DI_SP: usize = 5;
 const DI_FN_TY: usize = 6;
 const DI_PTR_TY: usize = 7;
 const DI_I64_TY: usize = 8;
@@ -31,8 +33,19 @@ const DI_VAR_BASE: usize = 15;
 pub(super) struct DebugMeta {
     defs: String,
     next: usize,
-    locs: HashMap<(u32, u32), usize>,
-    vars: HashMap<String, usize>,
+    /// Card F6a (audit fix 1): location nodes keyed PER SUBPROGRAM —
+    /// `(sp, line, col)`. A compiled fn whose body hits the same
+    /// source line/column as the root (e.g. a bind flush's `(1, 1)`
+    /// fallback) must mint its own `!DILocation` scoped to its own
+    /// `DISubprogram`, never reuse the root's `!5`-scoped node. The
+    /// root's entries key on `DI_SP`, so the minting order (and every
+    /// node id the sealed locks name) is unchanged.
+    locs: HashMap<(usize, u32, u32), usize>,
+    /// Card F6a: local-variable nodes keyed per subprogram scope —
+    /// two fns declaring a same-named binding mint distinct nodes.
+    /// The root's entries key on `DI_SP`, so the minting order (and
+    /// every node id the sealed locks name) is unchanged.
+    vars: HashMap<(usize, String), usize>,
 }
 
 impl DebugMeta {
@@ -84,22 +97,48 @@ impl DebugMeta {
     }
 
     pub(super) fn loc_node(&mut self, loc: SourceLoc) -> usize {
-        let key = (loc.line, loc.col);
+        self.loc_node_in(DI_SP, loc)
+    }
+
+    /// Card F6a: a location scoped to the given subprogram — the root
+    /// path (`loc_node`) pins `DI_SP` byte-for-byte; compiled fn
+    /// bodies scope their locations to their own DISubprogram.
+    pub(super) fn loc_node_in(&mut self, sp: usize, loc: SourceLoc) -> usize {
+        let key = (sp, loc.line, loc.col);
         if let Some(&id) = self.locs.get(&key) {
             return id;
         }
         let id = self.next;
         self.next += 1;
         self.defs.push_str(&format!(
-            "!{id} = distinct !DILocation(line: {}, column: {}, scope: !{DI_SP})\n",
+            "!{id} = distinct !DILocation(line: {}, column: {}, scope: !{sp})\n",
             loc.line, loc.col
         ));
         self.locs.insert(key, id);
         id
     }
 
-    fn var_node(&mut self, bind: &DbgBind) -> usize {
-        if let Some(&id) = self.vars.get(&bind.name) {
+    /// Card F6a: a distinct DISubprogram for one compiled fn. The
+    /// name/linkage carry the fn's symbol; the type rides the shared
+    /// `ptr, ptr` subroutine type (env-first, one return).
+    pub(super) fn fn_subprogram(&mut self, symbol: &str) -> usize {
+        let id = self.next;
+        self.next += 1;
+        self.defs.push_str(&format!(
+            "!{id} = distinct !DISubprogram(name: \"{symbol}\", linkageName: \"{symbol}\", \
+             scope: !{DI_FILE}, file: !{DI_FILE}, line: 1, type: !{DI_FN_TY}, scopeLine: 1, \
+             spFlags: DISPFlagDefinition, unit: !{DI_CU})\n",
+            symbol = llvm_bytes(symbol.as_bytes())
+        ));
+        id
+    }
+
+    /// Card F6a: a local-variable node scoped to the given subprogram —
+    /// the root's binds pass `DI_SP` (the sealed node numbering), a
+    /// compiled fn its own DISubprogram.
+    fn var_node_in(&mut self, sp: usize, bind: &DbgBind) -> usize {
+        let key = (sp, bind.name.clone());
+        if let Some(&id) = self.vars.get(&key) {
             return id;
         }
         let id = self.next;
@@ -117,11 +156,11 @@ impl DebugMeta {
             .unwrap_or_default();
         let line = bind.loc.map(|l| l.line).unwrap_or(0);
         self.defs.push_str(&format!(
-            "!{id} = !DILocalVariable(name: \"{}\", {arg}scope: !{DI_SP}, file: !{DI_FILE}, \
+            "!{id} = !DILocalVariable(name: \"{}\", {arg}scope: !{sp}, file: !{DI_FILE}, \
              line: {line}, type: !{ty})\n",
             llvm_bytes(bind.name.as_bytes())
         ));
-        self.vars.insert(bind.name.clone(), id);
+        self.vars.insert(key, id);
         id
     }
 
@@ -165,12 +204,24 @@ pub(super) fn flush_binds(
     dbg: &mut Option<DebugMeta>,
     binds: &mut Vec<&DbgBind>,
 ) {
+    flush_binds_in(code, decls, dbg, binds, DI_SP);
+}
+
+/// Card F6a: the bind flush scoped to a subprogram — compiled fn
+/// bodies scope their variables and locations to their own node.
+pub(super) fn flush_binds_in(
+    code: &mut String,
+    decls: &mut Used,
+    dbg: &mut Option<DebugMeta>,
+    binds: &mut Vec<&DbgBind>,
+    sp: usize,
+) {
     for bind in binds.drain(..) {
         let Some(d) = dbg else { continue };
         decls.need(SymId::DbgValue);
-        let var = d.var_node(bind);
+        let var = d.var_node_in(sp, bind);
         let loc = bind.loc.unwrap_or(SourceLoc { line: 1, col: 1 });
-        let dbg_loc = d.loc_node(loc);
+        let dbg_loc = d.loc_node_in(sp, loc);
         code.push_str(&format!(
             "  call void @llvm.dbg.value(metadata {} %v{}, metadata !{}, \
              metadata !DIExpression()), !dbg !{}\n",

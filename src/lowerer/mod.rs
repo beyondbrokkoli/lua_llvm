@@ -7,8 +7,9 @@ use crate::abi::LenPolicy;
 use crate::ast::{BinOp, CtorKey, Expr, NodeId, Stmt, UnOp};
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AnyReg, BasicBlock, BlockId, Bool, DbgBind, Instr, Instruction, Int, IrProgram, NewFlags, Ptr,
-    Reg, RegId, RegKind, SourceLoc, TableKey, Terminator, TypedReg, repr_of,
+    AnyReg, BasicBlock, BlockId, Bool, CompiledFn, CompiledParam, DbgBind, Instr, Instruction, Int,
+    IrProgram, NewFlags, Ptr, Reg, RegId, RegKind, SourceLoc, TableKey, Terminator, TypedReg,
+    repr_of,
 };
 use crate::shape::BindingKey;
 use crate::shape::own::{AllocId, ArmTag, PointKey};
@@ -254,6 +255,20 @@ pub struct IrLowerer<'a> {
     /// exit-free families `emit_scope_frees` just emitted; a pop whose
     /// closure emitted none takes an empty set and fires all.
     exit_cover_stash: BTreeSet<String>,
+    /// Card F6a round 2 (the fresh-table return consumed without
+    /// returning): per straight-line block, the table-header registers
+    /// already freed in it. The solve plans a row's free in
+    /// independent families (the return edge's keep lane, the do-exit
+    /// sweep, the statement temps), and two families can plan the SAME
+    /// row at two points of one block — the recursive caller that
+    /// receives a compiled call's fresh table, reads it, and returns
+    /// something else frees once at the return edge and again at the
+    /// arm exit. Registers are never reused in this IR, so a register
+    /// freed earlier in the SAME block is dead on every path through
+    /// it: the later emission is a fatal double free, and skipping it
+    /// is exact. Cross-block duplicates stay with the families (each
+    /// block is its own path).
+    block_freed: BTreeMap<BlockId, BTreeSet<RegId>>,
     /// O3b: the derived keeps' pending deaths — each `KeepShape::Name`
     /// keep spares a detached row whose only remaining free is its
     /// borrower's own death; the legacy exit planning is frozen before
@@ -328,6 +343,11 @@ pub struct IrLowerer<'a> {
     /// Values: (joined env register, the env face key the box rides).
     joined_boxes: BTreeMap<RegId, (Reg<Ptr>, Option<String>)>,
     cur_stmt: Option<NodeId>,
+    /// Card F6a (audit fix 4): the compiled fn whose body is currently
+    /// lowering — `(fn node, the frame's \`ptr %env\` register)`. Same-SCC
+    /// calls inside the body forward this register; \`None\` in the root
+    /// stream.
+    current_compiled_fn: Option<(NodeId, Reg<Ptr>)>,
 }
 
 struct EnvMemo {
@@ -367,6 +387,7 @@ struct DrainPlan {
 }
 
 mod collectors;
+mod impl_compiled;
 mod impl_core;
 mod impl_env;
 mod impl_expr;

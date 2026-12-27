@@ -88,6 +88,20 @@ pub fn analyze_stage(
     walk_pins: bool,
     standalone: bool,
 ) -> Result<Analyzed, (Stage, Vec<Diagnostic>)> {
+    let plan = crate::surface::CompilePlan::of_surface(surface);
+    analyze_stage_with_plan(src, surface, module_root, walk_pins, standalone, &plan)
+}
+
+/// Card F6a Stage 2: the plan-bearing analyze — `CompilePlan.overrides`
+/// reaches the marking pass.
+pub fn analyze_stage_with_plan(
+    src: &SourceFile,
+    surface: &Surface,
+    module_root: Option<&Path>,
+    walk_pins: bool,
+    standalone: bool,
+    plan: &crate::surface::CompilePlan,
+) -> Result<Analyzed, (Stage, Vec<Diagnostic>)> {
     crate::alm_dbgln!("[surface] {surface:?}");
     let mut mint = Mint::new();
     let front = front_with_mint(src, surface, &mut mint);
@@ -97,7 +111,7 @@ pub fn analyze_stage(
     let ast = require::expand(front.ast, surface, module_root, &mut mint)
         .map_err(|d| (Stage::Modules, d))?;
     let ctx = analysis::build_context_with_origins(&ast, mint.into_origins());
-    let (facts, own_facts) = shape::analyze_with_own(&ctx, walk_pins, surface);
+    let (facts, own_facts) = shape::analyze_with_own_plan(&ctx, walk_pins, surface, plan);
     if !facts.diagnostics.is_empty() {
         return Err((Stage::Analyze, facts.diagnostics));
     }

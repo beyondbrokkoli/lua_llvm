@@ -11,6 +11,7 @@ use crate::surface::DivMode;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) use type_helpers::type_name;
 
+mod compiled_calls;
 mod expand_call;
 mod impl_closure_faces;
 mod impl_core;
@@ -111,6 +112,10 @@ pub(super) struct CheckCtx {
     pub fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     pub fn_body_depths: BTreeMap<NodeId, usize>,
+    /// Card F6a Stage 2: the compiled marks, computed by the
+    /// pre-expansion marking pass (never by a source annotation).
+    pub compiled_calls: BTreeSet<NodeId>,
+    pub compiled_scc: BTreeMap<NodeId, NodeId>,
 }
 
 pub(super) struct CheckFacts {
@@ -175,6 +180,24 @@ pub(super) struct Checker {
     expansion_envs: Vec<Option<BTreeMap<String, Ty>>>,
     env_overrides: Vec<BTreeMap<String, Ty>>,
     cond_depth: usize,
+    /// Card F6a Stage 2: the compiled-call route — the once-guard so a
+    /// compiled fn's body type-checks exactly once (zero instances),
+    /// the SCC union-face stamp memo, the fn whose body is being
+    /// compiled-checked (the Ruling-6 return guard reads it), and the
+    /// per-SCC intra-cycle types the finish-time table-cycle check
+    /// resolves.
+    body_checked: BTreeSet<NodeId>,
+    scc_faces_applied: BTreeSet<NodeId>,
+    checking_compiled: Option<NodeId>,
+    cycle_call_tys: BTreeMap<NodeId, Vec<Ty>>,
+    /// Card F6a round 2 (Ruling 6): per compiled fn, the body locals
+    /// whose value IS an env-borrowed table — an env capture's table,
+    /// directly or through a chain of such locals. `return alias`
+    /// must refuse exactly like `return cap_tbl`: the alias shares
+    /// the callee's env housing across the frame boundary. Keyed by
+    /// the fn node; the verdict is name-scoped (a redeclaration or a
+    /// fresh assignment replaces it).
+    compiled_env_aliases: BTreeMap<NodeId, BTreeSet<String>>,
     /// Card F1: the frame index each open conditional arm/loop began
     /// at (pushed at `begin_scope`, popped at `end_scope`) — the
     /// Tier-1 escape guards read the innermost floor to refuse

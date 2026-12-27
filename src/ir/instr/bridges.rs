@@ -442,3 +442,19 @@ pub fn print(operands: Vec<(RegId, Ty)>, float_mode: u8) -> Instruction {
         float_mode,
     })
 }
+
+/// Card F6a: the direct call into a compiled fn — `env` is the callee's
+/// parameter 0, `args` the monomorphic typed parameters.
+pub fn call_direct(
+    target: AnyReg,
+    symbol: String,
+    env: Reg<Ptr>,
+    args: Vec<AnyReg>,
+) -> Instruction {
+    Instruction(Instr::CallDirect {
+        target,
+        symbol,
+        env,
+        args,
+    })
+}

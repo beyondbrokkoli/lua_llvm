@@ -47,6 +47,7 @@ impl<'a> IrLowerer<'a> {
             scope_shadowed: vec![BTreeMap::new()],
             move_srcs: BTreeMap::new(),
             exit_cover_stash: BTreeSet::new(),
+            block_freed: BTreeMap::new(),
             keep_deaths: BTreeMap::new(),
             detached_cell_frees: BTreeMap::new(),
             pending_return_deaths: Vec::new(),
@@ -56,6 +57,7 @@ impl<'a> IrLowerer<'a> {
             returned_carrier_folds: Vec::new(),
             joined_boxes: BTreeMap::new(),
             cur_stmt: None,
+            current_compiled_fn: None,
         }
     }
 
@@ -1132,6 +1134,17 @@ impl<'a> IrLowerer<'a> {
         block.instrs.push(instr);
     }
 
+    /// Card F6a round 2: claim one table-header free for the CURRENT
+    /// block. Returns false when the register already freed in this
+    /// block — the caller skips its emission (a second free of a
+    /// register is a fatal double free; see the `block_freed` field).
+    pub(super) fn claim_block_free(&mut self, reg: RegId) -> bool {
+        self.block_freed
+            .entry(self.current_block)
+            .or_default()
+            .insert(reg)
+    }
+
     pub(super) fn terminate(&mut self, term: Terminator) {
         let block = &mut self.blocks[self.current_block];
         block.term_loc = self.cur_loc;
@@ -1725,6 +1738,9 @@ impl<'a> IrLowerer<'a> {
         };
         if let Some(death) = death {
             let row = self.resolve_death_reg_at_exit(&key, &death);
+            if !self.claim_block_free(row.id) {
+                return;
+            }
             self.emit(bridges::table_free_detached(row));
         }
     }
@@ -1855,8 +1871,10 @@ impl<'a> IrLowerer<'a> {
                 // detached free (the runtime skips a row whose housing
                 // never released it — the shared-housing soundness).
                 if orphaned {
-                    self.emit(bridges::table_free(Reg::new(reg)));
-                } else {
+                    if self.claim_block_free(reg) {
+                        self.emit(bridges::table_free(Reg::new(reg)));
+                    }
+                } else if self.claim_block_free(reg) {
                     self.emit(bridges::table_free_detached(Reg::new(reg)));
                 }
             }
@@ -1905,6 +1923,9 @@ impl<'a> IrLowerer<'a> {
     fn emit_keep_death(&mut self, key: &(usize, String, u64)) {
         if let Some(death) = self.keep_deaths.remove(key) {
             let row = self.resolve_death_reg_at_exit(key, &death);
+            if !self.claim_block_free(row.id) {
+                return;
+            }
             self.emit(bridges::table_free_detached(row));
         }
     }
@@ -1982,8 +2003,10 @@ impl<'a> IrLowerer<'a> {
         });
         self.current_block = free_block;
         if keep_regs.is_empty() {
-            self.emit(bridges::table_free(table));
-        } else {
+            if self.claim_block_free(table.id) {
+                self.emit(bridges::table_free(table));
+            }
+        } else if self.claim_block_free(table.id) {
             self.emit(bridges::table_free_except(table, keep_regs));
         }
         self.terminate(Terminator::Jump(cont));
@@ -2212,10 +2235,13 @@ impl<'a> IrLowerer<'a> {
             if keeps.iter().any(|k| k.id == table.id) || !seen.insert(table.id) {
                 continue;
             }
+            if !self.claim_block_free(table.id) {
+                continue;
+            }
             self.emit(bridges::table_free_detached_keep(table, keeps));
         }
         for table in releases {
-            if seen.insert(table.id) {
+            if seen.insert(table.id) && self.claim_block_free(table.id) {
                 self.emit(bridges::table_free_detached(table));
             }
         }
@@ -2223,10 +2249,16 @@ impl<'a> IrLowerer<'a> {
             if keeps.iter().any(|k| k.id == table.id) || !seen.insert(table.id) {
                 continue;
             }
+            if !self.claim_block_free(table.id) {
+                continue;
+            }
             self.emit(bridges::table_free_except(table, keeps));
         }
         for reg in plain.into_iter().rev() {
             if !seen.insert(reg.id) {
+                continue;
+            }
+            if !self.claim_block_free(reg.id) {
                 continue;
             }
             self.emit(bridges::table_free(reg));

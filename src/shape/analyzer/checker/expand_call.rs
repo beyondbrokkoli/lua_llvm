@@ -20,11 +20,19 @@ impl Checker {
         call_through: bool,
         args: &[Expr],
     ) -> Result<Ty, Diagnostic> {
-        if self.inline_stack.contains(&fn_ptr) {
+        // Card F6a Stage 2: the compiled-call route dispatches first —
+        // the zero-instance path carries its own recursion contract
+        // (the once-guard body check), and every inline path keeps the
+        // W5 wall verbatim.
+        let is_compiled_call = self.ctx.compiled_calls.contains(&expr.id());
+        if self.inline_stack.contains(&fn_ptr) && !is_compiled_call {
             return Err(Diagnostic::ty(format!(
                 "'{name}' is recursive — inline closures expand at \
                  their call sites, so a call chain may not reach back into itself"
             )));
+        }
+        if is_compiled_call {
+            return self.expand_compiled_call(lat, expr, name, fn_ptr, args);
         }
         // Card F4 (W4): the call-through-capture resolution's escape —
         // a capture that no longer resolves in the frames (its
@@ -259,7 +267,7 @@ impl Checker {
     }
 }
 
-fn enforce_monomorphic(
+pub(super) fn enforce_monomorphic(
     lat: &mut UnknownStore,
     name: &str,
     fixed: &[Ty],

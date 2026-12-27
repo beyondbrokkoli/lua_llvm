@@ -510,6 +510,12 @@ impl Analyzer {
                     let g = self.lattice.row_ghost_next;
                     self.lattice.row_ghost_next += 1;
                     self.lattice.row_ghosts.insert(node, g);
+                    // Card F6a (trap 3): the ghost → minting ctor SITE
+                    // reverse index (the compiled-call gate's recovery
+                    // of a caller-held argument's mint).
+                    if let Some(&site) = self.lattice.sites.get(&node) {
+                        self.lattice.row_ghost_origins.insert(g, site);
+                    }
                     g
                 }
             };
@@ -1092,12 +1098,72 @@ impl Analyzer {
                             ret_pinned = true;
                         }
                     }
-                    let (_, sites, arg_lineage) = self.infer_expr(rec, a)?;
+                    let (arg_ty, sites, arg_lineage) = self.infer_expr(rec, a)?;
                     self.note_nil_escape(sites.iter().copied());
                     if let Some(p) = params.get(i)
                         && let Some(stored) = &stored_params
                         && stored.contains(p)
                     {
+                        // Card F6a (trap 3): a COMPILED callee storing
+                        // through its parameter flags the argument's
+                        // mint sites for `contains_tables` — the
+                        // runtime's child-lane reclaim takes the
+                        // callee-stored rows down with the housing,
+                        // since no caller-side register names them. A
+                        // stored table arg whose sites cannot be
+                        // flagged refuses cleanly.
+                        if self.compiled_fns.contains(&fn_ptr)
+                            && matches!(arg_ty, Tbl(_))
+                            && self.fn_walk.is_empty()
+                        {
+                            // The aliases may name ghosts or the boundary
+                            // root (the walk's row identity for the
+                            // binding) — `proj_node` translates them to
+                            // the ctor sites, exactly the walk's own
+                            // store-target resolution.
+                            let mut flagged: BTreeSet<usize> = sites
+                                .iter()
+                                .copied()
+                                .filter_map(|s| self.proj_node(s))
+                                .collect();
+                            // A DIRECT ctor argument IS the mint —
+                            // flag its own site unconditionally.
+                            if let Expr::TableCtor { .. } = a
+                                && let Some(&site) = self.lattice.sites.get(&a.id())
+                            {
+                                flagged.insert(site);
+                            }
+                            // The binding's own identity may have
+                            // degraded to the row ghost (call-arg
+                            // demotion) — the reverse index recovers
+                            // the minting ctor site.
+                            for s in sites.iter() {
+                                if is_ghost(s)
+                                    && let Some(&site) = self.lattice.row_ghost_origins.get(s)
+                                {
+                                    flagged.insert(site);
+                                }
+                            }
+                            flagged.extend(
+                                arg_lineage
+                                    .keys()
+                                    .copied()
+                                    .filter_map(|s| self.proj_node(s)),
+                            );
+                            if flagged.is_empty() {
+                                self.ledger.diagnostics.push(Diagnostic::ty(format!(
+                                    "the compiled fn '{name}' stores into \
+                                     the table argument '{p}' — its mint site \
+                                     cannot be flagged for the child-row \
+                                     reclamation (pass a locally \
+                                     constructed table)"
+                                )));
+                            } else {
+                                for s in flagged {
+                                    self.own.contains_tables_forced.insert(s);
+                                }
+                            }
+                        }
                         self.fn_param_sites.extend(
                             sites
                                 .iter()

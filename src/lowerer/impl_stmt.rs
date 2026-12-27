@@ -1825,7 +1825,9 @@ impl<'a> IrLowerer<'a> {
                             {
                                 continue;
                             }
-                            self.emit(bridges::table_free_detached(table));
+                            if self.claim_block_free(table.id) {
+                                self.emit(bridges::table_free_detached(table));
+                            }
                             continue;
                         }
                         let facts_keeps = self.resolve_keeps(&f.keeps)?;
@@ -1852,6 +1854,9 @@ impl<'a> IrLowerer<'a> {
                             keeps.dedup_by_key(|k| k.id);
                         }
                         if keeps.iter().any(|k| k.id == table.id) {
+                            continue;
+                        }
+                        if !self.claim_block_free(table.id) {
                             continue;
                         }
                         if keeps.is_empty() {

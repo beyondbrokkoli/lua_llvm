@@ -11,13 +11,23 @@ impl SeamPlan {
 }
 
 pub(super) fn plan_seams(program: &IrProgram) -> SeamPlan {
+    // Card F6a: the compiled bodies' blocks share the root numbering
+    // (global dense ids, root first, then each fn in mark order), so
+    // one flat table indexed by block id serves both. With no marked
+    // fns the iteration and the probe numbering are exactly the
+    // sealed ones.
     let mut numbers: Vec<Vec<Option<usize>>> = program
         .blocks
         .iter()
+        .chain(program.fns.iter().flat_map(|f| f.blocks.iter()))
         .map(|b| vec![None; b.instrs.len()])
         .collect();
     let mut probe = 0usize;
-    for block in &program.blocks {
+    for block in program
+        .blocks
+        .iter()
+        .chain(program.fns.iter().flat_map(|f| f.blocks.iter()))
+    {
         for (ii, instr) in block.instrs.iter().enumerate() {
             match instr.view() {
                 Instr::TableSetFast { .. } => {

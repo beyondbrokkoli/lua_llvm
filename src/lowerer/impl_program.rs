@@ -1,4 +1,42 @@
+use super::impl_compiled::CompiledBody;
 use super::*;
+
+/// Card F6a: split the shared block stream into the root body's blocks
+/// and each compiled fn's range. The lowering keeps ids globally dense
+/// (root first, then each fn in mark order, ranges contiguous), so the
+/// split drains front-to-back and the root part keeps `id == index`.
+/// With no marked fns the whole stream is the root body —
+/// byte-identical to the sealed one.
+fn partition_compiled(
+    all_blocks: Vec<BasicBlock>,
+    bodies: Vec<CompiledBody>,
+) -> (Vec<BasicBlock>, Vec<CompiledFn>) {
+    if bodies.is_empty() {
+        return (all_blocks, Vec::new());
+    }
+    let mut bounds: Vec<usize> = bodies.iter().map(|b| b.start).collect();
+    bounds.push(all_blocks.len());
+    let mut remaining = all_blocks;
+    let root: Vec<BasicBlock> = remaining.drain(..bounds[0]).collect();
+    let mut fns = Vec::with_capacity(bodies.len());
+    for (i, body) in bodies.iter().enumerate() {
+        let len = bounds[i + 1] - bounds[i];
+        let fn_blocks: Vec<BasicBlock> = remaining.drain(..len).collect();
+        fns.push(CompiledFn {
+            fn_node: body.fn_node,
+            symbol: body.symbol.clone(),
+            env_reg: body.env_reg,
+            params: body.params.clone(),
+            ret: body.ret.clone(),
+            blocks: fn_blocks,
+        });
+    }
+    debug_assert!(
+        remaining.is_empty(),
+        "the block stream partitioned exactly — root plus fn ranges"
+    );
+    (root, fns)
+}
 
 impl<'a> IrLowerer<'a> {
     pub fn lower_program(&mut self, stmts: &[Stmt]) -> IrProgram {
@@ -44,8 +82,62 @@ impl<'a> IrLowerer<'a> {
         if let Err(e) = self.finalize_return_ctx() {
             self.diagnostics.push(e.0);
         }
+        // Card F6a: the compiled bodies lower after the root stream —
+        // block ids stay globally dense (the partition below relies on
+        // it), and each fn's lowering result carries its start index.
+        // The marks set is empty until the Stage-2 gate opens, so the
+        // loop, the partition, and the program's `fns` field are all
+        // inert on every compile that marks no fns.
+        let marks: Vec<NodeId> = self.shape.compiled_fns.iter().copied().collect();
+        let mut bodies: Vec<CompiledBody> = Vec::new();
+        // Audit fix 3: every compiled body lowers against FRESH
+        // function-scoped state (scopes, envs, cells, deaths, drains) —
+        // an `@alm_exec` register or env is unreachable from inside a
+        // compiled fn. The root's snapshot restores after the loop.
+        // Round 2 (audit fix 1): the root snapshot alone is not enough
+        // — with `marks.len() >= 2` fn_1's leftovers (handles,
+        // binding_cells, move_srcs, keep_deaths, env_regs,
+        // cell_contents, …) were still installed when fn_2 lowered.
+        // Every iteration therefore re-isolates: the previous fn's
+        // state is dropped on the floor and a guaranteed-fresh set is
+        // installed for this body.
+        let root_iso = self.isolate_fn_state();
+        for fn_node in marks {
+            let _ = self.isolate_fn_state();
+            // Card F6a Stage 2: a marked fn with NO fixed signature
+            // never had a reachable call — a self-recursive-only fn
+            // (its only call sites live in its own never-expanding
+            // body) fixes no signature, and skipping the body cannot
+            // strand a CallDirect symbol: every dispatch site for it
+            // sits inside that same skipped body.
+            if self
+                .shape
+                .fn_defs
+                .get(&fn_node)
+                .and_then(|d| d.signature.clone())
+                .is_none()
+            {
+                continue;
+            }
+            let start = self.blocks.len();
+            match self.lower_compiled_fn(fn_node, start) {
+                Ok(body) => bodies.push(body),
+                Err(e) => {
+                    // Roll the partial body's blocks back — the ids of
+                    // the surviving prefix stay dense, and the compile
+                    // dies at the Lower stage on the diagnostic.
+                    self.blocks.truncate(start);
+                    self.diagnostics.push(e.0);
+                    break;
+                }
+            }
+        }
+        self.restore_fn_state(root_iso);
+        let all_blocks = std::mem::take(&mut self.blocks);
+        let (root_blocks, fns) = partition_compiled(all_blocks, bodies);
         IrProgram {
-            blocks: std::mem::take(&mut self.blocks),
+            blocks: root_blocks,
+            fns,
             boundary_elem: self.shape.boundary_elem.clone().map(boundary_elem_of),
             entry: crate::ir::EntryKind::Lib,
             source_file: std::path::PathBuf::new(),

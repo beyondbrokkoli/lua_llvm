@@ -8,6 +8,15 @@ pub struct Surface {
     pub(crate) nil_mode: NilMode,
     pub(crate) dynamic_mode: DynamicMode,
     pub(crate) float_render: FloatRender,
+    /// Card F6a: the compilation-mode seam — pipeline configuration
+    /// riding the surface bag (the driver forwards the surface
+    /// wholesale; D5 keeps crates/alm-driver frozen, so a dedicated
+    /// Invocation field could never reach the pipeline through the
+    /// frozen binary). Auto keeps the sealed inline-expansion law
+    /// byte-for-byte; the compiled gate opens with the F6a Stage-2
+    /// marking pass. Parsed by `--compile=` in cli.rs — pipeline
+    /// configuration, not a surface law.
+    pub(crate) compile_mode: CompileMode,
 }
 
 impl Surface {
@@ -41,6 +50,46 @@ impl Surface {
 
     pub fn float_render(&self) -> FloatRender {
         self.float_render
+    }
+
+    pub fn compile_mode(&self) -> CompileMode {
+        self.compile_mode
+    }
+}
+
+/// Card F6a: the compilation mode — `auto` (the default) keeps every
+/// sealed monomorphic non-recursive call inline-expanded (all 351
+/// locks byte-identical); `compiled` forces compiled emission for
+/// user functions (the differential testing lever); `inline` keeps
+/// the existing recursion walls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompileMode {
+    #[default]
+    Auto,
+    Inline,
+    Compiled,
+}
+
+/// Card F6a: the per-compilation policy plan — the surface's mode plus
+/// the internal per-`NodeId` overrides. This is the decision boundary
+/// the card keeps internal: no source annotation or pragma ever rides
+/// a program; a library caller (or a Stage-2 test) names fns here.
+/// Lives beside `CompileMode` so the shape side can consume it without
+/// reaching into the pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompilePlan {
+    pub mode: CompileMode,
+    pub overrides: std::collections::BTreeMap<crate::ast::NodeId, CompileMode>,
+}
+
+impl CompilePlan {
+    /// The plan a CLI compile carries — the surface's mode, no
+    /// overrides (the overrides seam exists for library/test callers).
+    pub fn of_surface(surface: &Surface) -> Self {
+        Self {
+            mode: surface.compile_mode(),
+            overrides: std::collections::BTreeMap::new(),
+        }
     }
 }
 

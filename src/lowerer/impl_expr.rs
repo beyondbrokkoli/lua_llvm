@@ -82,6 +82,14 @@ impl<'a> IrLowerer<'a> {
             }
             Expr::Call { callee, args, .. } => {
                 let call_ptr = expr.id();
+                // Card F6a: a compiled call lowers as a direct call —
+                // BEFORE the instance dispatch, because the checker's
+                // zero-instance route never mints kids for a compiled
+                // callee and the `kids.is_none()` lanes below would
+                // misfile the call into the ffi/builtin faces.
+                if self.shape.compiled_calls.contains(&call_ptr) {
+                    return self.lower_compiled_call(call_ptr, args, reg);
+                }
                 let owner = self
                     .instance_chain
                     .first()
@@ -394,8 +402,18 @@ impl<'a> IrLowerer<'a> {
                 let is_stored_parent =
                     ctor_site.is_some_and(|s| self.shape.stored_ctor_parents.contains(&s));
 
+                // Card F6a (trap 3): a ctor whose table a COMPILED
+                // callee stores through (a stored-param position) must
+                // carry `contains_tables` — the runtime's child-lane
+                // reclaim takes the callee-stored rows down with the
+                // housing, since no caller-side register names them.
+                // The analyzer flags the arg's mint sites into
+                // `contains_tables_forced`; the set rides empty until
+                // the Stage-2 marks open.
+                let contains_tables_forced =
+                    ctor_site.is_some_and(|s| self.shape.contains_tables_forced.contains(&s));
                 let contains_tables = matches!(elem, crate::shape::Ty::Tbl(_))
-                    && (has_inline_tables || is_stored_parent);
+                    && (has_inline_tables || is_stored_parent || contains_tables_forced);
 
                 let mut elem_regs = Vec::with_capacity(entries.len());
                 for (key, e) in entries {

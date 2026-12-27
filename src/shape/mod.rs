@@ -7,6 +7,7 @@ mod ty;
 pub use self::analyzer::BindingKey;
 pub use self::analyzer::analyze;
 pub use self::analyzer::analyze_with_own;
+pub use self::analyzer::analyze_with_own_plan;
 pub use self::analyzer::own;
 pub use self::analyzer::own_build;
 pub use self::analyzer::own_cfg;

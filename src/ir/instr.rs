@@ -2,7 +2,9 @@ use super::cell::{
     CellGet, CmpRegs, MoveRegs, NumRegs, NumRegsRhs, PackRegs, PhiRegs, StoreAttrs, TableKey,
     UnaryNum,
 };
-use super::reg::{Any, BlockId, Bool, Float, Int, Ptr, Reg, RegId, RegKind, Str, StrKey, TypedReg};
+use super::reg::{
+    Any, AnyReg, BlockId, Bool, Float, Int, Ptr, Reg, RegId, RegKind, Str, StrKey, TypedReg,
+};
 use crate::shape::{LayoutVerdict, Ty};
 
 pub mod bridges;
@@ -17,6 +19,10 @@ pub enum Terminator {
     },
     Halt,
     Return(Reg<Ptr>),
+    /// Card F6a: a compiled fn's typed return — the value register
+    /// leaves the fn's frame for its caller. The boundary `Return`
+    /// (ptr-typed, the args-table hand-off) is the root body's alone.
+    ReturnVal(AnyReg),
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +234,19 @@ pub enum Instr {
     },
 
     Phi(PhiRegs),
+
+    /// Card F6a: a direct call into a compiled function — `target`
+    /// receives the callee's typed return, `env` is always the first
+    /// actual (parameter 0 of the callee's define, the F6b hook), and
+    /// `args` are the monomorphic typed parameters. The callee symbol
+    /// rides the instruction (`alm_fn_<id>`), so the artifact text is
+    /// self-describing without a shape lookup.
+    CallDirect {
+        target: AnyReg,
+        symbol: String,
+        env: Reg<Ptr>,
+        args: Vec<AnyReg>,
+    },
 
     Print {
         operands: Vec<(RegId, Ty)>,

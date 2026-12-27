@@ -3,12 +3,18 @@ use super::cell::{
     StoreFace, UnaryNum,
 };
 use super::instr::{Instr, Instruction, Terminator};
-use super::program::{EntryKind, IrProgram};
-use super::reg::{RegId, TypedReg};
+use super::program::{CompiledFn, EntryKind, IrProgram};
+use super::reg::{BlockId, RegId, TypedReg};
 use crate::abi::{AlmElem, elem_size};
 use crate::shape::{LayoutVerdict, Ty};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+
+/// The root body's label speller — `b{id}`, the sealed dump text.
+fn root_label(block: BlockId) -> String {
+    format!("b{block}")
+}
 
 impl IrProgram {
     pub fn render(&self) -> String {
@@ -40,6 +46,21 @@ impl IrProgram {
                 }
             }
         }
+        for f in &self.fns {
+            for block in &f.blocks {
+                for instr in &block.instrs {
+                    match instr.view() {
+                        Instr::LoadString { target, .. } => {
+                            mints.insert(target.id);
+                        }
+                        Instr::LoadNull { target } => {
+                            nulls.insert(target.id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         for block in &self.blocks {
             let _ = writeln!(out, "block b{}", block.id);
@@ -61,7 +82,7 @@ impl IrProgram {
                             block.id, cont
                         ),
                     }
-                    write_instr(&mut out, instr, &mints, &nulls);
+                    write_instr(&mut out, instr, &mints, &nulls, &root_label);
                     while next_bind < block.dbg_values.len()
                         && block.dbg_values[next_bind].after == i
                     {
@@ -71,17 +92,105 @@ impl IrProgram {
                     terminated = true;
                     break;
                 }
-                write_instr(&mut out, instr, &mints, &nulls);
+                write_instr(&mut out, instr, &mints, &nulls, &root_label);
                 while next_bind < block.dbg_values.len() && block.dbg_values[next_bind].after == i {
                     write_dbg(&mut out, &block.dbg_values[next_bind]);
                     next_bind += 1;
                 }
             }
             if !terminated {
-                write_term(&mut out, &block.terminator);
+                write_term(&mut out, &block.terminator, &root_label);
             }
         }
+
+        // Card F6a: the compiled bodies render after the root stream.
+        // Empty on every compile that marks no fns — the sealed dump
+        // text is byte-identical then.
+        for (fi, f) in self.fns.iter().enumerate() {
+            render_fn(&mut out, fi, f, &mints, &nulls);
+        }
         out
+    }
+}
+
+/// Card F6a: one compiled fn's dump section — a `fn` header naming the
+/// symbol, the return face, the env parameter, and the typed params,
+/// then the body blocks under fn-scoped labels (`fn<i>_b<n>`). The
+/// per-block work mirrors the root loop (fast-store-last assertion,
+/// interleaved dbg binds) with the fn label map in place of `b{}`.
+fn render_fn(
+    out: &mut String,
+    fi: usize,
+    f: &CompiledFn,
+    mints: &BTreeSet<u32>,
+    nulls: &BTreeSet<u32>,
+) {
+    let _ = write!(
+        out,
+        "fn {} ret {} env %v{}",
+        f.symbol,
+        ty_name(&f.ret),
+        f.env_reg.id
+    );
+    for p in &f.params {
+        let _ = write!(
+            out,
+            ", %v{}:{}",
+            p.reg.id(),
+            cell_elem_name(CellTy::of_reg(p.reg).name())
+        );
+    }
+    out.push('\n');
+
+    let mut labels: BTreeMap<BlockId, String> = BTreeMap::new();
+    for (i, block) in f.blocks.iter().enumerate() {
+        labels.insert(block.id, format!("fn{fi}_b{i}"));
+    }
+    let label_of = |block: BlockId| -> String {
+        labels.get(&block).cloned().expect(
+            "a compiled fn's CFG references only its own blocks — \
+             the body lowering never jumps across frames",
+        )
+    };
+
+    for block in &f.blocks {
+        let _ = writeln!(out, "block {}", labels[&block.id]);
+        let mut next_bind = 0usize;
+        let mut terminated = false;
+        for (i, instr) in block.instrs.iter().enumerate() {
+            if let Instr::TableSetFast { cont, .. } = instr.view() {
+                assert!(
+                    i + 1 == block.instrs.len(),
+                    "a fast store must end its block (fn{} b{})",
+                    fi,
+                    block.id
+                );
+                match &block.terminator {
+                    Some(Terminator::Jump(b)) if *b == *cont => {}
+                    other => panic!(
+                        "a fast store's block must jump to its own \
+                         continuation — fn{} b{} ends in {other:?} but \
+                         the store continues to b{}",
+                        fi, block.id, cont
+                    ),
+                }
+                write_instr(out, instr, mints, nulls, &label_of);
+                while next_bind < block.dbg_values.len() && block.dbg_values[next_bind].after == i {
+                    write_dbg(out, &block.dbg_values[next_bind]);
+                    next_bind += 1;
+                }
+                terminated = true;
+                break;
+            }
+            write_instr(out, instr, mints, nulls, &label_of);
+            while next_bind < block.dbg_values.len() && block.dbg_values[next_bind].after == i {
+                write_dbg(out, &block.dbg_values[next_bind]);
+                next_bind += 1;
+            }
+        }
+        if !terminated {
+            write_term(out, &block.terminator, &label_of);
+        }
     }
 }
 
@@ -168,6 +277,7 @@ fn write_instr(
     instr: &Instruction,
     mints: &BTreeSet<u32>,
     nulls: &BTreeSet<u32>,
+    labels: &dyn Fn(BlockId) -> String,
 ) {
     match instr.view() {
         Instr::BindArgs { target } => {
@@ -473,7 +583,8 @@ fn write_instr(
                 ),
             };
             let tail = format!(
-                " layout {layout} cont b{cont} extent {}",
+                " layout {layout} cont {} extent {}",
+                labels(*cont),
                 if *maintenance { "maintained" } else { "sealed" }
             );
             write_store_row(out, "-fast", table.id, key.id, value, attrs, &tail);
@@ -606,13 +717,48 @@ fn write_instr(
         Instr::Phi(p) => {
             let mut line = String::new();
             match p {
-                PhiRegs::Int { target, args } => phi_line(&mut line, target.id, "int", args),
-                PhiRegs::Float { target, args } => phi_line(&mut line, target.id, "float", args),
-                PhiRegs::Bool { target, args } => phi_line(&mut line, target.id, "bool", args),
-                PhiRegs::Ptr { target, args } => phi_line(&mut line, target.id, "ptr", args),
-                PhiRegs::Any { target, args } => phi_line(&mut line, target.id, "any", args),
+                PhiRegs::Int { target, args } => {
+                    phi_line(&mut line, target.id, "int", args, labels)
+                }
+                PhiRegs::Float { target, args } => {
+                    phi_line(&mut line, target.id, "float", args, labels)
+                }
+                PhiRegs::Bool { target, args } => {
+                    phi_line(&mut line, target.id, "bool", args, labels)
+                }
+                PhiRegs::Ptr { target, args } => {
+                    phi_line(&mut line, target.id, "ptr", args, labels)
+                }
+                PhiRegs::Any { target, args } => {
+                    phi_line(&mut line, target.id, "any", args, labels)
+                }
             }
             out.push_str(&line);
+        }
+        Instr::CallDirect {
+            target,
+            symbol,
+            env,
+            args,
+        } => {
+            let _ = write!(
+                out,
+                "  %v{} = call-direct @{} env %v{}",
+                target.id(),
+                symbol,
+                env.id
+            );
+            if !args.is_empty() {
+                out.push_str(" (");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "%v{}", a.id());
+                }
+                out.push(')');
+            }
+            out.push('\n');
         }
         Instr::Print {
             operands,
@@ -642,6 +788,7 @@ fn phi_line<R: super::reg::Repr>(
     target: u32,
     repr: &str,
     args: &[(super::reg::BlockId, super::reg::Reg<R>)],
+    labels: &dyn Fn(BlockId) -> String,
 ) {
     assert!(!args.is_empty(), "phi %v{target} with no incoming pairs");
     let _ = write!(out, "  %v{target} = phi {repr} [");
@@ -649,7 +796,7 @@ fn phi_line<R: super::reg::Repr>(
         if i > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "b{}: %v{}", block, reg.id);
+        let _ = write!(out, "{}: %v{}", labels(*block), reg.id);
     }
     out.push_str("]\n");
 }
@@ -747,10 +894,10 @@ fn write_cmp_regs(out: &mut String, family: &str, c: &CmpRegs) {
     );
 }
 
-fn write_term(out: &mut String, term: &Option<Terminator>) {
+fn write_term(out: &mut String, term: &Option<Terminator>, labels: &dyn Fn(BlockId) -> String) {
     match term {
         Some(Terminator::Jump(b)) => {
-            let _ = writeln!(out, "  jump b{b}");
+            let _ = writeln!(out, "  jump {}", labels(*b));
         }
         Some(Terminator::Branch {
             cond,
@@ -759,12 +906,22 @@ fn write_term(out: &mut String, term: &Option<Terminator>) {
         }) => {
             let _ = writeln!(
                 out,
-                "  br %v{} ? b{} : b{}",
-                cond.id, true_block, false_block
+                "  br %v{} ? {} : {}",
+                cond.id,
+                labels(*true_block),
+                labels(*false_block)
             );
         }
         Some(Terminator::Return(v)) => {
             let _ = writeln!(out, "  ret %v{}", v.id);
+        }
+        Some(Terminator::ReturnVal(v)) => {
+            let _ = writeln!(
+                out,
+                "  ret-val %v{} : {}",
+                v.id(),
+                CellTy::of_reg(*v).name()
+            );
         }
         Some(Terminator::Halt) | None => {
             out.push_str("  ret null\n");

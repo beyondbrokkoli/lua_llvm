@@ -105,10 +105,17 @@ pub(super) fn cmp_regs(
     }
 }
 
-pub(super) fn emit_phi<R: Repr>(target: &Reg<R>, args: &[(BlockId, Reg<R>)], code: &mut String) {
+/// Card F6a: `labels` spells a block id as its label text (`b{id}` for
+/// the root body — the sealed text; `fn<i>_b<n>` inside compiled fns).
+pub(super) fn emit_phi<R: Repr>(
+    target: &Reg<R>,
+    args: &[(BlockId, Reg<R>)],
+    code: &mut String,
+    labels: &dyn Fn(BlockId) -> String,
+) {
     let pairs: Vec<String> = args
         .iter()
-        .map(|(b, r)| format!("[ %v{}, %b{} ]", r.id, b))
+        .map(|(b, r)| format!("[ %v{}, %{} ]", r.id, labels(*b)))
         .collect();
     code.push_str(&format!(
         "  %v{} = phi {} {}\n",

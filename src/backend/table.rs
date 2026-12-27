@@ -1,8 +1,7 @@
 use crate::abi::{ALM_TABLE_BORDER_OFFSET, ALM_TABLE_LEN_OFFSET, ALM_TABLE_MODE_OFFSET};
 use crate::backend::decls::{SymId, Used};
 use crate::ir::{
-    AnyReg, BlockId, Bool, CellGet, Int, MoveRegs, Ptr, Reg, Repr, StoreAttrs, StoreFace, TableKey,
-    TypedReg,
+    AnyReg, Bool, CellGet, Int, MoveRegs, Ptr, Reg, Repr, StoreAttrs, StoreFace, TableKey, TypedReg,
 };
 use crate::shape::LayoutVerdict;
 
@@ -182,7 +181,7 @@ pub(super) fn emit_cell_set_fast(
     value: &TypedReg,
     attrs: &StoreAttrs,
     layout: &LayoutVerdict,
-    cont: BlockId,
+    cont_label: &str,
     maintenance: bool,
     allocas: &mut String,
     code: &mut String,
@@ -199,7 +198,7 @@ pub(super) fn emit_cell_set_fast(
                 $value,
                 row_symbol,
                 layout,
-                cont,
+                cont_label,
                 maintenance,
                 allocas,
                 code,
@@ -361,6 +360,9 @@ fn emit_table_get_trap_sym<E: Repr>(
     }
 }
 
+/// Card F6a: `cont_label` is the continuation's spelled label text —
+/// `b{id}` for the root body (the sealed text), `fn<i>_b<n>` inside
+/// compiled fns.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_table_set_fast<E: Repr>(
     table: &Reg<Ptr>,
@@ -368,7 +370,7 @@ pub(super) fn emit_table_set_fast<E: Repr>(
     value: &Reg<E>,
     row_symbol: bool,
     layout: &LayoutVerdict,
-    cont: BlockId,
+    cont_label: &str,
     maintenance: bool,
     allocas: &mut String,
     code: &mut String,
@@ -406,20 +408,20 @@ pub(super) fn emit_table_set_fast<E: Repr>(
             code.push_str(&format!(
                 "{val_cast}\
                    {dense_store}\
-                   br label %b{cont}\n",
+                   br label %{cont_label}\n",
                 val_cast = val_cast,
                 dense_store = inline_dense_store(f, table, index, ety, &val_use, maintenance),
-                cont = cont
+                cont_label = cont_label
             ));
         }
         LayoutVerdict::Sparse => {
             code.push_str(&format!(
                 "{val_cast}\
                    {checked}\
-                   br label %b{cont}\n",
+                   br label %{cont_label}\n",
                 val_cast = val_cast,
                 checked = checked_store::<E>(f, table, index, &val_use, ety, row_symbol, decls),
-                cont = cont
+                cont_label = cont_label
             ));
         }
         _ => {
@@ -431,17 +433,17 @@ pub(super) fn emit_table_set_fast<E: Repr>(
                    br i1 %ts{f}.is_dense, label %bts{f}dense, label %bts{f}sparse\n\n\
                  bts{f}dense:\n\
                    {dense_store}\
-                   br label %b{cont}\n\n\
+                   br label %{cont_label}\n\n\
                  bts{f}sparse:\n\
                    {checked}\
-                   br label %b{cont}\n",
+                   br label %{cont_label}\n",
                 val_cast = val_cast,
                 dense_store = inline_dense_store(f, table, index, ety, &val_use, maintenance),
                 checked = checked_store::<E>(f, table, index, &val_use, ety, row_symbol, decls),
                 mode = ALM_TABLE_MODE_OFFSET,
                 f = f,
                 table = table.id,
-                cont = cont
+                cont_label = cont_label
             ));
         }
     }

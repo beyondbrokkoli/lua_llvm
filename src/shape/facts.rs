@@ -337,6 +337,34 @@ pub struct ShapeFacts {
     /// node keyed). NodeId/String only; never printed by dump.rs.
     pub fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     pub fn_body_depths: BTreeMap<NodeId, usize>,
+    /// Card F6a: the compiled-emission marks — the fn nodes lowered as
+    /// standalone defines, the call sites routed to them, and the
+    /// recursion-SCC representative per member (member → its SCC's
+    /// anchor, the union-face coordinate). NodeId keys only; never
+    /// printed by dump.rs (--dump-shape stays byte-identical).
+    /// Stage 1: empty in every mode — the marks open with the Stage-2
+    /// gate (W5 still walls recursion).
+    pub compiled_fns: BTreeSet<NodeId>,
+    pub compiled_calls: BTreeSet<NodeId>,
+    pub compiled_scc: BTreeMap<NodeId, NodeId>,
+    /// Card F6a: the ctor sites whose tables house rows a COMPILED
+    /// callee stores through its parameters — the contains_tables
+    /// raise at the mint (the runtime's child-lane reclaim takes the
+    /// callee-stored rows down with the housing; the solve's detached
+    /// frees stay exact). Site keys only; never printed by dump.rs.
+    /// Stage 1: empty — the population lands with the Stage-2 marks.
+    pub contains_tables_forced: BTreeSet<usize>,
+    /// Card F6a: the fn params that receive stores inside the fn body
+    /// (the analyzer's `fn_store_params`, exported for the
+    /// compiled-call gate). NodeId + param names only; never printed
+    /// by dump.rs.
+    pub fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Card F6a (audit fix 5): the fns whose table return reaches NO
+    /// parameter — a FRESH row leaving the fn. The compiled call's
+    /// caller-owned `$ret#` death keys on this verdict (a param
+    /// pass-through return registers nothing; the caller already owns
+    /// the argument). NodeId keys only; never printed by dump.rs.
+    pub fn_ret_fresh: BTreeSet<NodeId>,
     pub boundary_elem: Option<Ty>,
     pub local_types: BTreeMap<(NodeId, InstanceId, String), Ty>,
     pub fn_defs: BTreeMap<NodeId, FnDef>,

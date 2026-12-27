@@ -20,6 +20,7 @@ use Ty::{Any, Async, Bool, Conflict, Ffi, FfiLib, Flt, Int, Pending, Str, Tbl};
 
 mod checker;
 mod checks;
+pub(super) mod compile_marks;
 mod constraints;
 mod exits;
 mod fast_lane;
@@ -219,6 +220,11 @@ struct LatticeState {
     ghost_next: usize,
     row_ghosts: BTreeMap<NodeId, usize>,
     row_ghost_next: usize,
+    /// Card F6a (trap 3): the row ghost → minting ctor SITE reverse
+    /// index — the compiled-call gate recovers a caller-held
+    /// argument's mint when the binding's own aliases have degraded
+    /// to the ghost identity.
+    row_ghost_origins: std::collections::BTreeMap<usize, usize>,
     ghost_mints: BTreeMap<usize, GhostMint>,
     site_slots: BTreeMap<usize, BTreeMap<i64, usize>>,
     ghost_site: BTreeMap<usize, usize>,
@@ -282,6 +288,10 @@ struct OwnershipState {
     /// rebind-grant emitter.
     self_rebinds: BTreeMap<NodeId, BTreeSet<String>>,
     stored_ctor_parents: BTreeSet<usize>,
+    /// Card F6a (trap 3): ctor sites whose tables house rows a COMPILED
+    /// callee stores through its parameters — the contains_tables raise
+    /// at the mint.
+    contains_tables_forced: BTreeSet<usize>,
     row_value_stores: BTreeSet<NodeId>,
     move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
     store_ghost_keeps: BTreeMap<NodeId, Vec<usize>>,
@@ -505,6 +515,10 @@ struct Analyzer {
     fn_body_sites: BTreeSet<usize>,
     fn_params: BTreeMap<NodeId, Vec<String>>,
     fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Card F6a Stage 2: the compiled marks (post-fixpoint, pre-check).
+    compiled_fns: BTreeSet<NodeId>,
+    compiled_calls: BTreeSet<NodeId>,
+    compiled_scc: BTreeMap<NodeId, NodeId>,
     fn_param_sites: BTreeSet<usize>,
     fn_rebind_borrowed_sites: BTreeMap<NodeId, BTreeSet<usize>>,
     param_cell_ghosts: BTreeMap<(NodeId, String), usize>,
@@ -579,6 +593,19 @@ pub fn analyze_with_own(
     walk_pins: bool,
     surface: &Surface,
 ) -> (ShapeFacts, own_facts::OwnFacts) {
+    let plan = crate::surface::CompilePlan::of_surface(surface);
+    analyze_with_own_plan(ctx, walk_pins, surface, &plan)
+}
+
+/// Card F6a Stage 2: the plan-bearing face — `CompilePlan.overrides`
+/// reaches the marking pass; library callers (and the F6a pins) name
+/// fns here, never in source.
+pub fn analyze_with_own_plan(
+    ctx: &AnalysisContext<'_>,
+    walk_pins: bool,
+    surface: &Surface,
+    plan: &crate::surface::CompilePlan,
+) -> (ShapeFacts, own_facts::OwnFacts) {
     let n = ctx.sites.len();
     let mut a = Analyzer {
         walk_pins,
@@ -604,6 +631,7 @@ pub fn analyze_with_own(
             needed: vec![false; n],
             child_sites: BTreeMap::new(),
             ghost_next: usize::MAX / 2,
+            row_ghost_origins: std::collections::BTreeMap::new(),
             row_ghosts: BTreeMap::new(),
             row_ghost_next: super::core::ROW_GHOST_FLOOR + 1,
             ghost_mints: BTreeMap::new(),
@@ -629,6 +657,7 @@ pub fn analyze_with_own(
             rebind_grants: BTreeMap::new(),
             self_rebinds: BTreeMap::new(),
             stored_ctor_parents: BTreeSet::new(),
+            contains_tables_forced: BTreeSet::new(),
             row_value_stores: BTreeSet::new(),
             move_poisons: BTreeMap::new(),
             store_ghost_keeps: BTreeMap::new(),
@@ -698,6 +727,9 @@ pub fn analyze_with_own(
         fn_body_sites: BTreeSet::new(),
         fn_params: BTreeMap::new(),
         fn_store_params: BTreeMap::new(),
+        compiled_fns: BTreeSet::new(),
+        compiled_calls: BTreeSet::new(),
+        compiled_scc: BTreeMap::new(),
         fn_param_sites: BTreeSet::new(),
         fn_rebind_borrowed_sites: BTreeMap::new(),
         param_cell_ghosts: BTreeMap::new(),
@@ -753,6 +785,35 @@ pub fn analyze_with_own(
         prev_end = end.clone();
         omni::dump_scopes(&format!("end of fixpoint pass {dbg_pass}"), &end);
         if stable {
+            break;
+        }
+    }
+
+    // Card F6a Stage 2: the marking pass — the static call graph and
+    // the recursion SCCs over the now-final `fn_def_sites`, BEFORE the
+    // checker's first `expand_call` (Ruling 2's ordering mandate).
+    let marks = compile_marks::compute(&a, ctx, plan);
+    a.compiled_fns = marks.compiled_fns.clone();
+    a.compiled_calls = marks.compiled_calls.clone();
+    a.compiled_scc = marks.compiled_scc.clone();
+
+    // Card F6a (Ruling 5 scope): a COMPILED fn whose return passes a
+    // parameter through with a TABLE-typed return refuses — the
+    // cross-frame row ownership for table-carrying recursion needs
+    // the two-pass summary fixpoint (the one-pass summaries recurse
+    // on exactly this shape: the pre-existing latent overflow the W5
+    // wall hid; F6b lifts it). Scalar and env-read flows compile.
+    for &f in &a.compiled_fns {
+        if a.fn_ret_params.get(&f).is_some_and(|r| !r.is_empty())
+            && a.fn_ret_shapes
+                .get(&f)
+                .is_some_and(|s| matches!(s.ty, crate::shape::Ty::Tbl(_)))
+        {
+            a.ledger.diagnostics.push(Diagnostic::ty(
+                "a compiled fn returns a table passed in through its \
+                 parameters — table-carrying recursion cycles arrive \
+                 with the two-pass summary fixpoint (F6b)",
+            ));
             break;
         }
     }
@@ -821,6 +882,8 @@ pub fn analyze_with_own(
         fn_capture_depths: a.fn_capture_depths.clone(),
         fn_capture_gens: a.fn_capture_gens.clone(),
         fn_body_depths: a.fn_body_depths.clone(),
+        compiled_calls: marks.compiled_calls.clone(),
+        compiled_scc: marks.compiled_scc.clone(),
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;
@@ -1086,6 +1149,15 @@ struct Recorded {
     chk: checker::CheckFacts,
     /// Card P3g: carried into ShapeFacts (owner-scoped capture keys).
     fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
+    /// Card F6a: carried into ShapeFacts (the compiled-call
+    /// contains_tables gate).
+    fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Card F6a (audit fix 5): the fresh-return `$ret#` verdict.
+    fn_ret_fresh: BTreeSet<NodeId>,
+    /// Card F6a Stage 2: the compiled marks.
+    compiled_fns: BTreeSet<NodeId>,
+    compiled_calls: BTreeSet<NodeId>,
+    compiled_scc: BTreeMap<NodeId, NodeId>,
     nil_reads: BTreeSet<NodeId>,
     trap_reads: BTreeSet<NodeId>,
     trap_store_reads: BTreeSet<NodeId>,
@@ -1127,6 +1199,11 @@ impl Analyzer {
             elems_diags,
             chk,
             fn_capture_owners,
+            fn_store_params: self.fn_store_params,
+            fn_ret_fresh: self.fn_ret_fresh,
+            compiled_fns: self.compiled_fns,
+            compiled_calls: self.compiled_calls,
+            compiled_scc: self.compiled_scc,
             nil_reads,
             trap_reads,
             trap_store_reads,
@@ -1277,6 +1354,7 @@ impl Recorded {
             fill_proofs: std::mem::take(&mut self.layout.fill_proofs),
             site_names: self.chk.site_names,
             stored_ctor_parents: self.own.stored_ctor_parents,
+            contains_tables_forced: self.own.contains_tables_forced,
             substitutions,
             row_reads: std::mem::take(&mut self.reads.row_reads),
             nil_written_int: std::mem::take(&mut self.reads.nil_written_int),
@@ -1323,6 +1401,14 @@ impl Recorded {
             fn_capture_gens: self.chk.fn_capture_gens,
             env_route_rebinds: self.chk.env_route_rebinds,
             fn_capture_owners: self.fn_capture_owners,
+            // Card F6a: the compiled marks ride empty until the
+            // Stage-2 gate opens; the store-param summary exports for
+            // the compiled-call contains_tables raise.
+            compiled_fns: self.compiled_fns,
+            compiled_calls: self.compiled_calls,
+            compiled_scc: self.compiled_scc,
+            fn_store_params: self.fn_store_params,
+            fn_ret_fresh: self.fn_ret_fresh,
             closure_fields: self.chk.closure_fields,
             call_fns: self.chk.call_fns,
             ffi_verbs: self.chk.ffi_verbs,

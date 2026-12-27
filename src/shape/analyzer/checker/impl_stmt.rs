@@ -34,12 +34,16 @@ impl Checker {
                 for name in &names[exprs.len()..] {
                     self.declare_fn_binding(name, None);
                 }
-                for (name, ty) in names.iter().zip(expr_types) {
+                for (name, ty) in names.iter().zip(expr_types.iter()) {
                     let key = self.recorded_key(stmt.id(), name);
-                    self.declare_var(lat, name.clone(), ty, key)?;
+                    self.declare_var(lat, name.clone(), ty.clone(), key)?;
                 }
-                for (name, expr) in names.iter().zip(exprs.iter()) {
+                for ((name, expr), ty) in names.iter().zip(exprs.iter()).zip(expr_types.iter()) {
                     self.track_mint_binding(name, expr);
+                    // Card F6a round 2 (Ruling 6): a local initialized
+                    // from an env capture's table (or from another
+                    // such alias) is itself env-borrowed.
+                    self.note_env_borrowed_table(lat, name, expr, ty);
                 }
                 for name in &names[exprs.len()..] {
                     let inst = self
@@ -113,6 +117,9 @@ impl Checker {
                         .last()
                         .is_some_and(|o| o.contains_key(name));
                 if matches!(expr, Expr::Nil { .. }) {
+                    // Card F6a round 2 (Ruling 6): nil releases the
+                    // table — the alias verdict dies with it.
+                    self.note_env_borrowed_table(lat, name, expr, &expected);
                     if !matches!(expected, Ty::Tbl(_) | Ty::Unknown(_)) {
                         return Err(Diagnostic::ty(format!(
                             "'nil' releases tables — '{}' is of type {}",
@@ -127,6 +134,9 @@ impl Checker {
                     return Ok(());
                 }
                 let actual = self.check_expr(lat, expr)?;
+                // Card F6a round 2 (Ruling 6): the assigned value's
+                // provenance decides the alias verdict.
+                self.note_env_borrowed_table(lat, name, expr, &actual);
                 // Card F4: the Tier-1 assign escape guard is LIFTED —
                 // a closure assigned to an outer local from inside an
                 // arm/loop carries its env through F4's null-phi joins
@@ -336,6 +346,33 @@ impl Checker {
                         }
                     };
                     let actual = self.check_expr(lat, expr)?;
+                    // Card F6a (Ruling 6): a compiled fn cannot return
+                    // an env-borrowed table — the row's housing is the
+                    // callee's env, and the caller would share its
+                    // ownership across the frame boundary.
+                    if let Some(cfn) = self.checking_compiled
+                        && let Expr::Identifier { name, .. } = expr
+                        && (self
+                            .ctx
+                            .fn_captures
+                            .get(&cfn)
+                            .is_some_and(|caps| caps.contains(name))
+                            // Card F6a round 2 (Ruling 6): the alias
+                            // law — `local alias = cap_tbl; return
+                            // alias` refuses like the direct return.
+                            || self
+                                .compiled_env_aliases
+                                .get(&cfn)
+                                .is_some_and(|set| set.contains(name)))
+                        && matches!(lat.resolve(&actual), Ty::Tbl(_))
+                    {
+                        return Err(Diagnostic::ty(format!(
+                            "'{name}' is an env-borrowed table — a \
+                             compiled fn cannot return it (the caller \
+                             would share the callee's env housing; F6b \
+                             lifts this)"
+                        )));
+                    }
                     // Card F4: the Tier-1 return escape guard (the
                     // `!pre_arm_closure_val` predicate) is LIFTED — a
                     // closure returned from inside a conditional
@@ -370,5 +407,57 @@ impl Checker {
             },
         }
         Ok(())
+    }
+
+    /// Card F6a round 2 (Ruling 6): record or clear the env-borrowed
+    /// table verdict for one body local of the compiled fn being
+    /// checked. A local whose value IS an env capture's table —
+    /// directly, or through a chain of such locals — shares the
+    /// capture's env housing, so returning it must refuse exactly
+    /// like returning the capture itself (`local alias = cap_tbl;
+    /// return alias` can no longer bypass the guard). Any other
+    /// initializer (a fresh ctor, a call result, nil) REPLACES the
+    /// verdict — the binding no longer rides the env. The tracking is
+    /// name-scoped per fn (the direct-alias law this card charters;
+    /// scope-shadowed redeclarations of one name stay beyond it).
+    fn note_env_borrowed_table(&mut self, lat: &UnknownStore, name: &str, expr: &Expr, ty: &Ty) {
+        let Some(cfn) = self.checking_compiled else {
+            return;
+        };
+        if !matches!(lat.resolve(ty), Ty::Tbl(_)) {
+            self.compiled_env_aliases
+                .entry(cfn)
+                .or_default()
+                .remove(name);
+            return;
+        }
+        let Expr::Identifier { name: src, .. } = expr else {
+            self.compiled_env_aliases
+                .entry(cfn)
+                .or_default()
+                .remove(name);
+            return;
+        };
+        let src = src.as_str();
+        let borrowed = self
+            .ctx
+            .fn_captures
+            .get(&cfn)
+            .is_some_and(|caps| caps.contains(src))
+            || self
+                .compiled_env_aliases
+                .get(&cfn)
+                .is_some_and(|set| set.contains(src));
+        if borrowed {
+            self.compiled_env_aliases
+                .entry(cfn)
+                .or_default()
+                .insert(name.to_string());
+        } else {
+            self.compiled_env_aliases
+                .entry(cfn)
+                .or_default()
+                .remove(name);
+        }
     }
 }

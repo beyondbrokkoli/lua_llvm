@@ -2,7 +2,7 @@ use crate::surface::{Flag, FloatRender, Surface};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-Usage: alm [--compat=alm|lua5.4|luajit] [--len=reserve|run] [--index-base=0|1] [--for-limit=exclusive|inclusive] [--div=const|runtime] [--floor-div=allow|refuse] [--nil=minimal] [--dynamic=any|minimal] [--module-root=DIR] [--exe|--lib] [-o <path>] [mode] <file.lua> [args...]
+Usage: alm [--compat=alm|lua5.4|luajit] [--len=reserve|run] [--index-base=0|1] [--for-limit=exclusive|inclusive] [--div=const|runtime] [--floor-div=allow|refuse] [--nil=minimal] [--dynamic=any|minimal] [--module-root=DIR] [--compile=auto|inline|compiled] [--exe|--lib] [-o <path>] [mode] <file.lua> [args...]
 
 Modes:
   (none)          check the whole compile: the front end, the require
@@ -43,6 +43,14 @@ a standalone executable and --lib a shared library (the default; the
 linking arrives with `-o`, the build trigger — the ffi gate reads the
 mode now: ffi.load is --exe-only). A dump prints to stdout and writes
 nothing.
+
+--compile sets the compilation mode (pipeline configuration, like
+--module-root — not a surface law). --compile=auto (the default) keeps
+every sealed monomorphic non-recursive call inline-expanded
+byte-for-byte; --compile=inline keeps the existing recursion walls;
+--compile=compiled forces compiled emission for user functions (the
+Card F6a lever — its gate opens with Stage 2; until then the analyze
+stage refuses non-auto modes rather than silently ignoring them).
 
 --nil sets the absent-read law. --nil=minimal (the default) types a
 read the shape walk proved absent (every site it can name proves the
@@ -244,6 +252,24 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 );
             }
             module_root = Some(raw.into());
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--compile=") {
+            // Card F6a: the compilation-mode seam — pipeline
+            // configuration (like --module-root), not a surface law.
+            surface.compile_mode = match raw {
+                "auto" => crate::surface::CompileMode::Auto,
+                "inline" => crate::surface::CompileMode::Inline,
+                "compiled" => crate::surface::CompileMode::Compiled,
+                _ => {
+                    return Err(format!(
+                        "alm compiler error: --compile must be 'auto', 'inline', \
+                         or 'compiled', got '{raw}' (auto is the standing default: \
+                         monomorphic non-recursive calls stay inline-expanded)"
+                    ));
+                }
+            };
             i += 1;
             continue;
         }
