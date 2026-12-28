@@ -255,13 +255,6 @@ impl Checker {
         self.resolve_fn_binding(name).flatten().is_some()
     }
 
-    /// Card F6b Stage 2b (the audit hygiene): the DECL binding's fn
-    /// home — stamped at LocalDecl AFTER the declaration's own
-    /// supersede-clear, so the fresh literal is its binding's first
-    /// home and a redeclared slot's stale home died with the clear.
-    /// The coordinate convention is the Fix C one (see
-    /// `flow_coord_read`); read and decl coordinates coincide at the
-    /// post-declare point.
     pub(super) fn stamp_original_home(&mut self, name: &str, home: NodeId) {
         self.original_homes.insert(self.flow_coord_read(name), home);
     }
@@ -273,19 +266,6 @@ impl Checker {
         expr: &Expr,
         rebind: bool,
     ) -> Ty {
-        // Card F6b Stage 2a: the name's FIRST fn home — the fn-home
-        // flow's pre-construct fn (the walk pre-registers an arm's
-        // rebind home before the checker's assignment runs, so the
-        // current home cannot witness it; the first binding is
-        // immutable across the checker's passes). Card F6b Stage 2a
-        // polish (Fix C): the home rides the binding's COORDINATE — a
-        // shadowed `local f` or a sibling/nested fn's own `f` never
-        // shares an entry. Card F6b Stage 2b (the audit hygiene): the
-        // ASSIGNMENT binding keeps the first home the pass-stable law
-        // recorded; the DECL binding's stamp moved to LocalDecl's
-        // post-declare site (`stamp_original_home`) so a fresh
-        // declaration's `original_homes` clear cannot wipe the fresh
-        // literal's own home.
         if rebind {
             self.original_homes
                 .entry(self.flow_coord_read(name))
@@ -353,17 +333,6 @@ impl Checker {
         Ty::Unknown(lat.ensure_fn_value(expr.id()))
     }
 
-    /// Card F6b Stage 2b (the capture wall's bind-time reach): a
-    /// capture created INSIDE a compiled body mints its env in the
-    /// compiled frame. The sharing hazard the S3 capture walls arm
-    /// fires HERE, at the bind, where the marking collector's static
-    /// parent map sees every captor — a field-called inner closure
-    /// (`s.Step()`) never resolves in the static call graph, so the
-    /// expansion-time wall alone would miss the pair and the shape
-    /// would compile into the cross-frame box death the wall exists
-    /// for. Fn-valued captures stay exempt (the SCC's shared env is
-    /// the design). Called right after every `bind_function` (both
-    /// call sites are fallible).
     pub(super) fn refuse_shared_compiled_captures(
         &mut self,
         fn_ptr: NodeId,
@@ -392,10 +361,6 @@ impl Checker {
                 if !fcaps.contains(cap) {
                     continue;
                 }
-                // Card F6b Stage 2b round 2 (the hardening): the climb
-                // walks the WHOLE ancestor chain — an inner-inner
-                // closure's env mints in the compiled frame through any
-                // compiled ancestor, not just the immediate parent.
                 let mut mints_compiled = self.ctx.compiled_fns.contains(f);
                 if !mints_compiled {
                     let mut cursor = self.ctx.fn_parents.get(f).copied();
@@ -496,8 +461,6 @@ impl Checker {
         self.replay_closure_elem_deferrals(lat);
         self.resolve_recorded_facts(lat);
         self.replay_len_deferrals(lat);
-        // Card F6a (Ruling 5): table-carrying mutual-recursion cycles
-        // refuse once every return lattice node has resolved.
         self.refuse_table_cycles(lat);
     }
 

@@ -200,11 +200,6 @@ impl Analyzer {
                         .map(super::facts::Keep::Name)
                         .collect(),
                 };
-                // Card P3a-1: the row's keeps carry only the scoped
-                // spare (the ghosts the dying binding's own scope can
-                // see); `mark_claimed` keeps its exact pre-fix view —
-                // the unfiltered spare — so the claimed/refusal
-                // bookkeeping never shifts.
                 let mut claimed_keeps = keeps.clone();
                 if !spare.is_empty() {
                     claimed_keeps.extend(spare.iter().map(|&g| super::facts::Keep::Ghost(g)));
@@ -220,12 +215,6 @@ impl Analyzer {
                 ));
             }
             for ghost in &b.ghosts {
-                // Card P3a-2: a HOUSED ghost's row belongs to its
-                // housing — the housing's teardown owns the death (the
-                // housing-claim doctrine), so the ghost's own free here
-                // would double-free the row its housing already freed.
-                // Never-housed ghosts keep their detached free (the
-                // runtime's shared-housing soundness arbitrates it).
                 if self.lattice.housed_ghosts.contains(ghost) {
                     continue;
                 }
@@ -308,10 +297,6 @@ impl Analyzer {
         if !keeps.is_empty() {
             self.own.ret_path_keep_frees.insert(stmt, keeps);
         }
-        // O7: the keep-temps lane is the DERIVED surface now — the
-        // returned rows' orphan bases render at the arbitration (the
-        // exit_edge_frees by_site rows); rpkt and ret_base_temp_sites
-        // retired with it.
         if let Some((v, ty)) = value
             && !matches!(ty, Tbl(_) | Pending)
         {

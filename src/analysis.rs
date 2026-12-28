@@ -25,11 +25,6 @@ pub fn build_context<'a>(ast: &'a [Stmt]) -> AnalysisContext<'a> {
     }
 }
 
-/// The analysis seam's origins-bearing entry: the pipeline passes the
-/// Mint's recorded provenance map here, and this runs the H9 provenance
-/// census on top of H6 + H5 + H8. `build_context` (no map) is the
-/// bridge's entry — its ASTs have no Mint behind them, so H9 is skipped
-/// there by design, never by leniency.
 pub fn build_context_with_origins<'a>(
     ast: &'a [Stmt],
     origins: BTreeMap<NodeId, NodeId>,
@@ -43,11 +38,6 @@ pub fn build_context_with_origins<'a>(
         ast,
     );
 
-    // H9 — the provenance census. Keys and values must both survive in
-    // the tree (require splices legitimately drop statements — the map
-    // must never carry provenance for a dropped node), and provenance is
-    // acyclic by construction: the origin is always strictly older than
-    // the temp it minted.
     for (&temp, &origin) in &origins {
         assert!(
             pass.seen.contains(&temp),
@@ -363,10 +353,6 @@ fn tuple_assign_check(s: &Stmt, origins: Option<&BTreeMap<NodeId, NodeId>>) {
         let Stmt::LocalDecl { names, exprs, .. } = &body[0] else {
             unreachable!("the fingerprint arm matched a LocalDecl")
         };
-        // H9's exact-target completeness (only when the origins map rode
-        // the context): the decl's names pair with its exprs one-to-one,
-        // and every temp read in a store must map in origins to the
-        // EXACT initializer it was minted from.
         let init_of: BTreeMap<&str, NodeId> = if origins.is_some() {
             assert!(
                 names.len() == exprs.len(),
@@ -553,10 +539,6 @@ fn tuple_assign_check(s: &Stmt, origins: Option<&BTreeMap<NodeId, NodeId>>) {
     }
 }
 
-/// H9's exact-target check for one store read: the read's temp id must
-/// map in `origins` to the EXACT initializer id the decl paired with
-/// `temp`'s name. `what` names the slot ("value", "obj", "key") for the
-/// message.
 fn exact_target_origin(
     origins: &BTreeMap<NodeId, NodeId>,
     init_of: &BTreeMap<&str, NodeId>,

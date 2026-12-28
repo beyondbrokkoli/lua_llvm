@@ -354,13 +354,6 @@ impl Analyzer {
                 None => None,
             }
         };
-        // Card 60: the ghost's identity key — the syntactic const key,
-        // or the binding's compile-time key value when the key is a
-        // variable the walk pinned. Two reads of one base with
-        // different resolved keys are different rows; the keyless
-        // wildcard stays for keys the walk cannot pin. The resolution
-        // feeds the mint only — note_nil_read and the slot-claim /
-        // call-borrow machinery keep the syntactic const_key.
         let mint_key = const_key.clone().or_else(|| match key {
             Some((Expr::Identifier { name, .. }, _)) => self
                 .walk
@@ -510,9 +503,6 @@ impl Analyzer {
                     let g = self.lattice.row_ghost_next;
                     self.lattice.row_ghost_next += 1;
                     self.lattice.row_ghosts.insert(node, g);
-                    // Card F6a (trap 3): the ghost → minting ctor SITE
-                    // reverse index (the compiled-call gate's recovery
-                    // of a caller-held argument's mint).
                     if let Some(&site) = self.lattice.sites.get(&node) {
                         self.lattice.row_ghost_origins.insert(g, site);
                     }
@@ -795,13 +785,6 @@ impl Analyzer {
                     | BinOp::GreaterEq => {
                         self.pin_numeric_pair(rec, left, &lt, right, &rt);
                         for e in [left, right] {
-                            // Card 50: Field reads join the trap
-                            // candidates — an Indeterminate string-key
-                            // read consumed by arithmetic dies the
-                            // Lua-worded trap instead of silently
-                            // rendering the zero lane (the absent
-                            // const-key reads stay out: the nil_reads
-                            // filter keeps F1–F5's compile-time faces).
                             if matches!(**e, Expr::Index { .. } | Expr::Field { .. }) {
                                 self.reads.trap_read_candidates.insert(e.id());
                             }
@@ -869,9 +852,6 @@ impl Analyzer {
                 match op {
                     UnOp::Neg => {
                         self.pin_int_use(rec, expr, &t);
-                        // Card 50: the Field read joins the neg
-                        // consumer's trap candidates (the arith twin
-                        // above).
                         if matches!(**expr, Expr::Index { .. } | Expr::Field { .. }) {
                             self.reads.trap_read_candidates.insert(expr.id());
                         }
@@ -914,18 +894,6 @@ impl Analyzer {
                 };
                 let name = name.as_str();
                 let Some(fn_ptr) = self.resolve_fn(name) else {
-                    // Card F7 Stage 1: the site borrower census — this
-                    // call's callee has no single fn home (a divergent
-                    // dispatch's joined binding, a Ruling-3
-                    // capture-free returned fn bound to a local, among
-                    // them), so the per-callee claim machinery cannot
-                    // key the site. The census records the arg
-                    // bindings' claimed keys outright (both the mono
-                    // wall and the checker's joined dispatch wall
-                    // intersect it with the fate keys). Round 2: the
-                    // merge is a UNION — the map's lifecycle matches
-                    // `call_site_borrows` (never pass-cleared), and a
-                    // later pass can only widen the claim.
                     for (i, a) in args.iter().enumerate() {
                         if let Expr::Identifier { name: n, .. } = a
                             && let Ok((_, bind)) = self.resolve(n)
@@ -951,11 +919,6 @@ impl Analyzer {
                 let moved_params = self.fn_moved_params.get(&fn_ptr).cloned();
                 let displaced_params = self.fn_displace_params.get(&fn_ptr).cloned();
                 let may_displace_params = self.fn_may_displace_params.get(&fn_ptr).cloned();
-                // Card F7 Stage 1: the callee's transitive param-store
-                // records — the pass-through enrichment's own fates,
-                // joined into this site's claims and propagated one
-                // frame up when an argument routes to an enclosing
-                // parameter.
                 let transitive_displace_params =
                     self.fn_transitive_displace_params.get(&fn_ptr).cloned();
                 let transitive_may_displace_params =
@@ -1125,16 +1088,6 @@ impl Analyzer {
                                 .or_default()
                                 .extend(hits);
                         }
-                        // Card F7 Stage 1: the transitive call-site
-                        // claim — the same borrower-filtered claim the
-                        // block above records from the callee's OWN
-                        // displacement facts, computed from the
-                        // callee's TRANSITIVE records so a nested
-                        // compiled store walls this site too. Round 2:
-                        // the merge is a UNION — multi-site visits and
-                        // later passes widen the claim, never narrow
-                        // it (the map's lifecycle matches
-                        // `call_site_borrows`: never pass-cleared).
                         let mut tr_keys: BTreeSet<Option<i64>> = BTreeSet::new();
                         if let Some(m) = transitive_displace_params.as_ref()
                             && let Some(p) = params.get(i)
@@ -1169,26 +1122,6 @@ impl Analyzer {
                                 .or_default()
                                 .extend(borrowed);
                         }
-                        // Card F7 Stage 1: the pass-through enrichment
-                        // — when this call's argument routes (directly
-                        // or through the body's alias chains) to an
-                        // enclosing fn's parameter, the callee's
-                        // param-store fates become the enclosing fn's
-                        // own: `inner`'s store through its parameter,
-                        // fed `outer`'s parameter, displaces rows only
-                        // the enclosing call sites can see. The records
-                        // ride the DEDICATED transitive maps (the walk's
-                        // own facts stay byte-identical for every
-                        // existing consumer), and the walk's arm depth
-                        // demotes an arm-gated call's inherited stores
-                        // to may-displace, exactly as the walk records
-                        // a gated store. Round 2: the pass-through
-                        // roots are SETS — `if c then u = p1 else u =
-                        // p2 end; inner(u)` propagates to BOTH p1 and
-                        // p2. Monotone unions over the fixpoint converge
-                        // the multi-hop chains and the recursion SCCs
-                        // (table-carrying cycles refuse via
-                        // refuse_table_cycles regardless).
                         if let Some(outer_fn) = self.fn_walk.last().map(|(f, _)| *f)
                             && let Some(roots) = self
                                 .fn_passthrough_sites
@@ -1272,39 +1205,20 @@ impl Analyzer {
                         && let Some(stored) = &stored_params
                         && stored.contains(p)
                     {
-                        // Card F6a (trap 3): a COMPILED callee storing
-                        // through its parameter flags the argument's
-                        // mint sites for `contains_tables` — the
-                        // runtime's child-lane reclaim takes the
-                        // callee-stored rows down with the housing,
-                        // since no caller-side register names them. A
-                        // stored table arg whose sites cannot be
-                        // flagged refuses cleanly.
                         if self.compiled_fns.contains(&fn_ptr)
                             && matches!(arg_ty, Tbl(_))
                             && self.fn_walk.is_empty()
                         {
-                            // The aliases may name ghosts or the boundary
-                            // root (the walk's row identity for the
-                            // binding) — `proj_node` translates them to
-                            // the ctor sites, exactly the walk's own
-                            // store-target resolution.
                             let mut flagged: BTreeSet<usize> = sites
                                 .iter()
                                 .copied()
                                 .filter_map(|s| self.proj_node(s))
                                 .collect();
-                            // A DIRECT ctor argument IS the mint —
-                            // flag its own site unconditionally.
                             if let Expr::TableCtor { .. } = a
                                 && let Some(&site) = self.lattice.sites.get(&a.id())
                             {
                                 flagged.insert(site);
                             }
-                            // The binding's own identity may have
-                            // degraded to the row ghost (call-arg
-                            // demotion) — the reverse index recovers
-                            // the minting ctor site.
                             for s in sites.iter() {
                                 if is_ghost(s)
                                     && let Some(&site) = self.lattice.row_ghost_origins.get(s)
@@ -1606,9 +1520,6 @@ impl Analyzer {
             if let Some(key) = view.get(&table_name) {
                 base_keys.insert(table_name.clone(), key.clone());
             }
-            // Require every alias of the active binding to be a local real site
-            // (no ghosts or roots): a mixed real+ghost binding can hold a Growing
-            // or released borrowed row at runtime and must stay on the checked lane.
             let site_ids: BTreeSet<usize> = loop_scopes
                 .iter()
                 .rev()

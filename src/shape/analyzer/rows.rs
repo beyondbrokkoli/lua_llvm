@@ -348,13 +348,6 @@ impl Analyzer {
         (spare, claim)
     }
 
-    /// Card P3a-1: the same verdict, with the SPARE half filtered to
-    /// the ghosts the dying binding's own scope can see (the scope
-    /// sets `record_housed_ghost` filled). The CLAIM half stays on the
-    /// unfiltered lattice view — `mark_claimed`'s bookkeeping (and the
-    /// already-released refusal it feeds) must behave exactly as it
-    /// did before this card, and every compiling face houses within
-    /// the dying binding's own scope chain, so its spare is unchanged.
     pub(super) fn housed_in_release_scoped(
         &self,
         node: usize,
@@ -371,9 +364,6 @@ impl Analyzer {
                 .into_iter()
                 .filter(|g| set.contains(g))
                 .collect::<Vec<usize>>(),
-            // A depth beyond the open scopes plans no spare at all —
-            // the conservative side (a missing keep register is the
-            // ICE this card removes, never a stray free).
             None => Vec::new(),
         };
         (scoped, claim)
@@ -496,18 +486,6 @@ impl Analyzer {
         (borrowers, hits)
     }
 
-    /// Card F7 Stage 1: the site borrower census — the claimed keys of
-    /// a call argument's record, independent of any callee. The scan is
-    /// `cell_borrowers`' (the same scopes, the same ghost test), but
-    /// per matching borrower ghost it takes the ghost's OWN mint key as
-    /// the claimed key, and a ghost with no integer key (a dynamic-key
-    /// read, or a string-keyed face — the `(None, _)` arm of
-    /// `ghost_borrows_cell`'s predicate matches it) claims EVERY key:
-    /// the wildcard face. The divergent dispatch's joined W1 wall
-    /// consumes it — a dispatch's callee binding has no single fn home
-    /// (`resolve_fn` answers None), so the per-callee claim machinery
-    /// cannot key the site and the joined wall intersects this census
-    /// with the targets' joined fates instead.
     pub(super) fn borrow_census_of(
         &self,
         obj_sites: &BTreeSet<usize>,
@@ -566,15 +544,6 @@ impl Analyzer {
         key: &Expr,
         obj_sites: &BTreeSet<usize>,
     ) {
-        // O3b: the KEEP planning moved to the ownership solve — the
-        // per-store derivation on `OwnFacts::displace_keeps` reads the
-        // converged `AllocId` + slot-borrow graph directly. What
-        // remains here is the walk-era bookkeeping the rest of the
-        // legacy machine still consumes: the DISPLACEMENT CLAIM (the
-        // refusal machinery's skip evidence at the call sites — those
-        // run during this walk, before any solve exists) and the
-        // detached-ghost record the exit planning reads to plan the
-        // kept borrowers' own death frees.
         let claimed = self.plan_call_kept_displacement(rec, stmt, obj, key);
         let key_const = const_key_value(key, self.surface.index_base());
         let base_name = get_base_identifier(obj);
@@ -661,10 +630,6 @@ impl Analyzer {
             }) {
                 return claimed;
             }
-            // O5 (PF-4): the refusal-skip claim retired — the walk no
-            // longer refuses the recorded displacements (the solve's
-            // arm C derives the refusal where no keep covers). The
-            // detached-ghost record stays: the exit planning reads it.
             self.lattice.detached_ghosts.extend(detached);
         }
         claimed
@@ -698,15 +663,6 @@ impl Analyzer {
                     continue;
                 }
                 for &old in &new_ghosts {
-                    // O7: the Step-4 deferral — the walk records the
-                    // would-be refusal (the pair and the ghost
-                    // identities) and CONTINUES; the builder
-                    // adjudicates on the solve's displacement evidence
-                    // (a recorded store displaced the owner's row
-                    // before the re-read retracts — the re-read names
-                    // the store's fresh occupant, a disjoint row) and
-                    // renders the upheld faces byte-identically
-                    // through reconcile.
                     let owner_hit = ts
                         .shape
                         .aliases

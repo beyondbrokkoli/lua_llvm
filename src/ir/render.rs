@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// The root body's label speller — `b{id}`, the sealed dump text.
 fn root_label(block: BlockId) -> String {
     format!("b{block}")
 }
@@ -103,9 +102,6 @@ impl IrProgram {
             }
         }
 
-        // Card F6a: the compiled bodies render after the root stream.
-        // Empty on every compile that marks no fns — the sealed dump
-        // text is byte-identical then.
         for (fi, f) in self.fns.iter().enumerate() {
             render_fn(&mut out, fi, f, &mints, &nulls);
         }
@@ -113,11 +109,6 @@ impl IrProgram {
     }
 }
 
-/// Card F6a: one compiled fn's dump section — a `fn` header naming the
-/// symbol, the return face, the env parameter, and the typed params,
-/// then the body blocks under fn-scoped labels (`fn<i>_b<n>`). The
-/// per-block work mirrors the root loop (fast-store-last assertion,
-/// interleaved dbg binds) with the fn label map in place of `b{}`.
 fn render_fn(
     out: &mut String,
     fi: usize,

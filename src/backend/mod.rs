@@ -52,9 +52,6 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
             }
         }
     }
-    // Card F6a: the compiled bodies join the same string pool, after
-    // the root's sweep — the mint order stays deterministic. Empty on
-    // every compile that marks no fns.
     for f in &program.fns {
         for block in &f.blocks {
             for instr in &block.instrs {
@@ -192,21 +189,6 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
     out.push_str(&code);
     out.push_str("}\n");
 
-    // Card F6a: the compiled defines ride between @alm_exec and the
-    // wrappers. Every compiled fn carries its own allocas buffer (its
-    // entry splices them — never into @alm_exec's entry), its own
-    // fn-scoped block labels, and its own DISubprogram. With no marked
-    // fns this loop is empty and the module text is byte-identical.
-    //
-    // Stage-1 audit fix 2 (receipt): every runtime-declaration source
-    // covers the compiled bodies. The strtab pre-passes above scan
-    // `program.fns[].blocks` (LoadString and FfiCall symbols); every
-    // other `decls.need` fires inside the SHARED `emit_instr` — which
-    // fn bodies traverse like the root — and the print family
-    // (`PRINTS`) emits unconditionally, so `print()` inside a compiled
-    // fn declares its runtime even when the root never prints. The
-    // registry (`@.alm_strtab`) and the `StrRegister` gate read
-    // `str_order`, which already carries fn-body strings.
     for (fi, f) in program.fns.iter().enumerate() {
         out.push_str(&emit_compiled_fn(
             f,
@@ -319,10 +301,6 @@ pub fn generate_llvm_ir(program: &IrProgram) -> Result<String, Vec<Diagnostic>> 
     Ok(ir)
 }
 
-/// One instruction's text — the shared emitter for the root body and
-/// every compiled fn body. The root's bytes are exactly the sealed
-/// ones (its label speller names `b{id}`); a compiled fn passes its
-/// fn-scoped label map instead.
 #[allow(clippy::too_many_arguments)]
 fn emit_instr(
     instr: &Instr,
@@ -795,10 +773,6 @@ fn emit_instr(
             env,
             args,
         } => {
-            // Card F6a: the direct call into a compiled fn — env is
-            // the callee's parameter 0, the typed params follow. No
-            // runtime declare rides this: the callee is defined in
-            // this module.
             code.push_str(&format!(
                 "  %v{t} = call {ret} @{sym}(ptr %v{e}",
                 t = target.id(),
@@ -812,12 +786,6 @@ fn emit_instr(
             code.push_str(")\n");
         }
         Instr::FnPtr { target, symbol } => {
-            // Card F6b Stage 1: the fat closure's fn word — the code
-            // pointer of this module's own internal define,
-            // materialized through the opaque-pointer convention (a
-            // same-type bitcast over the global's address), never a
-            // bare `%v = ptr @sym` assignment. No runtime declare
-            // rides this: the callee is defined in this module.
             code.push_str(&format!(
                 "  %v{} = bitcast ptr @{sym} to ptr\n",
                 target.id,
@@ -830,13 +798,6 @@ fn emit_instr(
             env,
             args,
         } => {
-            // Card F6b Stage 1: the fat-closure indirect dispatch —
-            // the callee pointer is the fat value's fn word (the
-            // register stands alone in the callee position under
-            // opaque pointers, no `ptr` token), env is the callee's
-            // parameter 0, the typed params follow. No runtime
-            // declare rides this: the callee is defined in this
-            // module.
             match target {
                 Some(t) => code.push_str(&format!(
                     "  %v{t} = call {ret} %v{f}(ptr %v{e}",
@@ -907,8 +868,6 @@ fn emit_instr(
     Ok(())
 }
 
-/// A terminator's text — shared by the root body and the compiled fns
-/// (`labels` spells the branch targets).
 fn emit_terminator(
     term: &Option<Terminator>,
     labels: &dyn Fn(crate::ir::BlockId) -> String,
@@ -936,10 +895,6 @@ fn emit_terminator(
     }
 }
 
-/// Card F6a: one compiled fn's define — its own entry (splicing its
-/// own allocas), fn-scoped block labels (`fn<i>_b<n>`), its own
-/// `ks` counter (value names are function-scoped in LLVM), and its
-/// own DISubprogram when debug info rides along.
 #[allow(clippy::too_many_arguments)]
 fn emit_compiled_fn(
     f: &CompiledFn,
@@ -1107,10 +1062,6 @@ pub fn spell_double(val: f64) -> String {
     s
 }
 
-/// Card F6b Stage 1: the two fat-closure instructions' exact text —
-/// the rendered IR dump and the emitted LLVM IR. Dormant instructions:
-/// no lowerer path emits them under the Stage-1 guards, so these pins
-/// are the only live producers and the Stage-2 emitters' oracle.
 #[cfg(test)]
 mod f6b_fat_closure_pins {
     use super::*;
@@ -1164,9 +1115,6 @@ mod f6b_fat_closure_pins {
 
     #[test]
     fn call_indirect_non_void_null_env_typed_args() {
-        // The env word is the register a `load_null` mints (the
-        // capture-free fast path); the typed args follow it — a table
-        // row and an int, each spelled in its own register kind.
         let mut code = emit_one(&ir_bridges::load_null(Reg::<Ptr>::new(6)).view());
         let call = ir_bridges::call_indirect(
             Some(AnyReg::Int(Reg::new(9))),

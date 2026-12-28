@@ -9,14 +9,6 @@ use crate::visit::{Visitor, walk_expr, walk_stmts};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Checker {
-    /// Card F6a Stage 2 (Ruling 2): the zero-instance compiled-call
-    /// route. The call's signature fixes/enforces exactly like the
-    /// inline path, the body type-checks ONCE (the `body_checked`
-    /// guard) with no instance minting and `env_route` semantics
-    /// forced (captures read through the env face), and the call's
-    /// type is the callee's own return lattice node — recursion
-    /// resolves through the lattice, never through re-expansion. The
-    /// `inline_stack` wall stays armed for every nested inline path.
     pub(super) fn expand_compiled_call(
         &mut self,
         lat: &mut UnknownStore,
@@ -53,16 +45,6 @@ impl Checker {
         )
     }
 
-    /// Card F6b Stage 2a: the argument-checked body of the compiled
-    /// call — the mono route's own machinery, shared verbatim with the
-    /// divergent dispatch (which checks the call's arguments ONCE and
-    /// runs this per target). The wrapper above is byte-identical to
-    /// its old shape. `in_divergent` gates the W1 wall: a dispatch's
-    /// targets are walled by the JOINED check in `expand_divergent_call`
-    /// (the walk's call-site claim is keyed by the callee home the walk
-    /// resolved — one of the targets — so the joined lookup consults
-    /// every target's claim entry; the per-target rides must not
-    /// double-check with a narrower key set).
     #[allow(clippy::too_many_arguments)]
     fn expand_compiled_call_typed(
         &mut self,
@@ -102,20 +84,7 @@ impl Checker {
             )));
         }
 
-        // The compiled ABI's only capture channel is the env face:
-        // stamp it (empty for capture-free fns) before the body check.
         self.ensure_compiled_env_face(lat, fn_ptr, name)?;
-        // Card F6a hardening (compile-diff S3): the capture-channel
-        // walls. A severed capture's poison and the compiled env drain
-        // disagree across frames (the drain's contract is
-        // per-creation), and a capture shared by two or more compiled
-        // fns rides one binding through two env mints — each mint
-        // boxes a cell-less binding for itself, and the box's death
-        // law is per-inline-instance. Both refuse with the F7
-        // citation; fn-valued captures stay exempt (the SCC's shared
-        // env is the design). UNGATED on the surface mode: every
-        // compiled fn — recursive fns under `--compile=auto`
-        // included — rides the same holes.
         let face = self.env_faces.get(&fn_ptr).cloned().unwrap_or_default();
         for (cap, ty) in &face {
             if matches!(lat.resolve(ty), Ty::Closure(_) | Ty::ClosureSet(_)) {
@@ -153,7 +122,6 @@ impl Checker {
                 )));
             }
         }
-        // Ruling 5: the per-SCC union face (memoized per fn).
         self.apply_scc_union_face(lat, fn_ptr, name)?;
 
         if !self.body_checked.contains(&fn_ptr) {
@@ -161,41 +129,7 @@ impl Checker {
             self.check_compiled_body(lat, &def, fn_ptr, name, arg_tys)?;
         }
 
-        // The call→fn edge: the lowerer's compiled dispatch reads it.
         self.call_fns.entry(expr.id()).or_default().insert(fn_ptr);
-        // Card F7 Stage 1 (W1): the call-site param-store wall,
-        // NARROWED to the per-site borrower claim. The callee's
-        // `FnSummary` (checker-internal, position-keyed) names the
-        // parameter positions its body — or its transitive compiled
-        // callees through pass-through arguments — store rows through,
-        // with the displacement keys (`None` = a dynamic key). The
-        // wall refuses only when THIS site's argument is:
-        //   * not an identifier and not a locally constructed table
-        //     (its mint cannot be claimed per-site — `f(id(a))` keeps
-        //     the wall), or
-        //   * an identifier whose binding a live borrower of this
-        //     frame — or any enclosing one — holds a row of at one of
-        //     the displaced keys: the walk's own call-site claim
-        //     (`call_site_borrows`) plus the transitive claim the
-        //     pass-through enrichment derives
-        //     (`transitive_call_site_borrows`). The claim's key
-        //     predicate is `ghost_borrows_cell`'s: a dynamic displaced
-        //     key overlaps every borrower, and a borrower whose own
-        //     key is unknown overlaps every displaced key — the same
-        //     semantics the default lane's keeps are planned from.
-        // A locally constructed table stays exempt (the trap-3 mint
-        // flag covers the callee's STORED rows), and a parameter
-        // pass-through propagates the callee's fate into the enclosing
-        // fn's summary before the same claim test — the enclosing call
-        // site owns the verdict when no local claim forms here. The
-        // walk's own fixpoint enrichment owns the authoritative
-        // transitive records; this merge is the checker-side mirror
-        // (monotone unions, so recursion SCCs converge, bounded by
-        // `refuse_table_cycles` for table-carrying cycles).
-        //
-        // A divergent dispatch rides this per target (the dispatch's
-        // per-target route), which IS the joined verdict: the site
-        // refuses iff ANY target's check fires.
         if !in_divergent {
             let summary = self.fn_summaries.get(&fn_ptr).cloned().expect(
                 "a compiled call's summary — the once-guard body check \
@@ -235,11 +169,6 @@ impl Checker {
                 let Expr::Identifier { name: aname, .. } = arg else {
                     return Err(w1_refusal(name, p));
                 };
-                // The capture-channel face: the argument rides the
-                // current compiled fn's env — its housing lives
-                // outside this frame, so the callee's displacement
-                // would cross it. Stage 1 keeps this walled (the
-                // env-face keep is Stage 2's).
                 if let Some(cfn) = self.checking_compiled
                     && self
                         .ctx
@@ -255,14 +184,6 @@ impl Checker {
                 }
             }
         }
-        // Card F6a hardening (compile-diff RC-1b): the call's type is
-        // the body check's OWN verdict. `def` was cloned before the
-        // once-guard body check, whose fn_defs.ret write-back is the
-        // only reader the compiled path trusts (the boundary-seed early
-        // return skips the finish-time resolution) — returning the
-        // stale clone typed every first-dispatch call result with the
-        // fresh Unknown seed, and any expression that read the result
-        // (an index, a field) refused "cannot index ?" or typed loose.
         let ret = self
             .fn_defs
             .get(&fn_ptr)
@@ -271,9 +192,6 @@ impl Checker {
         Ok(lat.resolve(&ret))
     }
 
-    /// The once-guard body check: the inline expansion's frame/return
-    /// machinery, MINUS the instance minting (no `instances` entry, no
-    /// `instance_stack` push, no `children` filing, no event cursor).
     fn check_compiled_body(
         &mut self,
         lat: &mut UnknownStore,
@@ -283,28 +201,7 @@ impl Checker {
         arg_tys: &[Ty],
     ) -> Result<(), Diagnostic> {
         let body = def.body();
-        // Card F6b Stage 2b (the Ruling 4 lift): fn literals inside a
-        // compiled body are now FULL MEMBERS — an inner closure's
-        // creation binds through the same LocalDecl face (FnDef,
-        // capture set, the creation-site env face), its calls dispatch
-        // through the compiled route (the once-guard body check
-        // nests), and its fat-closure joins ride the Stage-2a
-        // machinery inside this frame. The S3 walls below (the frame
-        // borrow probe, the capture-channel walls, W1, W7) keep every
-        // ownership hole armed verbatim.
 
-        // Card F6a hardening (compile-diff S3): the frame-borrow probe.
-        // The compiled body is shared by every call site, and the
-        // displacement / release / park verdicts over its tables'
-        // rows are per-inline-instance solve outputs — for a compiled
-        // body they do not exist. The probe classifies each local
-        // against the frame's caller-owned tables (table-typed
-        // parameters and env-face captures) and their alias chains,
-        // and refuses the mutation shapes whose ownership verdict
-        // would have to cross the frame (F7's interprocedural
-        // ownership summaries). UNGATED on the surface mode: every
-        // compiled fn rides this path — a recursive fn's compiled
-        // dispatch under `--compile=auto` carries the same holes.
         let mut borrow_probe = FrameBorrowProbe::new(
             &def.params,
             arg_tys,
@@ -317,16 +214,6 @@ impl Checker {
             let mut diags = std::mem::take(&mut borrow_probe.diags);
             return Err(diags.remove(0));
         }
-        // Card F7 Stage 1: the fn-level summary the call-site wall
-        // (W1) reads at every dispatch — per parameter position, the
-        // displacement keys the walk recorded for this fn's own
-        // stores plus the transitive enrichment (its compiled
-        // callees' stores through pass-through arguments), whether
-        // any of those stores ride inside a loop, and the parameter's
-        // table-typedness. The facts are the same records the
-        // call-site claims are computed from, so the summary and the
-        // claims can never disagree. Checker-internal (dump-excluded,
-        // N1–N4).
         let mut summary = FnSummary {
             params: Vec::with_capacity(def.params.len()),
         };
@@ -363,17 +250,6 @@ impl Checker {
         let rep = self.ctx.compiled_scc.get(&fn_ptr).copied();
 
         // NOTE: `inline_stack` is deliberately NOT pushed here. The
-        // inline-chain name-resolution tier reads the TOP of that
-        // stack — a fn literal's creation-time chain names its
-        // SIBLINGS as non-fn bindings when the sibling's assignment
-        // postdates the literal (the `local even, odd; even =
-        // function... odd = function...` spelling), so pushing would
-        // shadow the root fn home and every sibling call inside the
-        // body would refuse. Every call to a marked fn inside the body
-        // dispatches through the compiled route anyway (its site is in
-        // `compiled_calls`), so no inline re-expansion can reach a
-        // recursive fn from here; the lowerer's DAG panic remains the
-        // structural backstop for override shapes.
         self.expansion_frame_bases.push(self.frames.len());
         self.expansion_params.push(def.params.clone());
         let break_base = self.expansion_break_bases.last().copied().unwrap_or(0) + self.loop_depth;
@@ -413,16 +289,6 @@ impl Checker {
         self.env_overrides.pop();
         self.expansion_envs.pop();
 
-        // Ruling 3 (Card F6b Stage 2b, the lift): a compiled fn may
-        // return a closure ONLY when every returned target is
-        // CAPTURE-FREE — the env word is null for every target, so the
-        // single ptr return carries the fn word and the caller pairs
-        // it with a null env (zero allocations, the D5 return ABI). A
-        // CAPTURING return keeps the Ruling 3 wall (F7): the callee's
-        // env housing would cross the frame boundary. The accepted
-        // targets join `divergent_targets` — the lowering union's
-        // "fns some dispatch may reach" set — so the `@alm_fn_N`
-        // define the fn word names exists.
         if matches!(ret, Ty::Closure(_) | Ty::ClosureSet(_)) {
             let targets: Vec<NodeId> = match &ret {
                 Ty::Closure(n) => vec![*n],
@@ -430,11 +296,6 @@ impl Checker {
                 _ => unreachable!("the match above narrowed the closure tys"),
             };
             let capturing = targets.iter().any(|t| {
-                // Card F6b Stage 2b round 2 (the hardening): the face
-                // alone can miss a capturing target whose compiled env
-                // face was never ensured (an uncalled target) — the
-                // walk's own capture set is complete before any
-                // checking, so it answers too.
                 self.env_faces.get(t).is_some_and(|f| !f.is_empty())
                     || self.ctx.fn_captures.get(t).is_some_and(|c| !c.is_empty())
             });
@@ -446,31 +307,18 @@ impl Checker {
             }
             self.divergent_targets.extend(targets.iter().copied());
         }
-        // Ruling 5: record the member's return type for the
-        // finish-time table-cycle check (resolved then).
         if let Some(rep) = rep {
             self.cycle_call_tys
                 .entry(rep)
                 .or_default()
                 .push(ret.clone());
         }
-        // Card F6a: the resolved return rides back into the fn's
-        // FnDef — the compiled lowerer reads `fn_defs.ret` directly
-        // (the inline path reads per-instance rets), and the
-        // boundary-seed early return skips the finish-time resolution
-        // for programs that never read `arg`. Compiled fns only: the
-        // marks stay empty on every sealed compile, so the facts bytes
-        // are unchanged there.
         if let Some(d) = self.fn_defs.get_mut(&fn_ptr) {
             d.ret = ret;
         }
         Ok(())
     }
 
-    /// Stamp the env face a compiled body reads its captures through.
-    /// The create_closure recipe (captures resolve while alive; depths
-    /// and generations stamp from the collection), keyed so a face an
-    /// earlier value-read created is kept and merely completed.
     pub(super) fn ensure_compiled_env_face(
         &mut self,
         lat: &mut UnknownStore,
@@ -487,8 +335,6 @@ impl Checker {
             .cloned()
             .unwrap_or_default();
         if caps.is_empty() {
-            // The empty face must EXIST: the lowerer's compiled call
-            // reads it for the null-vs-mint choice (Ruling 1).
             self.env_face_depths.insert(fn_ptr, BTreeMap::new());
             self.env_face_gens.insert(fn_ptr, BTreeMap::new());
             self.env_faces.insert(fn_ptr, BTreeMap::new());
@@ -515,16 +361,6 @@ impl Checker {
                 name: cap.as_str().into(),
                 generation: g,
             };
-            // Card F6a hardening (compile-diff RC-1): the face types the
-            // CREATION-site capture stamp — the same tier order the
-            // inline capture declaration reads (capture_tys first,
-            // expand_call.rs's declaration tiers) — never the live
-            // call-site resolution alone, which a root rebind, a
-            // shadow, or the body's own sub-walk records can taint
-            // under the bare name. capture_tys already folded the
-            // creation-time displaced verdict in (impl_core's stamp
-            // prefers displaced), so the displaced lookup below stays
-            // the fallback for a capture the stamp never typed.
             let ty = match self.capture_tys.get(&fn_ptr).and_then(|m| m.get(cap)) {
                 Some(ty) => Ok(ty.clone()),
                 None => match self.displaced.get(&key) {
@@ -541,11 +377,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Ruling 5: the per-SCC union face. Every member of a mutual
-    /// recursion group carries the SAME env (the one creation mint),
-    /// whose key set is the union of the members' faces; a member
-    /// declares views only for the names it reads. A union capture not
-    /// in scope at a member's creation refuses cleanly.
     pub(super) fn apply_scc_union_face(
         &mut self,
         lat: &mut UnknownStore,
@@ -595,24 +426,6 @@ impl Checker {
                 gens.entry(n).or_insert(g);
             }
         }
-        // Scope availability (round 2, audit fix 3): every union
-        // capture must resolve at EVERY member's CREATION site. The
-        // old `t.is_some()` test was a tautology — the union loop
-        // above inserts `Some(t)` for every face entry, so the
-        // refusal was dead code. Two real checks replace it:
-        // (1) the capture's NAME was visible at the member's literal —
-        //     the walk's creation chain (`fn_def_sites`) names every
-        //     binding alive there (root fn homes are excluded from the
-        //     chain, but a name that since became a root home had its
-        //     root cell live all along, so the root-home map rescues
-        //     it);
-        // (2) a member that READS the capture reads THE SAME binding
-        //     the union unified — same declaring depth, same
-        //     generation (two members reading different generations of
-        //     one name would otherwise share one env cell).
-        // A member created before `local x = 1` whose sibling captures
-        // `x` refuses here, before the lowerer's env mint can reach
-        // the uninitialized slot.
         for n in union.keys() {
             let d = depths.get(n).copied().unwrap_or(0);
             let g = gens.get(n).copied().unwrap_or(0);
@@ -667,10 +480,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Ruling 5's finish-time check: a mutual-recursion cycle whose
-    /// intra-cycle flows carry TABLES refuses (the cross-frame row
-    /// ownership needs the two-pass summary fixpoint; scalar and
-    /// env-read flows compile).
     pub(super) fn refuse_table_cycles(&mut self, lat: &mut UnknownStore) {
         let mut reps: Vec<NodeId> = self.cycle_call_tys.keys().copied().collect();
         reps.sort();
@@ -685,11 +494,6 @@ impl Checker {
             if members.len() < 2 {
                 continue;
             }
-            // Round 2 (audit fix 4): the table may also ride a
-            // PARAMETER across the cycle — inspect every member's
-            // fixed signature, so a table-carrying mutual cycle
-            // refuses whether the table rides a return value or a
-            // parameter.
             for m in &members {
                 let sig = self
                     .fn_defs
@@ -719,31 +523,7 @@ impl Checker {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Card F6b Stage 1: the multi-target (fat-closure) dispatch
-    // helpers — DORMANT under the Stage-1 guards (the mono-callee law
-    // still holds at every call site: `lower_compiled_call` demands
-    // exactly one callee). Stage 2's divergent-target dispatch invokes
-    // these over the call's target set. Every lookup here is
-    // TELEMETRY-FREE: the helpers read the checker's own maps
-    // (`fn_defs`, `fn_summaries`) and never touch
-    // `resolve_fn_binding` — no omni event can move (the F4 census
-    // law). The target set is the caller's CALL-SITE-ORDERED slice: no
-    // NodeId/PointId ordering participates in any verdict and no new
-    // fact family is minted (N1–N4); nothing here writes the shape
-    // facts, so the dumps stay byte-identical.
-    // ------------------------------------------------------------------
-
-    /// The multi-target signature law: every target's fixed signature
-    /// must accept the call's argument types, and the targets' return
-    /// types must unify to ONE return type — the `<ret>` the uniform
-    /// indirect dispatch binds. A target with no fixed signature
-    /// refuses (a compiled body needs its parameter types — the same
-    /// law `lower_compiled_fn` enforces). With one target this is the
-    /// mono path's own check, verbatim; the return-unify step rides
-    /// the lattice's own laws (a divergent pair of closure returns
-    /// still refuses until Stage 2 rules their value-level join).
-    #[allow(dead_code)] // Card F6b Stage 2 hookup: the divergent-target dispatch
+    #[allow(dead_code)]
     pub(super) fn targets_signature(
         &mut self,
         lat: &mut UnknownStore,
@@ -782,14 +562,6 @@ impl Checker {
         Ok(ret.unwrap_or_else(|| lat.fresh()))
     }
 
-    /// Card F7 Stage 1: the checker-side transitive merge — a
-    /// pass-through argument makes the callee's param-store fates the
-    /// enclosing fn's own. The walk's fixpoint enrichment owns the
-    /// authoritative records (the summary mint reads them), so this
-    /// union is a defense-in-depth mirror: monotone (set unions, a
-    /// boolean or), convergent over recursion SCCs, and inherited
-    /// stores always land in the may-displace bucket (the walk's arm
-    /// depth owns the precise placement).
     fn merge_param_fate(
         &mut self,
         outer: NodeId,
@@ -798,10 +570,6 @@ impl Checker {
         callee_pos: usize,
     ) {
         if callee == outer {
-            // A self-call's fates are the fn's own summary — the
-            // walk's enrichment already carries the self-cycle's
-            // propagation, and merging a summary into itself
-            // mid-check would read an in-progress map.
             return;
         }
         let Some(fate) = self
@@ -827,18 +595,6 @@ impl Checker {
         f.loop_nested |= fate.loop_nested;
     }
 
-    /// Card F6b Stage 2a: the DIVERGENT dispatch — a call whose callee
-    /// value holds two or more fn literals (the W6 lift's
-    /// `Ty::ClosureSet`). The call's arguments check ONCE; each target
-    /// then rides the mono compiled-call route verbatim (signature
-    /// fix/enforce, the env face, the capture-channel walls, the
-    /// once-guard body check, the W1 wall, the `call_fns` set), so the
-    /// dispatch is exactly as sound as its targets. The call's type is
-    /// the targets' UNIFIED return (the uniform indirect dispatch
-    /// binds one `<ret>`), and the callee name registers as a
-    /// compiled-fn alias so the W7' root-stream tracker covers the
-    /// dispatch's fresh-table returns. TELEMETRY-FREE: no
-    /// `resolve_fn_binding`, no omni events.
     pub(super) fn expand_divergent_call(
         &mut self,
         lat: &mut UnknownStore,
@@ -852,12 +608,6 @@ impl Checker {
         for a in args {
             arg_tys.push(self.check_expr(lat, a)?);
         }
-        // Card F6b Stage 2a (the witness): the dispatch's site and its
-        // merge-ordered targets are the fact the lowerer's mark union
-        // and routing read. `call_fns` accumulates across inline
-        // instances (a site keyed by its AST node is shared), so it can
-        // name a multi-entry set for a per-instance MONO site — these
-        // two are populated ONLY where the value's type was the set.
         self.divergent_calls.insert(expr.id(), targets.to_vec());
         self.divergent_targets.extend(targets.iter().copied());
         let mut ret: Option<Ty> = None;
@@ -877,10 +627,6 @@ impl Checker {
                 Some(prev) => {
                     if *prev != r {
                         lat.unify(prev, &r)?;
-                        // Card F6b Stage 2a (the audit fix): the
-                        // unification may MERGE two divergent closures —
-                        // the flow type is the JOIN of the RESOLVED
-                        // pair, never the raw right operand.
                         let p_res = lat.resolve(prev);
                         let r_res = lat.resolve(&r);
                         let divergent = matches!(&p_res, Ty::Closure(_) | Ty::ClosureSet(_))
@@ -895,28 +641,12 @@ impl Checker {
                 }
             }
         }
-        // Card F7 Stage 1 (W1): the JOINED wall over the dispatch's
-        // target set. The per-target rides above check with their own
-        // summaries but skip the wall (the walk's call-site claim is
-        // keyed by the callee home the walk resolved — one of the
-        // targets — so a per-target lookup can miss). Here the fates
-        // join across ALL targets: the site refuses iff ANY target
-        // stores a position whose keys this site's argument binding is
-        // claimed at, under ANY target's claim entry. The targets'
-        // summaries exist (their body checks just ran), so the join is
-        // the dispatch's real verdict.
         self.w1_divergent_wall(lat, expr, name, targets, args, &arg_tys)?;
 
-        // The W7' root-stream tracker keys compiled dispatches through
-        // the alias set; a divergent dispatch's targets are all
-        // compiled (their bodies just checked), so the name joins it.
         self.compiled_fn_aliases.insert(name.to_string());
         Ok(ret.unwrap_or_else(|| lat.fresh()))
     }
 
-    /// Card F7 Stage 1: the divergent dispatch's joined W1 wall — the
-    /// mono wall's per-argument logic with the fates and the claim
-    /// lookups joined across the target set.
     fn w1_divergent_wall(
         &mut self,
         lat: &mut UnknownStore,
@@ -927,10 +657,6 @@ impl Checker {
         arg_tys: &[Ty],
     ) -> Result<(), Diagnostic> {
         for (i, arg) in args.iter().enumerate() {
-            // Per target: its own param name at this position and its
-            // own fate — the claims are keyed by the callee's param
-            // NAME, and two targets may spell position i differently
-            // (the positional union law).
             let mut per_target: Vec<(NodeId, String, super::ParamFate)> = Vec::new();
             for ptr in targets {
                 let Some(fate) = self
@@ -979,8 +705,6 @@ impl Checker {
             let Expr::Identifier { name: aname, .. } = arg else {
                 return Err(w1_refusal(name, p));
             };
-            // The capture-channel face, joined: the argument rides the
-            // current compiled fn's env — Stage 1 keeps this walled.
             if let Some(cfn) = self.checking_compiled
                 && self
                     .ctx
@@ -1002,18 +726,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Card F7 Stage 1 Round 2: the shared borrower-claim verdict —
-    /// the ONE intersection check both the mono wall and the dispatch's
-    /// joined wall run: the walk's per-callee claims and the transitive
-    /// claims under each (callee home, param name) pair, plus the site
-    /// borrower census with its two wildcard faces (a dynamic displaced
-    /// key overlaps every claimed key; a dynamic borrower overlaps
-    /// every displaced key). A mono compiled call whose callee the walk
-    /// could not resolve to a single fn home (a Ruling-3 capture-free
-    /// returned fn bound to a local, among them) has no per-callee
-    /// claim entry — the census is its claim source — so sharing this
-    /// helper keeps the mono route and the dispatch route equally
-    /// walled.
     fn w1_claim_hits(
         &self,
         site: NodeId,
@@ -1053,14 +765,6 @@ impl Checker {
     }
 }
 
-// ---------------------------------------------------------------- frame-borrow probe
-
-/// Card F6a hardening (compile-diff S3): how a compiled body's local
-/// relates to the frame's caller-owned tables. Table-typed parameters
-/// and env-face captures ride the caller's frame; the displacement,
-/// release, and park verdicts over their rows are per-inline-instance
-/// solve outputs and do not exist for the shared compiled body (F7's
-/// interprocedural ownership summaries).
 #[derive(Clone, Copy, PartialEq)]
 enum FrameOrigin {
     Param,
@@ -1069,34 +773,15 @@ enum FrameOrigin {
 
 #[derive(Clone, Copy, PartialEq)]
 enum FrameKind {
-    /// A table whose housing lives in the caller's frame: a table
-    /// parameter, a table-typed env capture, or a local alias chain
-    /// of one.
     Frame(FrameOrigin),
-    /// A local bound to a row read out of a frame table (`local r =
-    /// t[0]`) — the borrower lives in this frame, the housing does
-    /// not.
     FrameRow,
-    /// A local bound to a call result — its ownership contract is
-    /// interprocedural.
     CallResult,
     Other,
 }
 
-/// The one-pass probe over a compiled body. Collects the refusals
-/// (the first one becomes the compile's diagnostic) and the fn-level
-/// fact the call-site wall reads at every dispatch: the table-typed
-/// parameters the body stores rows into.
 struct FrameBorrowProbe {
     scopes: Vec<BTreeMap<String, FrameKind>>,
-    /// (base, key-spelling) -> the same-frame locals borrowing the
-    /// slot's row; a later store over the slot displaces a borrowed
-    /// row (W7). A nil rebind of the borrower retires its claims.
     borrowed: BTreeMap<(String, String), BTreeSet<String>>,
-    /// local -> the frame's canonical root binding the local aliases
-    /// (a param or capture name; seeds map to themselves). The
-    /// stored-param fact records the ROOT's name, so an alias-chain
-    /// store credits the parameter the call site bound.
     frame_root: BTreeMap<String, String>,
     cond_depth: usize,
     diags: Vec<Diagnostic>,
@@ -1154,9 +839,6 @@ impl FrameBorrowProbe {
         }
     }
 
-    /// A row read out of `obj`'s table: the declared local becomes the
-    /// slot's same-frame borrower (W7's subject), and the local's own
-    /// kind follows the base.
     fn note_borrow(&mut self, obj: &Expr, kspel: &str, borrower: &str) -> FrameKind {
         let Some(base) = Self::base_name(obj) else {
             return FrameKind::Other;
@@ -1264,10 +946,6 @@ impl Visitor for FrameBorrowProbe {
                 }
             }
             FrameKind::FrameRow if self.cond_depth == 0 => {
-                // The retirement is unconditional ONLY on a
-                // straight-line path: inside a conditional arm the
-                // borrow may survive (the arm may not run), so the
-                // claim stands and a later store still refuses (W7).
                 self.retire_borrower(name);
             }
             FrameKind::FrameRow => {}
@@ -1302,9 +980,6 @@ impl Visitor for FrameBorrowProbe {
         if let Some(base) = Self::base_name(obj) {
             match self.kind_of(&base) {
                 FrameKind::Frame(_) => {
-                    // W4: parking a frame table into a slot moves a row
-                    // whose owner stays in the caller's frame (the p5c
-                    // interproc move law's compiled face).
                     if let Expr::Identifier { name: v, .. } = value
                         && matches!(self.kind_of(v), FrameKind::Frame(_))
                     {
@@ -1315,12 +990,6 @@ impl Visitor for FrameBorrowProbe {
                         )));
                         return Ok(());
                     }
-                    // W2: a fresh row stored into a caller-owned CAPTURE
-                    // (or its alias) displaces the slot's occupant — the
-                    // displaced row's verdict is per-inline-instance.
-                    // The param-origin stores' law is the call-site wall
-                    // (W1), whose mint flag covers locally constructed
-                    // arguments.
                     if matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
                         && matches!(value, Expr::TableCtor { .. })
                     {
@@ -1335,9 +1004,6 @@ impl Visitor for FrameBorrowProbe {
                     }
                 }
                 FrameKind::FrameRow => {
-                    // W2 (row alias): a fresh row stored through a row
-                    // read of a frame table mutates the caller-housed
-                    // row itself.
                     if matches!(value, Expr::TableCtor { .. }) {
                         self.diags.push(Diagnostic::ty(format!(
                             "a compiled fn stores through the borrowed row \
@@ -1350,8 +1016,6 @@ impl Visitor for FrameBorrowProbe {
                 }
                 _ => {}
             }
-            // W7: a same-frame borrow of this slot followed by a store
-            // displaces a row a local of this frame still borrows.
             if self
                 .borrowed
                 .keys()
@@ -1423,12 +1087,6 @@ impl Visitor for FrameBorrowProbe {
         _id: NodeId,
     ) -> Result<(), Self::Break> {
         walk_expr(self, condition)?;
-        // Each arm walks against the PRE-ARM borrow set and root map:
-        // a then-arm borrow must not bleed into the else arm, and an
-        // arm's inner-scope aliases die with the arm. The arms' NEW
-        // borrows union afterwards — the store after the `if` cannot
-        // know which arm ran, so a borrow minted on either path
-        // stands.
         self.scopes.push(BTreeMap::new());
         self.cond_depth += 1;
         let roots = self.frame_root.clone();
@@ -1468,15 +1126,10 @@ impl Visitor for FrameBorrowProbe {
         _body: &[Stmt],
         _id: NodeId,
     ) -> Result<(), Self::Break> {
-        // Ruling 4 refuses fn literals inside compiled bodies before
-        // this probe runs; the probe never descends into one.
         Ok(())
     }
 }
 
-/// Card F7 Stage 1: the W1 refusal — the wall's own wording, unchanged
-/// from the blanket wall's, so the 15 remaining allowlist entries in
-/// `test.lua` keep matching their cases without churn.
 fn w1_refusal(name: &str, p: &str) -> Diagnostic {
     Diagnostic::ty(format!(
         "the compiled fn '{name}' stores into its parameter \

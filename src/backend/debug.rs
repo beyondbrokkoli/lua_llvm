@@ -18,8 +18,6 @@ pub(super) fn llvm_bytes(bytes: &[u8]) -> String {
 
 pub(super) const DI_FILE: usize = 3;
 pub(super) const DI_CU: usize = 4;
-/// The root `@alm_exec` subprogram's node — its metadata stays pinned
-/// byte-for-byte; compiled fns mint their own subprograms below it.
 pub(super) const DI_SP: usize = 5;
 const DI_FN_TY: usize = 6;
 const DI_PTR_TY: usize = 7;
@@ -33,18 +31,7 @@ const DI_VAR_BASE: usize = 15;
 pub(super) struct DebugMeta {
     defs: String,
     next: usize,
-    /// Card F6a (audit fix 1): location nodes keyed PER SUBPROGRAM —
-    /// `(sp, line, col)`. A compiled fn whose body hits the same
-    /// source line/column as the root (e.g. a bind flush's `(1, 1)`
-    /// fallback) must mint its own `!DILocation` scoped to its own
-    /// `DISubprogram`, never reuse the root's `!5`-scoped node. The
-    /// root's entries key on `DI_SP`, so the minting order (and every
-    /// node id the sealed locks name) is unchanged.
     locs: HashMap<(usize, u32, u32), usize>,
-    /// Card F6a: local-variable nodes keyed per subprogram scope —
-    /// two fns declaring a same-named binding mint distinct nodes.
-    /// The root's entries key on `DI_SP`, so the minting order (and
-    /// every node id the sealed locks name) is unchanged.
     vars: HashMap<(usize, String), usize>,
 }
 
@@ -100,9 +87,6 @@ impl DebugMeta {
         self.loc_node_in(DI_SP, loc)
     }
 
-    /// Card F6a: a location scoped to the given subprogram — the root
-    /// path (`loc_node`) pins `DI_SP` byte-for-byte; compiled fn
-    /// bodies scope their locations to their own DISubprogram.
     pub(super) fn loc_node_in(&mut self, sp: usize, loc: SourceLoc) -> usize {
         let key = (sp, loc.line, loc.col);
         if let Some(&id) = self.locs.get(&key) {
@@ -118,9 +102,6 @@ impl DebugMeta {
         id
     }
 
-    /// Card F6a: a distinct DISubprogram for one compiled fn. The
-    /// name/linkage carry the fn's symbol; the type rides the shared
-    /// `ptr, ptr` subroutine type (env-first, one return).
     pub(super) fn fn_subprogram(&mut self, symbol: &str) -> usize {
         let id = self.next;
         self.next += 1;
@@ -133,9 +114,6 @@ impl DebugMeta {
         id
     }
 
-    /// Card F6a: a local-variable node scoped to the given subprogram —
-    /// the root's binds pass `DI_SP` (the sealed node numbering), a
-    /// compiled fn its own DISubprogram.
     fn var_node_in(&mut self, sp: usize, bind: &DbgBind) -> usize {
         let key = (sp, bind.name.clone());
         if let Some(&id) = self.vars.get(&key) {
@@ -207,8 +185,6 @@ pub(super) fn flush_binds(
     flush_binds_in(code, decls, dbg, binds, DI_SP);
 }
 
-/// Card F6a: the bind flush scoped to a subprogram — compiled fn
-/// bodies scope their variables and locations to their own node.
 pub(super) fn flush_binds_in(
     code: &mut String,
     decls: &mut Used,

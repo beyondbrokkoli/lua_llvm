@@ -12,15 +12,6 @@ pub enum Ty {
     Async,
     Any,
     Closure(NodeId),
-    /// Card F6b Stage 2a (the W6 lift): the DIVERGENT closure join —
-    /// two or more fn literals meeting at one value (an `if`/`else`
-    /// pair of assignments, a loop-carried rebind). The vec is in
-    /// MERGE ORDER (the order the targets joined — source order), not
-    /// NodeId order (N1–N4): every verdict over it (signature
-    /// enforcement, fact unions, dispatch) is order-independent, and
-    /// dumps render the targets' source lines. The single-target
-    /// `Closure(NodeId)` fast path is untouched — static mono calls
-    /// never see this variant.
     ClosureSet(Vec<NodeId>),
     Unknown(usize),
     Conflict,

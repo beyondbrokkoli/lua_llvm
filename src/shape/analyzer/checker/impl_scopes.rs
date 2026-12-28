@@ -51,12 +51,6 @@ impl Checker {
         self.frames.pop();
     }
 
-    /// Card F6b Stage 2a polish (Fix C): the binding coordinate a READ
-    /// or REBIND of `name` addresses — the innermost frame holding the
-    /// name, or the root sentinel when no frame holds it (root-stream
-    /// bindings ride `top`). Owned by the fn whose body is being
-    /// checked, so sibling and nested bodies' same-name bindings never
-    /// share an entry. Never calls `resolve_fn_binding` (the N-law).
     pub(super) fn flow_coord_read(&self, name: &str) -> BindingCoord {
         (
             self.checking_compiled.or(self.inline_stack.last().copied()),
@@ -68,13 +62,6 @@ impl Checker {
         )
     }
 
-    /// Card F6b Stage 2a polish (Fix C): the binding coordinate a
-    /// DECLARATION addresses — the frame the new binding lands in
-    /// (the innermost open frame), or the root sentinel. The read and
-    /// decl coordinates coincide for every binding a read can reach:
-    /// a fresh declaration lands in the innermost frame and stays the
-    /// innermost holder until a deeper frame shadows it (with its own
-    /// coordinate).
     pub(super) fn flow_coord_decl(&self, name: &str) -> BindingCoord {
         (
             self.checking_compiled.or(self.inline_stack.last().copied()),
@@ -94,16 +81,6 @@ impl Checker {
         ty: Ty,
         key: Option<BindingKey>,
     ) -> Result<(), Diagnostic> {
-        // Card F6b Stage 2a: a fresh declaration supersedes any
-        // divergent flow the name carried. Card F6b Stage 2a polish
-        // (Fix C): the clear rides the NEW binding's coordinate — a
-        // shadowing declaration never wipes an outer binding's entry,
-        // and a reused slot (a sibling body's same-name local) clears
-        // the stale entry it replaces. Card F6b Stage 2b (the audit
-        // hygiene): the name's FIRST FN HOME is superseded too — a
-        // redeclared slot's stale home cannot witness a later rebind.
-        // The decl-path stamp runs AFTER this clear (LocalDecl stamps
-        // post-declare), so the fresh literal's own home survives.
         let coord = self.flow_coord_decl(&name);
         self.divergent_flow_tys.remove(&coord);
         self.original_homes.remove(&coord);
@@ -169,14 +146,6 @@ impl Checker {
             .find_map(|f| f.types.get(name).cloned())
     }
 
-    /// Card F4: the conservative boxing proxy — does ANY accepted fn
-    /// capture this name (the walk's capture sets are precomputed)?
-    /// A captured carrier rides a box whose slot rewrites per path,
-    /// so a join-carried closure rebind onto it has no dominating env
-    /// register to fold; the assign face's residual refuses those.
-    /// The proxy over-approximates (a capture in a never-executed fn
-    /// counts too) — every shape it refuses was already refused at
-    /// baseline, so the lift stays drift-free by construction.
     pub(super) fn name_is_boxed_capture(&self, name: &str) -> bool {
         self.ctx
             .fn_captures
@@ -189,12 +158,6 @@ impl Checker {
         lat: &mut UnknownStore,
         name: &str,
     ) -> Result<Ty, Diagnostic> {
-        // Card F6b Stage 2a: the DIVERGENT FLOW override — the arm/loop
-        // rebind lift's join rides this map (it persists across the
-        // interleave's per-statement snapshots, which the frame/top
-        // writes do not). Card F6b Stage 2a polish (Fix C): the read
-        // rides the name's binding coordinate — a shadowed or
-        // sibling-fn `f` never answers for another binding.
         if let Some(ty) = self.divergent_flow_tys.get(&self.flow_coord_read(name)) {
             return Ok(ty.clone());
         }
@@ -257,8 +220,6 @@ impl Checker {
     }
 
     pub(super) fn var_type_callable(&mut self, lat: &mut UnknownStore, name: &str) -> Option<Ty> {
-        // Card F6b Stage 2a: the DIVERGENT FLOW override (see var_type;
-        // Fix C keys it by the binding coordinate).
         if let Some(ty) = self.divergent_flow_tys.get(&self.flow_coord_read(name)) {
             return Some(ty.clone());
         }

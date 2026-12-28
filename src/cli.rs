@@ -256,8 +256,6 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             continue;
         }
         if let Some(raw) = arg.strip_prefix("--compile=") {
-            // Card F6a: the compilation-mode seam — pipeline
-            // configuration (like --module-root), not a surface law.
             surface.compile_mode = match raw {
                 "auto" => crate::surface::CompileMode::Auto,
                 "inline" => crate::surface::CompileMode::Inline,

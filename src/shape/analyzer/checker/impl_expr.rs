@@ -45,14 +45,6 @@ impl Checker {
                     }
                     let ty = self.check_expr(lat, e)?;
                     if let Ty::Closure(ptr) = ty {
-                        // Card F4: the Tier-1 mount escape guard is
-                        // LIFTED — a closure mounted into a record
-                        // literal inside an arm/loop rides no name, so
-                        // the lowerer carries it out on a null-armed
-                        // mount phi at the merge (a loop body's mounts
-                        // ride the latch carrier phi), and the
-                        // program-exit lift's drain names the joined
-                        // register — dominating on every path.
                         match key {
                             CtorKey::Str(field) => {
                                 let Some(&site) = self.ctx.sites.get(&expr.id()) else {
@@ -149,12 +141,6 @@ impl Checker {
                 Ok(elem)
             }
             Expr::Identifier { name, .. } => {
-                // Card F6b Stage 2a (the W6 lift): a name whose VALUE is
-                // a divergent closure set reads as that set — the value
-                // flows from its own register at the lowerer (no
-                // `creation_envs` mint: the join's fat pair already
-                // exists), and no fn-home resolution may collapse it to
-                // one target.
                 if let Ok(Ty::ClosureSet(_)) = self.var_type(lat, name) {
                     return self.var_type(lat, name);
                 }
@@ -411,13 +397,6 @@ impl Checker {
                     .expansion_params
                     .last()
                     .is_some_and(|ps| ps.iter().any(|p| p == &name));
-                // Card F6b Stage 2a (the W6 lift): a name whose VALUE
-                // is a divergent closure set dispatches through the fat
-                // value — the multi-target compiled dispatch — before
-                // any fn-home resolution can collapse it to one target.
-                // A shadowing PARAM whose type is the set dispatches too
-                // (the value route is the param's own); a non-set name
-                // falls through to the existing resolution untouched.
                 if let Some(Ty::ClosureSet(targets)) = self.var_type_callable(lat, &name) {
                     return self.expand_divergent_call(lat, expr, &name, &targets, args);
                 }

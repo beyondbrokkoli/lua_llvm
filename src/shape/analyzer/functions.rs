@@ -142,10 +142,6 @@ impl Analyzer {
         self.walk.resolve_fn(name)
     }
 
-    /// Card P3g: is `(owner, depth, name)` a CAPTURED binding — some
-    /// closure's capture census names it at this depth with this
-    /// declaring owner (the owner coordinate kills the cross-function
-    /// contamination of the old name/depth-only lookups)?
     pub(super) fn is_binding_captured(
         &self,
         owner: Option<NodeId>,
@@ -238,9 +234,6 @@ impl Analyzer {
                 )
             })
             .collect();
-        // Card P3g: the DECLARING owner per captured name — the
-        // owner-scoped coordinate every capture consumer resolves
-        // against (the capturer fn node keys the outer map).
         let capture_owners: BTreeMap<String, Option<NodeId>> = captures
             .iter()
             .map(|n| {
@@ -270,10 +263,6 @@ impl Analyzer {
             .filter(|n| params.contains(n))
             .collect();
         self.fn_store_params.insert(fn_ptr, stored);
-        // Card F7 Stage 1: this body's syntactic pass-through edges —
-        // the call sites whose argument resolves to one of this fn's
-        // parameters (the W1 transitive propagation's source facts).
-        // Static facts, recomputed identically on every fixpoint pass.
         self.fn_passthrough_sites
             .extend(collect_passthrough_sites(body, params));
         self.fn_rets.push(None);
@@ -281,9 +270,6 @@ impl Analyzer {
         self.fn_ret_reaches.push(BTreeSet::new());
         self.fn_walk.push((fn_ptr, params.to_vec()));
         self.fn_scope_entries.push(self.walk.scopes.len());
-        // Card P3g: the body's decls stamp THIS fn as their owner
-        // (popped on every path — the closure funnels errors through
-        // `result`).
         self.walk.owner_fn_stack.push(Some(fn_ptr));
         let mut result = Ok(());
         self.with_scope(|an| {
@@ -389,19 +375,8 @@ impl Analyzer {
         if severed.is_empty() {
             return;
         }
-        // O4a fix 3: the safe sever relaxation — a captured binding
-        // that is never rebound anywhere and whose cell is
-        // own-initialized cannot diverge from the closure's cell: the
-        // row is the same, the name's reads ride the same housing,
-        // and the box's free lanes hold without the poison. The
-        // Card-10 leak faces all ride a rebind or a borrower cell and
-        // keep their sever (measured: the eight corpus sever sites).
         severed.retain(|(_, cap)| !self.sever_relaxable(cap));
         for (d, cap) in &severed {
-            // Card F6a hardening (compile-diff S3): the plain sever
-            // verdict, before any alias-site visibility filter — the
-            // compiled capture wall reads it (the env-drain contract
-            // of a severed capture is per-creation).
             self.holds.capture_severed_all.insert(cap.clone());
             if let Ok((_, bind)) = self.resolve(cap) {
                 let sites: BTreeSet<usize> = bind
@@ -428,12 +403,6 @@ impl Analyzer {
         }
     }
 
-    /// O4a fix 3: is this capture's sever safe to drop? Two gates,
-    /// both conservative: the binding is never rebound anywhere in
-    /// the program (the pre-analysis walk's set), and its cell is
-    /// own-initialized (`prov` is `None` — no call/conditional
-    /// demotion; the borrower-cell faces' env-drain frees ride the
-    /// poison's `poisoned_cell_frees` and must keep it).
     fn sever_relaxable(&self, cap: &str) -> bool {
         if self.relax_ever_rebound.contains(cap) {
             return false;
@@ -471,13 +440,6 @@ impl Analyzer {
         }
     }
 
-    /// Card P1b: the MULTI-param mixed self-rebind face — the call's
-    /// ret-reaches set spans MORE than one parameter position and at
-    /// least one returned position's argument is the very name being
-    /// rebound. The ownership is mixed (the name's row or another
-    /// parameter's, per arm) and no single static free covers both
-    /// faces: the caller refuses (the runtime face was the
-    /// presence-test UAF on the self arm).
     pub(super) fn multi_param_self_returning_call(&self, expr: &Expr, name: &str) -> bool {
         let Some(fn_ptr) = self.expr_call_fn(expr) else {
             return false;
@@ -499,8 +461,6 @@ impl Analyzer {
         }
     }
 
-    /// Card P1: the call expression's mono callee fn node, when the
-    /// callee is a plain name resolving to exactly one.
     pub(super) fn expr_call_fn(&self, expr: &Expr) -> Option<NodeId> {
         match expr {
             Expr::Call { callee, .. } => match callee.as_ref() {
@@ -511,11 +471,6 @@ impl Analyzer {
         }
     }
 
-    /// Card P1: the self-returning call rebind face — the call
-    /// returns exactly ONE parameter position (its fn's ret-reaches
-    /// set is that single position) and that position's argument is
-    /// the very name being rebound. Whether the face is strict (no
-    /// fresh return) or mixed rides `fn_ret_fresh` at the caller.
     pub(super) fn self_returning_call(&self, expr: &Expr, name: &str) -> bool {
         let Some(fn_ptr) = self.expr_call_fn(expr) else {
             return false;

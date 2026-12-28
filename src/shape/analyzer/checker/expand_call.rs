@@ -20,17 +20,6 @@ impl Checker {
         call_through: bool,
         args: &[Expr],
     ) -> Result<Ty, Diagnostic> {
-        // Card F6a Stage 2: the compiled-call route dispatches first —
-        // the zero-instance path carries its own recursion contract
-        // (the once-guard body check), and every inline path keeps the
-        // W5 wall verbatim.
-        // Card F6b Stage 2b (the R3 lift): a call-through-closure site
-        // whose value resolves to a union-marked CAPTURE-FREE fn
-        // dispatches compiled too — the R3 returned closures ride the
-        // mono dispatch (the once-guard body check, the fixed
-        // signature, the fn-word value) instead of re-expanding the
-        // body at the call site. The site's mark rides the facts so
-        // the lowerer's route agrees.
         let is_compiled_call = self.ctx.compiled_calls.contains(&expr.id())
             || (call_through
                 && (self.ctx.compiled_fns.contains(&fn_ptr)
@@ -46,13 +35,6 @@ impl Checker {
             self.ctx.compiled_calls.insert(expr.id());
             return self.expand_compiled_call(lat, expr, name, fn_ptr, args);
         }
-        // Card F4 (W4): the call-through-capture resolution's escape —
-        // a capture that no longer resolves in the frames (its
-        // declaring block-local died with its scope) is carried by the
-        // escaped closure's ENV when the env face covers it: the route
-        // mounts the face instead of refusing (the p2d_6 do-local
-        // capture escape). A capture outside any env face keeps the
-        // verbatim refusal.
         let mut env_route = call_through;
         if !call_through
             && let Some(caps) = self.ctx.fn_captures.get(&fn_ptr)
@@ -142,12 +124,6 @@ impl Checker {
         let instance = self.mint_instance();
         let break_base = self.expansion_break_bases.last().copied().unwrap_or(0) + self.loop_depth;
         self.expansion_break_bases.push(break_base);
-        // P3d: the direct caller is whoever sits on the expansion stack
-        // right now (before the push below) — the frame whose body
-        // holds this call site and whose pre-call states the ancestor
-        // climbs must read first. The P2e `children` filing keeps its
-        // outermost anchor (`.first()` after the pop); this edge is the
-        // parallel direct chain the climbs consume.
         let direct_caller = self
             .instance_stack
             .last()
@@ -192,9 +168,6 @@ impl Checker {
             self.declare_var(lat, p.clone(), pty.clone(), Some(key))?;
             lat.unify(&pty, &aty)?;
         }
-        // Card F4 (W4): a mounted route declares its captures from the
-        // env face (the plain name-route's live-frame declarations
-        // below cannot resolve a dead block-local).
         if !env_route && let Some(depths) = self.ctx.fn_capture_depths.get(&fn_ptr).cloned() {
             for (n, &d) in &depths {
                 if def.params.contains(n) {
@@ -237,10 +210,6 @@ impl Checker {
         }
         self.push_return_ctx(def.ret.clone());
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
-        // Card F1: the callee's body-check frame base — a cond_floors
-        // entry at or above this base is an arm OF THIS CALLEE (its
-        // returns refuse), one below belongs to an outer caller (whose
-        // arms the callee legitimately outlives).
         self.fn_base_frames.push(self.frames.len());
         self.check_block(lat, body);
         self.fn_base_frames.pop();

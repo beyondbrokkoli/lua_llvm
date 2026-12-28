@@ -329,10 +329,6 @@ fn p26_desugar(stmts: Vec<Stmt>, name_counter: &mut usize, mint: &mut Mint) -> V
             ctor_idx.entry(names[0].clone()).or_insert(idx);
         }
     }
-    // The plan's fourth slot carries the fn expr's id — the origin the
-    // ctor-entry identifier will record — captured here, BEFORE the
-    // first loop moves the expr into the hoisted LocalDecl (H9's
-    // exact-target law rides on the pair).
     let mut hoist_plan: BTreeMap<usize, Vec<(String, String, usize, NodeId)>> = BTreeMap::new();
     for (&idx, (table, field)) in &sugar {
         if let Some(&ci) = ctor_idx.get(table) {

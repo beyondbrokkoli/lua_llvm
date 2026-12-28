@@ -287,9 +287,6 @@ pub(super) fn emit_table_get_trap<E: Repr>(
     seam: usize,
     decls: &mut Used,
 ) {
-    // Card 50: the key lane picks the trap face — a Str key rides the
-    // skey trap (the string-map miss fires the fatal; a hit returns the
-    // value), an Int key rides the dense OOB trap.
     let sym = match index {
         TableKey::Str(_) => SymId::TblGetTrapSkey,
         TableKey::Int(_) => SymId::TblGetTrap,
@@ -307,8 +304,6 @@ pub(super) fn emit_table_get_trap_store<E: Repr>(
     seam: usize,
     decls: &mut Used,
 ) {
-    // Card 50: the store-worded skey trap twin, keyed like the arith
-    // twin above.
     let sym = match index {
         TableKey::Str(_) => SymId::TblGetTrapStoreSkey,
         TableKey::Int(_) => SymId::TblGetTrapStore,
@@ -360,9 +355,6 @@ fn emit_table_get_trap_sym<E: Repr>(
     }
 }
 
-/// Card F6a: `cont_label` is the continuation's spelled label text —
-/// `b{id}` for the root body (the sealed text), `fn<i>_b<n>` inside
-/// compiled fns.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_table_set_fast<E: Repr>(
     table: &Reg<Ptr>,

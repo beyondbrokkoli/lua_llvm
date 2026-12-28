@@ -14,10 +14,6 @@ pub fn rejected_match_text(slice: &str, off: usize) -> String {
     }
 }
 
-// Card 76: the dot-needs-digits numerals normalize before from_str —
-// `.5` -> `0.5`, `5.` -> `5.0`, `1.e3` -> `1.0e3` (Rust's f64 grammar
-// wants a digit on at least one side of every dot). The slice always
-// carries exactly one dot: the regexes anchor it.
 fn dot_numeral_float(slice: &str) -> Option<f64> {
     let dot = slice.find('.')?;
     let after = &slice[dot + 1..];
@@ -33,15 +29,6 @@ fn dot_numeral_float(slice: &str) -> Option<f64> {
     s.parse().ok()
 }
 
-// Card 77: the hex-float parse — the mantissa's hex digits (before
-// and after the dot) accumulate into a u128; the value is mantissa ×
-// 2^(exp − 4·frac_len). Mantissas ≤ 2^53 are exact: the u128→f64
-// conversion of a small integer is exact and scaling by a power of
-// two shifts the exponent without touching the mantissa. Larger
-// mantissas round to 53 bits — round-to-nearest-even, the dropped
-// bits and any digits past the u128's 32-hex-digit capacity folding
-// into the decision (strtod's own rounding face). Extreme exponents
-// ride the edges (inf / 0, the measured 0x1p10000 face).
 fn hex_float(slice: &str) -> Option<f64> {
     let bytes = slice.as_bytes();
     let mut mant: u128 = 0;
@@ -50,7 +37,7 @@ fn hex_float(slice: &str) -> Option<f64> {
     let mut sticky = false;
     let mut exp: i64 = 0;
     let mut seen_dot = false;
-    let mut i = 2usize; // past the `0x`/`0X` the regex anchored
+    let mut i = 2usize;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'.' {
@@ -93,9 +80,6 @@ fn hex_float(slice: &str) -> Option<f64> {
             if d != 0 {
                 sticky = true;
             }
-            // the dropped digit's scale shifts the exponent: the kept
-            // mantissa represents the top 32 digits, each dropped
-            // digit sits one hex place lower
             exp += 4;
         }
         i += 1;
@@ -103,8 +87,6 @@ fn hex_float(slice: &str) -> Option<f64> {
     let e = exp - 4 * frac_len;
     let bits = 128 - mant.leading_zeros();
     let (m53, e53) = if bits <= 53 {
-        // exact: a u128 of ≤ 53 significant bits is representable in
-        // f64 — the cast has nothing to round
         (mant as f64, e)
     } else {
         let shift = bits - 53;
@@ -117,11 +99,8 @@ fn hex_float(slice: &str) -> Option<f64> {
         if round_up {
             m += 1;
         }
-        // m ≤ 2^53 (the carry tops out exactly at 2^53, still exact)
         (m as f64, e + i64::from(shift))
     };
-    // the clamp keeps a giant `p` exponent from truncating through
-    // i32; beyond ±100000 the power is certainly inf or 0
     let scale = 2f64.powi(e53.clamp(-100_000, 100_000) as i32);
     Some(m53 * scale)
 }
@@ -222,35 +201,13 @@ pub enum Token<'a> {
     Identifier(&'a str),
 
     #[regex(r"[0-9]+", |lex| lex.slice().parse().ok())]
-    // Card 77: the hex integer — a bare `0x`-led digit run lexes as
-    // ONE i64 (the Luas' integer face; `0x1e` is 30 — the `e` is a
-    // hex digit, the hex exponent is `p`). The i64 overflow dies the
-    // standing lexer error: the Luas split among THEMSELVES past
-    // 2^63 (lua5.4 wraps the hex integer, luajit goes float), so the
-    // overflow tail is an accepted oracle-split residual and the
-    // lexer error is alm's third behavior there (documented, never a
-    // wrong value).
     #[regex(r"0[xX][0-9a-fA-F]+", |lex| i64::from_str_radix(&lex.slice()[2..], 16).ok())]
     Integer(i64),
 
     #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().parse().ok())]
-    // Card 75: the exponent form — an int or frac mantissa rides one
-    // [eE][+-]?digits tail into ONE Float literal (the S7 residual:
-    // `1e18` used to split into Integer(1) + Identifier("e18")).
     #[regex(r"[0-9]+(\.[0-9]+)?[eE][+-]?[0-9]+", |lex| lex.slice().parse().ok())]
-    // Card 76: the dot-needs-digits forms — a leading dot (`.5`,
-    // `.5e-1`) and a trailing dot (`5.`, `1.e3`) lex as ONE Float
-    // literal. `\.[0-9]+` can never match where the next char is
-    // another dot, so `..` stays concat and spaced `1 ..5` is
-    // untouched; `1..5` now munches as two adjacent Float literals —
-    // the parser's syntax error, Lua's 'malformed number' class.
     #[regex(r"\.[0-9]+([eE][+-]?[0-9]+)?", |lex| dot_numeral_float(lex.slice()))]
     #[regex(r"[0-9]+\.([eE][+-]?[0-9]+)?", |lex| dot_numeral_float(lex.slice()))]
-    // Card 77: the hex floats — the dot form (0x.8, 0x1A.5, 0x1A.)
-    // and the p form (0x1p2, 0x1P+1). The dot form requires a dot so
-    // a pure hex integer never ties with it (0x1A stays an Integer);
-    // the p form requires exponent digits so `0x8p` still splits into
-    // the parser's syntax error (the Luas' 'malformed number' class).
     #[regex(
         r"0[xX]([0-9a-fA-F]+\.[0-9a-fA-F]*|\.[0-9a-fA-F]+)([pP][+-]?[0-9]+)?",
         |lex| hex_float(lex.slice())

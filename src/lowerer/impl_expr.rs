@@ -82,19 +82,6 @@ impl<'a> IrLowerer<'a> {
             }
             Expr::Call { callee, args, .. } => {
                 let call_ptr = expr.id();
-                // Card F6a: a compiled call lowers as a direct call —
-                // BEFORE the instance dispatch, because the checker's
-                // zero-instance route never mints kids for a compiled
-                // callee and the `kids.is_none()` lanes below would
-                // misfile the call into the ffi/builtin faces.
-                // Card F6b Stage 2a: a compiled dispatch routes first —
-                // and so does a GENUINE divergent dispatch: the site the
-                // checker WITNESSED (expand_divergent_call ran — the
-                // value's type was the set at the call). `call_fns` is
-                // never the witness: it accumulates across inline
-                // instances (one AST node, many instances), so a
-                // per-instance MONO site can carry a multi-entry set and
-                // must keep the instance route below.
                 if self.shape.compiled_calls.contains(&call_ptr)
                     || self.shape.divergent_calls.contains_key(&call_ptr)
                 {
@@ -238,35 +225,8 @@ impl<'a> IrLowerer<'a> {
                                         ty: owner.ty,
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
-                                        // O2.5 (F1): the view stands for
-                                        // the OWNER's binding — its
-                                        // declaring depth is the capture
-                                        // depth (the same key the walk's
-                                        // find-map records).
                                         decl_depth: *d,
-                                        // Card P3b: the cell view STANDS
-                                        // FOR the owner's boxed binding
-                                        // (its reg IS the owner's box
-                                        // register) — its lifetime
-                                        // belongs to the owner's scope,
-                                        // so a death keyed through the
-                                        // view lands on the OWNER's
-                                        // scope index, never on the
-                                        // callee's expansion scope
-                                        // (freeing a live owner's row
-                                        // mid-call).
                                         scope_idx: owner.scope_idx,
-                                        // Card P3c: the view-of-view
-                                        // inherits the env PROVENANCE
-                                        // — a non-escaped inner
-                                        // closure's capture of an
-                                        // env-mounted face stays
-                                        // env-owned (its keep-death
-                                        // defers to the env teardown,
-                                        // never to this expansion's
-                                        // pop, and its stand-in
-                                        // verification reads the same
-                                        // env's holder list).
                                         env_origin: owner.env_origin,
                                     }
                                 } else {
@@ -280,25 +240,7 @@ impl<'a> IrLowerer<'a> {
                                         layout: owner.layout,
                                         binding_gen: owner.binding_gen,
                                         decl_depth: *d,
-                                        // Card P3b: the view STANDS FOR
-                                        // the owner's binding (reads go
-                                        // through the capture chain to
-                                        // it), so a death keyed through
-                                        // the view lands on the OWNER's
-                                        // scope index — the same key the
-                                        // owner's own death would use.
                                         scope_idx: owner.scope_idx,
-                                        // Card P3c: the view-of-view
-                                        // inherits the env PROVENANCE
-                                        // — a non-escaped inner
-                                        // closure's capture of an
-                                        // env-mounted face stays
-                                        // env-owned (its keep-death
-                                        // defers to the env teardown,
-                                        // never to this expansion's
-                                        // pop, and its stand-in
-                                        // verification reads the same
-                                        // env's holder list).
                                         env_origin: owner.env_origin,
                                     }
                                 };
@@ -316,18 +258,8 @@ impl<'a> IrLowerer<'a> {
                     for s in body {
                         an.lower_stmt(s)?;
                     }
-                    // Card P3e (oversight fix 3): the body close's drain
-                    // rides ahead of the exit frees — the housings must
-                    // not reach a deferred row first. take == true: the
-                    // close is the fall-through's last site out of this
-                    // body; it fires the fall-through's copy and retires
-                    // the entry (the return arms fired their own copies
-                    // and kept it), so the caller's later sites see
-                    // nothing.
                     an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
                     match scope_key {
-                        // O2-Q3: the fn body's exit point names the fn
-                        // node — the suppression map's FnExit key.
                         Some(key) => an.emit_scope_frees(key, PointKey::FnExit(fn_ptr)),
                         None => Ok(()),
                     }
@@ -340,34 +272,6 @@ impl<'a> IrLowerer<'a> {
                     "an inline call produced no value — the minted body \
                      carries a valued return (the checker's R15 gate)",
                 );
-                // O3.5 Fix #2a: the frame's return-edge rematched deaths
-                // ride the call's result register — re-keyed by the
-                // ORIGINAL binding key while holding the result register
-                // id, so the register-inheritance remaps (declare_var's
-                // and update_var's) hand the death to the caller's
-                // receiving binding automatically (`local res = h()` /
-                // `res = h()`) and the death fires at the receiving
-                // binding's scope exit. The unclaimed ones ride
-                // `pending_return_deaths` to the enclosing statement's
-                // end, which drops the ones a planned free covers and
-                // emits the rest.
-                //
-                // Card P3b: the re-key lands on a COLLISION-PROOF key —
-                // the caller's current scope index plus a
-                // `$ret#{result}#{idx}` name no user binding can spell —
-                // so the entry can never clobber a same-name binding's
-                // own death. The register is the call's result (the
-                // join phi): the register-inheritance remaps
-                // (declare_var / update_var) and the housing-claim drops
-                // match by REGISTER id and re-key the death onto the
-                // real receiving binding, and a nested `return h(cc)`
-                // rematches it by register at the outer edge (the key's
-                // scope is `>=` that frame's base). An entry no binding
-                // claimed drains at the enclosing statement's end —
-                // freed there once, or dropped when a planned free
-                // covers it. `walk_depth` is the caller's current walk
-                // depth: the `$ret#…` name is never in `captured`, so
-                // the value only rides for entries that never re-key.
                 let result_id = result.id();
                 let caller_scope = self.scopes.len() - 1;
                 let ret_walk_depth = self.cur_walk_depth();
@@ -377,8 +281,6 @@ impl<'a> IrLowerer<'a> {
                         key.clone(),
                         PendingDeath {
                             reg: Reg::new(result_id),
-                            // $ret# synthetic keys are never in
-                            // `self.captured` — the owner is moot here.
                             decl_fn: None,
                             walk_depth: ret_walk_depth,
                             orphaned: *orphaned,
@@ -414,14 +316,6 @@ impl<'a> IrLowerer<'a> {
                 let is_stored_parent =
                     ctor_site.is_some_and(|s| self.shape.stored_ctor_parents.contains(&s));
 
-                // Card F6a (trap 3): a ctor whose table a COMPILED
-                // callee stores through (a stored-param position) must
-                // carry `contains_tables` — the runtime's child-lane
-                // reclaim takes the callee-stored rows down with the
-                // housing, since no caller-side register names them.
-                // The analyzer flags the arg's mint sites into
-                // `contains_tables_forced`; the set rides empty until
-                // the Stage-2 marks open.
                 let contains_tables_forced =
                     ctor_site.is_some_and(|s| self.shape.contains_tables_forced.contains(&s));
                 let contains_tables = matches!(elem, crate::shape::Ty::Tbl(_))
@@ -430,12 +324,6 @@ impl<'a> IrLowerer<'a> {
                 let mut elem_regs = Vec::with_capacity(entries.len());
                 for (key, e) in entries {
                     let TypedReg { reg: r, ty } = self.lower_expr(e, None)?;
-                    // Card F2+F3 (audit pass): a closure mounted into a
-                    // table literal escapes arbitrarily — the literal
-                    // can be returned or stored past every scope
-                    // (`return { Poll = Poll }`) — so its env's drain
-                    // lifts to the program exit, whatever scope minted
-                    // it.
                     if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_))
                         && let AnyReg::Ptr(val_reg) = r
                     {
@@ -554,17 +442,6 @@ impl<'a> IrLowerer<'a> {
                             self.table_set(tbl, key, v_reg, &elem)?;
                         }
                     }
-                    // O3.5 Fix #2b's ctor face: a row-valued element
-                    // store took ownership — the table literal is now
-                    // the stored row's sole owning parent (its teardown
-                    // frees the row regardless of the detached flag), so
-                    // every pending death riding the stored row's
-                    // register drops here (a fired death would free the
-                    // re-housed row under its new housing — the same
-                    // housing-claim rule the IndexAssign store lanes
-                    // apply). Row-valued stores only — the guard is the
-                    // value register's own kind (an Any-elem ctor packs
-                    // the value first, so handle-faced stores skip).
                     if matches!(elem, Ty::Tbl(_))
                         && let AnyReg::Ptr(row) = v_reg
                     {
@@ -625,17 +502,6 @@ impl<'a> IrLowerer<'a> {
                     ) {
                     self.table_get_trap_store(reg, t_reg, key, &target_ty)
                 } else if (self.shape.trap_reads.contains(&expr.id())
-                    // Card 79: the for stencil's numeric control reads
-                    // (the desugared for's init and limit latches) —
-                    // the walk records the boundary-row reads only
-                    // (boundary_obj's BOUNDARY_ROOT alias check); the
-                    // elem is unresolved at the checker, so the numeric
-                    // refusals the local twins die at compile never
-                    // reach the boundary spelling. The control read
-                    // lowers as the trap (die on absent) instead of the
-                    // plain read that silently rendered Int(0) and ran
-                    // zero iterations where the Luas die "bad 'for'
-                    // limit/initial value (number expected)".
                     || self.shape.for_control_reads.contains(&expr.id()))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
@@ -669,11 +535,6 @@ impl<'a> IrLowerer<'a> {
                 ));
                 let target_ty = self.elem_face_of(obj)?;
                 let t_reg = ptr_of(t_any)?;
-                // Card 50: the dot read joins the trap faces — the key
-                // is the literal name's Str key, so the skey trap twins
-                // fire on the string-map miss (a hit returns the value).
-                // The absent const-key reads never reach here: the
-                // nil_reads fold above keeps F1–F5's compile-time faces.
                 let key = TableKey::Str(Reg::new(k));
                 let out = if self.shape.trap_store_reads.contains(&expr.id())
                     && matches!(
@@ -682,10 +543,6 @@ impl<'a> IrLowerer<'a> {
                     ) {
                     self.table_get_trap_store(get_reg, t_reg, key, &target_ty)
                 } else if (self.shape.trap_reads.contains(&expr.id())
-                    // Card 79: the Field spelling of the for stencil's
-                    // control reads joins the same trap face (the
-                    // audit's `for i = 1, arg.n` is live on the plain
-                    // read).
                     || self.shape.for_control_reads.contains(&expr.id()))
                     && matches!(target_ty, Ty::Int | Ty::Flt)
                 {
@@ -705,12 +562,6 @@ impl<'a> IrLowerer<'a> {
                     .copied()
                     .unwrap_or(InstanceId::ROOT);
                 if let Some(&ptr) = self.shape.instances[&owner].creation_envs.get(&expr.id()) {
-                    // Card F6b Stage 2b (the R3 return ABI): a compiled
-                    // body's `return <capture-free fn>` carries the FN
-                    // WORD — the env box the creation route would mint
-                    // lives in the callee's isolated frame and would
-                    // strand; the caller pairs the fn word with a null
-                    // env instead.
                     if self.r3_return_word
                         && self.shape.env_faces.get(&ptr).is_none_or(|f| f.is_empty())
                     {
@@ -730,12 +581,6 @@ impl<'a> IrLowerer<'a> {
                         ty: Ty::Closure(ptr),
                     });
                 }
-                // Card F6b Stage 2b round 2 (the R3 fn-word ABI): the
-                // return of a closure-VALUED local (a compiled fn's own
-                // parameter, `return a` in `Choose(c, a, b)`) carries
-                // the fn word the pair recorded — the local's register
-                // is the NULL env word, and the edge's value must be
-                // the word so the return fold's phi joins fn words.
                 if self.r3_return_word
                     && let Ok(local) = self.peek_var(name)
                     && matches!(local.ty, Ty::Closure(_) | Ty::ClosureSet(_))

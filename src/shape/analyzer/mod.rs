@@ -30,7 +30,6 @@ mod lattice;
 mod nil;
 mod omni;
 pub mod own;
-// O7c (the location-law amendment): own_build.rs is now three siblings — own_inputs.rs (the seam) + own_build.rs (the driver) + own_derive.rs (the derivations).
 pub mod own_build;
 pub mod own_cfg;
 mod own_derive;
@@ -76,17 +75,10 @@ fn decl_pending_shape() -> TableShape {
 struct Binding {
     shape: TableShape,
     fn_ptr: Option<NodeId>,
-    /// Card P3g: the declaring function (None = the root chunk) — the
-    /// owner coordinate the capture maps resolve against.
     decl_fn: Option<NodeId>,
     prov: Option<Prov>,
     scalar_node: Option<usize>,
     binding_gen: u64,
-    // Card 60: the binding's compile-time key value — a string or
-    // integer literal (or a copy of another binding's const). None is
-    // the wildcard: the key is a runtime value the walk cannot pin.
-    // Re-derived at every binding write; joined to None when joined
-    // sources disagree (join_key_const).
     key_const: Option<GhostKey>,
 }
 
@@ -125,15 +117,7 @@ type CallSiteBorrowCensus = BTreeMap<(NodeId, usize), (BTreeSet<Option<i64>>, bo
 
 struct WalkState {
     scopes: Vec<Scope>,
-    // Card P3a-1: the housed ghosts each open scope can see — kept in
-    // strict 1-to-1 lockstep with `scopes` (same pushes, pops and pass
-    // resets). A dying binding only spares ghosts housed in its OWN
-    // scope chain: a housing in one function's walk must never plan a
-    // keep on another function's exit rows (the inline call's return
-    // edge resolves before the housing's capture could ever run).
     scope_housed_ghosts: Vec<BTreeSet<usize>>,
-    /// Card P3g: the enclosing-function stack at the decl sites —
-    /// None = the root chunk. Pushed per walk_fn_def body.
     owner_fn_stack: Vec<Option<NodeId>>,
     changed: bool,
     arm_depth: usize,
@@ -163,9 +147,6 @@ enum Prov {
 }
 
 impl WalkState {
-    /// Card P3g: the function whose body the walk is currently inside
-    /// (None = the root chunk) — the owner stamped onto every binding
-    /// declared there.
     fn current_decl_fn(&self) -> Option<NodeId> {
         *self.owner_fn_stack.last().unwrap_or(&None)
     }
@@ -222,10 +203,6 @@ struct LatticeState {
     ghost_next: usize,
     row_ghosts: BTreeMap<NodeId, usize>,
     row_ghost_next: usize,
-    /// Card F6a (trap 3): the row ghost → minting ctor SITE reverse
-    /// index — the compiled-call gate recovers a caller-held
-    /// argument's mint when the binding's own aliases have degraded
-    /// to the ghost identity.
     row_ghost_origins: std::collections::BTreeMap<usize, usize>,
     ghost_mints: BTreeMap<usize, GhostMint>,
     site_slots: BTreeMap<usize, BTreeMap<i64, usize>>,
@@ -259,10 +236,6 @@ pub(super) fn ghost_key_eq(a: &Option<GhostKey>, b: &Option<GhostKey>) -> bool {
     }
 }
 
-// Card 60: two consts join to their common value, anything else to the
-// wildcard — a const survives a join only when every joined source
-// agrees on it. Monotone toward None (the fixpoint's termination
-// argument is unchanged).
 pub(super) fn join_key_const(cur: &mut Option<GhostKey>, other: &Option<GhostKey>) {
     if cur.as_ref() != other.as_ref() {
         *cur = None;
@@ -281,18 +254,8 @@ struct OwnershipState {
     break_path_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     ret_path_keep_frees: BTreeMap<NodeId, Vec<super::facts::DoExitFree>>,
     rebind_grants: BTreeMap<NodeId, BTreeMap<String, Vec<super::facts::Keep>>>,
-    /// Card P1: the self-returning call rebinds — per statement, the
-    /// rebound names whose RHS is a call returning strictly that
-    /// argument's position back (the row hands itself to the same
-    /// name). The strict faces skip the rebind-death claim and keep
-    /// their sites; the mixed faces ride the lowerer's returned-row
-    /// keep. Read by the solve's assignment transfer and the lowerer's
-    /// rebind-grant emitter.
     self_rebinds: BTreeMap<NodeId, BTreeSet<String>>,
     stored_ctor_parents: BTreeSet<usize>,
-    /// Card F6a (trap 3): ctor sites whose tables house rows a COMPILED
-    /// callee stores through its parameters — the contains_tables raise
-    /// at the mint.
     contains_tables_forced: BTreeSet<usize>,
     row_value_stores: BTreeSet<NodeId>,
     move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
@@ -323,10 +286,6 @@ struct HoldsState {
     nil_severed: BTreeMap<String, BTreeSet<usize>>,
     moved_severed: BTreeMap<String, BTreeSet<usize>>,
     capture_severed: BTreeMap<String, BTreeSet<usize>>,
-    /// Card F6a hardening (compile-diff S3): the severed CAPTURED
-    /// bindings, UNFILTERED by alias-site visibility — the S3
-    /// capture wall reads the plain sever verdict; the rebind law
-    /// keeps its site-filtered view above.
     capture_severed_all: BTreeSet<String>,
     ref_keys: BTreeMap<NodeId, BindingKey>,
     bind_keys: BTreeMap<(NodeId, String), BindingKey>,
@@ -491,39 +450,6 @@ fn collect_stored_bases(stmts: &[Stmt], params: &[String]) -> BTreeSet<String> {
     stored
 }
 
-/// Card F7 Stage 1, Round 2: the syntactic pass-through edges of one
-/// fn body — per call site, the argument positions whose identifier
-/// may alias one of the fn's parameters, directly or through the
-/// body's alias chains. The roots are SETS (`u` may alias `p1` on one
-/// arm and `p2` on another — both propagate), and the discipline is
-/// the FrameBorrowProbe's made walk-side, hardened:
-///
-/// * parameter names seed their own root sets;
-/// * an identifier-to-identifier assignment carries the source's root
-///   set over, and any other assignment clears it — at `arm_depth == 0`
-///   the assignment REPLACES the binding's root set (a straight-line
-///   rebind away from the parameter ends the alias), inside an arm or
-///   loop body it UNIONS (the arm may not run, so a pre-arm root
-///   survives; the store after the `if` cannot know which arm ran);
-/// * the assignment lands in the INNERMOST scope containing the name
-///   (an outer local rebound inside an arm updates the outer binding,
-///   which survives the arm's pop), falling back to the innermost
-///   scope for a fresh name;
-/// * `local` declarations walk their RHS exprs FIRST (Lua's own
-///   evaluation order: `local p = inner_ret(p)` reads the OUTER `p`,
-///   and `local a, b = b, a` swaps the pre-decl roots), then insert
-///   every declared name's roots into the current scope;
-/// * each `if` arm and loop body walks in its own scope with
-///   `arm_depth` raised (a root minted inside dies with it); `do ...
-///   end` blocks push a scope WITHOUT raising `arm_depth` (they
-///   execute unconditionally, and an outer-local assignment updates
-///   the outer binding directly);
-/// * `for` loops arrive desugared (`do local i = start; while … do
-///   do BODY end; i = i + 1 end end`) — the loop variable is a fresh
-///   `local` declaration, so it can never inherit a parameter's root,
-///   and its body rides the `while`'s raised `arm_depth`;
-/// * nested fn literals are skipped — their calls belong to their own
-///   body's scan.
 fn collect_passthrough_sites(
     stmts: &[Stmt],
     params: &[String],
@@ -558,10 +484,6 @@ impl PassthroughSites {
         BTreeSet::new()
     }
 
-    /// The innermost scope containing `name` — an assignment to an
-    /// outer local (inside an arm, a loop body, or a `do` block)
-    /// updates THAT binding, so the root survives the scope's pop —
-    /// falling back to the innermost scope for a fresh name.
     fn scope_for(&mut self, name: &str) -> &mut BTreeMap<String, BTreeSet<String>> {
         let found = self
             .scopes
@@ -580,13 +502,6 @@ impl PassthroughSites {
         }
     }
 
-    /// The name's root set after this assignment: REPLACED on a
-    /// straight-line path (a rebind away from the parameter ends the
-    /// alias), UNIONED inside an arm or loop body (the arm may not
-    /// run — a pre-arm root must survive it). An EMPTY set is still
-    /// recorded: presence marks the binding's scope, so a later arm
-    /// assignment finds the outer binding instead of minting a
-    /// rootless one in the arm's own scope.
     fn set_roots(&mut self, name: &str, roots: BTreeSet<String>) {
         let depth = self.arm_depth;
         let scope = self.scope_for(name);
@@ -624,10 +539,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _loc: crate::ast::Loc,
         _id: NodeId,
     ) -> Result<(), Self::Break> {
-        // The RHS exprs walk FIRST, against the PRE-decl scopes: the
-        // declared names do not shadow their own initializers (Lua's
-        // evaluation order), so `local p = inner_ret(p)` passes the
-        // parameter and `local a, b = b, a` swaps the pre-decl roots.
         for e in exprs {
             crate::visit::walk_expr(self, e)?;
         }
@@ -636,9 +547,6 @@ impl crate::visit::Visitor for PassthroughSites {
                 Some(Expr::Identifier { name: src, .. }) => self.root_of(src),
                 _ => BTreeSet::new(),
             };
-            // An EMPTY set is still recorded (a fresh `local u = {}`
-            // must shadow — and be findable for later assignments —
-            // without inheriting an outer root).
             if let Some(scope) = self.scopes.last_mut() {
                 scope.insert(name.clone(), roots);
             }
@@ -653,7 +561,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _loc: crate::ast::Loc,
         _id: NodeId,
     ) -> Result<(), Self::Break> {
-        // The RHS walks FIRST, against the pre-assignment scopes.
         crate::visit::walk_expr(self, expr)?;
         let roots = match expr {
             Expr::Identifier { name: src, .. } => self.root_of(src),
@@ -671,9 +578,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _id: NodeId,
     ) -> Result<(), Self::Break> {
         crate::visit::walk_expr(self, condition)?;
-        // The loop body may run any number of times (including zero):
-        // its own scope, with `arm_depth` raised so its assignments
-        // union into the outer bindings instead of replacing them.
         self.scopes.push(BTreeMap::new());
         self.arm_depth += 1;
         let r = crate::visit::walk_stmts(self, body);
@@ -688,9 +592,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _loc: crate::ast::Loc,
         _id: NodeId,
     ) -> Result<(), Self::Break> {
-        // A `do` block executes unconditionally: its own scope, but
-        // `arm_depth` UNCHANGED — an outer-local assignment updates
-        // the outer binding directly (replace semantics at depth 0).
         self.scopes.push(BTreeMap::new());
         let r = crate::visit::walk_stmts(self, body);
         self.scopes.pop();
@@ -706,11 +607,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _id: NodeId,
     ) -> Result<(), Self::Break> {
         crate::visit::walk_expr(self, condition)?;
-        // Each arm walks against the PRE-arm roots in its own scope
-        // with `arm_depth` raised: an arm's assignment UNIONS into the
-        // outer bindings (the arm may not run), and a root minted
-        // inside the arm dies with it — the store after the `if`
-        // cannot know which arm ran, so every arm's new roots stand.
         self.scopes.push(BTreeMap::new());
         self.arm_depth += 1;
         let r = crate::visit::walk_stmts(self, then_body);
@@ -731,8 +627,6 @@ impl crate::visit::Visitor for PassthroughSites {
         _body: &[Stmt],
         _id: NodeId,
     ) -> Result<(), Self::Break> {
-        // A nested fn literal's body is its own scan (its own
-        // fn-walk entry collects it); this scan never descends.
         Ok(())
     }
 }
@@ -749,13 +643,6 @@ struct Analyzer {
     surface: Surface,
     pin_derived_exprs: BTreeSet<NodeId>,
     pin_justified_names: BTreeSet<String>,
-    // O4a fix 3: the names any assignment rebinds anywhere in the
-    // program (one pre-analysis AST walk). The sever relaxation
-    // reads it: a captured binding that is never rebound cannot
-    // diverge from the closure's cell, so the sever's poison
-    // protects nothing — the relaxation stops severing exactly
-    // there (the owner-cell gate rides beside it in
-    // `sever_relaxable`).
     relax_ever_rebound: BTreeSet<String>,
     ctor_lines: Vec<usize>,
     fn_rets: Vec<Option<TableShape>>,
@@ -768,7 +655,6 @@ struct Analyzer {
     fn_body_sites: BTreeSet<usize>,
     fn_params: BTreeMap<NodeId, Vec<String>>,
     fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
-    /// Card F6a Stage 2: the compiled marks (post-fixpoint, pre-check).
     compiled_fns: BTreeSet<NodeId>,
     compiled_calls: BTreeSet<NodeId>,
     compiled_scc: BTreeMap<NodeId, NodeId>,
@@ -785,55 +671,16 @@ struct Analyzer {
     call_site_borrows: CallSiteBorrows,
     call_site_borrow_ghosts: CallSiteBorrowGhosts,
     call_site_once: BTreeSet<(NodeId, NodeId)>,
-    /// Card F7 Stage 1: the transitive displacement records — a
-    /// pass-through argument (this call's argument resolves,
-    /// syntactically, to an enclosing fn's parameter) makes the
-    /// callee's param-store fates the enclosing fn's own: `inner`'s
-    /// store through its parameter, fed `outer`'s parameter,
-    /// displaces rows only the enclosing call sites can see. DEDICATED
-    /// maps — the walk's own displacement facts stay byte-identical
-    /// for every existing consumer; these feed the checker's W1
-    /// summary and the transitive call-site claims only. Monotone
-    /// unions over the fixpoint converge the multi-hop chains and the
-    /// recursion SCCs (table-carrying cycles refuse via
-    /// `refuse_table_cycles` regardless). Dump-excluded (N1–N4).
     fn_transitive_displace_params: CallSiteDisplace,
     fn_transitive_may_displace_params: CallSiteDisplace,
-    /// Card F7 Stage 1: the parameters whose recorded stores ride
-    /// inside a loop — the summary's `loop_nested` face. Dump-excluded.
     fn_loop_store_params: BTreeSet<(NodeId, String)>,
-    /// Card F7 Stage 1: the syntactic pass-through edges — per call
-    /// site, the argument positions whose identifier may alias one of
-    /// an enclosing fn's parameters (direct name or through the body's
-    /// alias chains, the FrameBorrowProbe's frame-root discipline made
-    /// walk-side; Round 2: the roots are SETS, so a may-alias merge
-    /// across arms propagates to every parameter it may name).
-    /// Computed at each fn's body-walk entry; static facts,
-    /// recomputed identically on every fixpoint pass. Dump-excluded.
     fn_passthrough_sites: BTreeMap<NodeId, BTreeMap<usize, BTreeSet<String>>>,
-    /// Card F7 Stage 1: the transitive call-site claims — the same
-    /// borrower-filtered claim the walk records from a callee's own
-    /// displacement facts, computed from the transitive records so a
-    /// nested compiled store walls the enclosing call site.
-    /// Dump-excluded.
     transitive_call_site_borrows: CallSiteBorrows,
-    /// Card F7 Stage 1: the site borrower census — per call site whose
-    /// callee has no single fn home (a divergent dispatch's joined
-    /// binding, a Ruling-3 capture-free returned fn bound to a local,
-    /// among them), the arg positions' claimed keys plus the
-    /// dynamic-borrower wildcard. BOTH W1 walls intersect it with the
-    /// fate keys (`w1_claim_hits`). Round 2: the merge is a UNION and
-    /// the lifecycle matches `call_site_borrows` (never pass-cleared).
-    /// Dump-excluded.
     call_site_borrow_census: CallSiteBorrowCensus,
     fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
-    /// Card P1: the functions carrying at least one table return that
-    /// reaches NO parameter (a fresh ctor or a slot read) — the
-    /// strict-alias detection's negative half: a function here never
-    /// hands its parameter back verbatim.
     fn_ret_fresh: BTreeSet<NodeId>,
     fn_ret_reach: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reaches: Vec<BTreeSet<usize>>,
@@ -841,15 +688,9 @@ struct Analyzer {
     fn_scope_entries: Vec<usize>,
     fn_def_sites: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     fn_captures: BTreeMap<NodeId, BTreeSet<String>>,
-    /// O7: the Step-4 deferrals — the would-be `check_row_ownership`
-    /// refusals the walk records and continues past; the builder
-    /// adjudicates on the solve's displacement evidence.
     step4_deferrals: Vec<super::own_facts::Step4Deferral>,
     fn_capture_depths: BTreeMap<NodeId, BTreeMap<String, usize>>,
     fn_capture_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
-    /// Card P3g: the declaring owner per captured name — the CAPTURER
-    /// fn node keys the outer map; the value names the binding's
-    /// OWNER function (None = root chunk). NodeId/String only (N3).
     fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     fn_body_depths: BTreeMap<NodeId, usize>,
     loop_scope_entries: Vec<usize>,
@@ -871,18 +712,10 @@ fn min_adopt_witness(
         .map(|(site, w)| (*site, w.clone()))
 }
 
-/// The analysis seam's classic face — `ShapeFacts` alone, the face
-/// the direct callers (the bridge's analysis-only tests among them)
-/// have always consumed. The builder runs inside it exactly as in
-/// `analyze_with_own` and its verdicts are dropped here: the ruled
-/// transport is `analyze_stage`'s `Analyzed.own_facts`.
 pub fn analyze(ctx: &AnalysisContext<'_>, walk_pins: bool, surface: &Surface) -> ShapeFacts {
     analyze_with_own(ctx, walk_pins, surface).0
 }
 
-/// The builder-bearing face: the facts plus the ownership verdicts
-/// (Card O1's Step 5.5). The pipeline's `analyze_stage` consumes
-/// this one.
 pub fn analyze_with_own(
     ctx: &AnalysisContext<'_>,
     walk_pins: bool,
@@ -892,9 +725,6 @@ pub fn analyze_with_own(
     analyze_with_own_plan(ctx, walk_pins, surface, &plan)
 }
 
-/// Card F6a Stage 2: the plan-bearing face — `CompilePlan.overrides`
-/// reaches the marking pass; library callers (and the F6a pins) name
-/// fns here, never in source.
 pub fn analyze_with_own_plan(
     ctx: &AnalysisContext<'_>,
     walk_pins: bool,
@@ -1092,21 +922,12 @@ pub fn analyze_with_own_plan(
         }
     }
 
-    // Card F6a Stage 2: the marking pass — the static call graph and
-    // the recursion SCCs over the now-final `fn_def_sites`, BEFORE the
-    // checker's first `expand_call` (Ruling 2's ordering mandate).
     let marks = compile_marks::compute(&a, ctx, plan);
     a.compiled_fns = marks.compiled_fns.clone();
     a.compiled_calls = marks.compiled_calls.clone();
     a.compiled_scc = marks.compiled_scc.clone();
     a.fn_parents = marks.fn_parents.clone();
 
-    // Card F6a (Ruling 5 scope): a COMPILED fn whose return passes a
-    // parameter through with a TABLE-typed return refuses — the
-    // cross-frame row ownership for table-carrying recursion needs
-    // the two-pass summary fixpoint (the one-pass summaries recurse
-    // on exactly this shape: the pre-existing latent overflow the W5
-    // wall hid; F6b lifts it). Scalar and env-read flows compile.
     for &f in &a.compiled_fns {
         if a.fn_ret_params.get(&f).is_some_and(|r| !r.is_empty())
             && a.fn_ret_shapes
@@ -1190,10 +1011,6 @@ pub fn analyze_with_own_plan(
         compiled_scc: marks.compiled_scc.clone(),
         compiled_fns: marks.compiled_fns.clone(),
         fn_parents: marks.fn_parents.clone(),
-        // Card F7 Stage 1: the walk's displacement facts and the
-        // Stage-1 transitive enrichment, cloned fixpoint-final — the
-        // interleave's recorded pass replays the last fixpoint pass's
-        // values exactly, so the clones are current for every site.
         fn_displace_params: a.fn_displace_params.clone(),
         fn_may_displace_params: a.fn_may_displace_params.clone(),
         fn_transitive_displace_params: a.fn_transitive_displace_params.clone(),
@@ -1292,13 +1109,6 @@ pub fn analyze_with_own_plan(
     let chk_facts = chk.into_facts();
     omni::finish();
 
-    // Step 5.5 — the ownership builder (Card O1): after the checker's
-    // exports are complete and before `into_recorded` drops the
-    // Analyzer-internal evidence, both converged Analyzer evidence and
-    // complete `instances`/`env_faces` are alive at once. Gated on a
-    // clean, checker-backed pass; the reconcile is the no-op O2 lights
-    // per residual class, so O1's verdicts ride `Analyzed` dead and
-    // every dump and lowering stays byte-identical.
     let own_facts = if checker_ran && a.ledger.diagnostics.is_empty() && elems_diags.is_empty() {
         let param_seeds = {
             let call_callee = own_build::index_call_callees_root(ctx.ast);
@@ -1308,18 +1118,6 @@ pub fn analyze_with_own_plan(
             (facts, seeds)
         };
         let (facts, param_seeds) = param_seeds;
-        // O7: the capture filter — the temp-row model's builder half.
-        // A planned temp (any of the three lanes) whose row a CAPTURED
-        // cell houses at its exit dies with that cell's env box, not
-        // at the enclosing statement: the free would fire under the
-        // box while the closure that reads the row still lives (the
-        // S2/S2b released-row fatal). The verdict is the solve's own
-        // record rendered — cell_classes name the capture, exit_allocs
-        // name the row — never the walk's guess. The owns-flip (the
-        // coupled half, in `assemble`) flips exactly such cells when
-        // no parent binding names the row, so the pair is causal: the
-        // filter alone leaks (the box spares its borrower), the flip
-        // alone double-frees.
         let mut captured_sites: BTreeSet<usize> = BTreeSet::new();
         for (id, keys) in &facts.cell_classes {
             for (key, class) in keys {
@@ -1341,10 +1139,6 @@ pub fn analyze_with_own_plan(
         for sites in a.own.arm_temp_frees.values_mut() {
             sites.retain(|s| !captured_sites.contains(s));
         }
-        // The mechanical safety invariant: no walk-planned temp dies
-        // under a captured cell — the flip's rows are a subset of the
-        // filtered rows, so a teardown free can never race a planned
-        // temp free.
         debug_assert!(
             a.own
                 .stmt_temp_frees
@@ -1388,7 +1182,6 @@ pub fn analyze_with_own_plan(
         .into_facts();
     facts.fn_touched = ctx.fn_touched.clone();
     facts.origins = ctx.origins.clone();
-    // O5: the arbitrated exit-edge rows (the lowerer's one edge map).
     facts.exit_edge_frees = own_facts.exit_edge_frees.clone();
     facts.check_row_reads();
     (facts, own_facts)
@@ -1473,14 +1266,9 @@ struct Recorded {
     static_elems: Vec<crate::shape::Ty>,
     elems_diags: Vec<Diagnostic>,
     chk: checker::CheckFacts,
-    /// Card P3g: carried into ShapeFacts (owner-scoped capture keys).
     fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
-    /// Card F6a: carried into ShapeFacts (the compiled-call
-    /// contains_tables gate).
     fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
-    /// Card F6a (audit fix 5): the fresh-return `$ret#` verdict.
     fn_ret_fresh: BTreeSet<NodeId>,
-    /// Card F6a Stage 2: the compiled marks.
     compiled_fns: BTreeSet<NodeId>,
     compiled_calls: BTreeSet<NodeId>,
     compiled_scc: BTreeMap<NodeId, NodeId>,
@@ -1510,11 +1298,6 @@ impl Analyzer {
         box_exit_reads: BTreeSet<NodeId>,
         two_probe_eqs: BTreeSet<NodeId>,
     ) -> Recorded {
-        // Card F6b Stage 2b (the R3 lift): the checker's route upgrades
-        // (the call-through sites routed compiled) ride the checker's
-        // own set — the facts' compiled_calls is the MARKS' set plus
-        // every upgrade, so the lowerer's route agrees with the
-        // checker's.
         let compiled_calls = {
             let mut set = std::mem::take(&mut chk.compiled_calls);
             set.extend(self.compiled_calls.iter().copied());
@@ -1651,9 +1434,6 @@ impl Recorded {
             })
             .collect();
         for plan in self.layout.reserve_plans.values_mut() {
-            // Only uncaptured pure ffi.new mints may skip pre-header alm_tbl_reserve:
-            // mixed bindings need reserve/layout checks, and captured upvalues can be
-            // freed via a closure alias before the loop runs (header_is_sane firewall).
             plan.pre_satisfied = plan
                 .pre_header
                 .iter()
@@ -1736,9 +1516,6 @@ impl Recorded {
             fn_capture_gens: self.chk.fn_capture_gens,
             env_route_rebinds: self.chk.env_route_rebinds,
             fn_capture_owners: self.fn_capture_owners,
-            // Card F6a: the compiled marks ride empty until the
-            // Stage-2 gate opens; the store-param summary exports for
-            // the compiled-call contains_tables raise.
             compiled_fns: self.compiled_fns,
             compiled_calls: self.compiled_calls,
             compiled_scc: self.compiled_scc,
@@ -1900,13 +1677,6 @@ pub(super) fn calls_through_fn_var_msg() -> Diagnostic {
     )
 }
 
-/// O4a fix 3: the names any assignment rebinds anywhere in the
-/// program — one AST walk before the fixpoint, so pass 1's sever
-/// decisions already carry the whole program's rebind surface (the
-/// fixpoint's forward-only walk cannot see a rebind after the
-/// severing statement; this pre-pass is the cross-statement view).
-/// Conservative by shape: a same-name shadow elsewhere only ever
-/// keeps a sever, never drops one.
 struct ReboundNames {
     out: BTreeSet<String>,
 }

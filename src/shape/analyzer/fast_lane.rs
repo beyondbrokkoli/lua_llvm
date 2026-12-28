@@ -221,15 +221,6 @@ struct LaneSink<'a> {
     clean_loops: BTreeSet<NodeId>,
     bound_moves: BTreeSet<NodeId>,
     bound_pending: BTreeMap<NodeId, String>,
-    // Card 78: the re-entry gate. `fn_depth` counts enclosing function
-    // bodies (the root chunk is 0); `seal_withheld` records the loops
-    // whose exit seals must not mint — a closure body whose bound is
-    // not a literal. The exit seals (the span stamp and the border
-    // stamp) write the guard variable's runtime value; a call-variant
-    // guard regresses the extent across calls (the D-A defect: two
-    // calls of one factory closure, the second with a smaller bound,
-    // re-stamped `#` DOWN). Top-level loops run once; a literal bound
-    // cannot differ between calls; both keep their seals.
     fn_depth: u32,
     seal_withheld: BTreeSet<NodeId>,
 }
@@ -250,16 +241,6 @@ impl Claim {
         self.state == ClaimState::Poisoned
     }
 
-    // The len seal's kill gate (Cards 29/33/51): LenObserved kills
-    // honestly (#t inside the loop consults the extent being stamped);
-    // FieldRead is the SPARE (Card 51, ruled 12-14) — a string-key read
-    // of the claimed base consults only the string map
-    // (get_skey_core; alm_tbl_has's str path) and never reads dense
-    // len, span_len, or border, so the stale extent is unobservable
-    // through it. The spare covers the trapping skey twin too
-    // (Card 50): the skey trap fires on a string-map miss without
-    // inspecting the dense extent. Any future change coupling
-    // string-key lookups to dense len invalidates this spare.
     fn sealable(&self) -> bool {
         !self
             .kills
@@ -499,10 +480,6 @@ impl Analyzer {
                     sink.fill_proofs
                         .insert(*s, crate::shape::FillProof { prefix_run: true });
                 }
-                // Card 78: the withheld loops keep the fill proofs
-                // (store-side coverage only grows across re-entry) but
-                // mint no border stamp — the stamp is the regressing
-                // face.
                 if !sink.seal_withheld.contains(loop_id) {
                     sink.border_seals.entry(*loop_id).or_default().insert(
                         rec.base_key
@@ -954,11 +931,6 @@ fn scan_stmt(
                     sets.guard.name
                 );
                 guard_key = Some(sets.guard.clone());
-                // Card 78: a planned loop inside a function body whose
-                // bound is not a literal — the guard's value is
-                // call-variant, so the exit seals' stamps (the guard
-                // value + a constant) regress the extent across calls.
-                // Both stamps withhold; the drain answers honestly.
                 if sink.fn_depth > 0 && !matches!(bound, Some(BoundId::Lit(_))) {
                     sink.seal_withheld.insert(stmt.id());
                 }

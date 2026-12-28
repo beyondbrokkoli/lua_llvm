@@ -1045,8 +1045,6 @@ fn render_ty(ty: &crate::shape::Ty, line_of: &impl Fn(NodeId) -> u32) -> String 
         crate::shape::Ty::Async => "Async".to_string(),
         crate::shape::Ty::Any => "Any".to_string(),
         crate::shape::Ty::Closure(ptr) => format!("Closure(@line {})", line_of(*ptr)),
-        // Card F6b Stage 2a: the divergent join renders its targets'
-        // SOURCE lines in merge order — never a NodeId order (N1–N4).
         crate::shape::Ty::ClosureSet(nodes) => format!(
             "Closure({})",
             nodes

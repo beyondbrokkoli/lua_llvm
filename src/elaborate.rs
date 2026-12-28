@@ -152,9 +152,6 @@ pub fn desugar_tuple_assign(
     let mut names: Vec<String> = Vec::with_capacity(2 * n + values.len());
     let mut exprs: Vec<Expr> = Vec::with_capacity(2 * n + values.len());
     let mut slots: Vec<Slot> = Vec::with_capacity(n);
-    // Every temp the decl latches or carries records its origin — the
-    // exact expr whose value it forwards — BEFORE that expr moves into
-    // the decl's exprs (H9's exact-target law rides on these pairs).
     let mut temp_origins: BTreeMap<String, NodeId> = BTreeMap::new();
     for (i, target) in targets.into_iter().enumerate() {
         match target {

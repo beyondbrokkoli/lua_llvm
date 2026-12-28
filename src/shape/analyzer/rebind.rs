@@ -274,7 +274,6 @@ impl Analyzer {
                     lineage: BTreeMap::new(),
                 };
                 slot.prov = None;
-                // Card 60: the nil-rebound name carries no key const
                 slot.key_const = None;
                 return Ok(());
             }
@@ -311,9 +310,6 @@ impl Analyzer {
                     .into_iter()
                     .map(super::facts::Keep::Name),
                 );
-                // Card P3a-1: the grant's keeps carry only the scoped
-                // spare; `mark_claimed` keeps its exact pre-fix view
-                // (the unfiltered spares of every dying root).
                 let mut claimed_keeps = keeps.clone();
                 for &r in &roots {
                     let (spare, _) = self.housed_in_release(r);
@@ -358,7 +354,6 @@ impl Analyzer {
             lineage: BTreeMap::new(),
         };
         slot.prov = None;
-        // Card 60: the nil-rebound name carries no key const
         slot.key_const = None;
         Ok(())
     }
@@ -480,9 +475,6 @@ impl Analyzer {
             .into_iter()
             .map(super::facts::Keep::Name),
         );
-        // Card P3a-1: the grant's keeps carry only the scoped spare;
-        // `mark_claimed` keeps its exact pre-fix view (the unfiltered
-        // spares of every dying row).
         let mut claimed_keeps = keeps.clone();
         for &d in &died {
             let (spare, _) = self.housed_in_release(d);

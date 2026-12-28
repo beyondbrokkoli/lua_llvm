@@ -26,7 +26,6 @@ impl Analyzer {
             lineage: BTreeMap::new(),
         };
         slot.prov = None;
-        // Card 60: the moved-away name carries no key const
         slot.key_const = None;
     }
     pub(super) fn note_adopt(&mut self, site: usize, line: usize, kind: AdoptKind) {
@@ -217,12 +216,6 @@ impl Analyzer {
         }
     }
 
-    // Card 79: the boundary predicate at the walk — the obj resolves
-    // to the binding carrying the BOUNDARY_ROOT alias (the boundary
-    // root's seed binding, mod.rs's boundary_root_scope). The
-    // checker's boundary_reads family is the SEED-read latch (the
-    // elem's first unresolved view — view_type's seed_read), not a
-    // per-read boundary predicate, so the filter lives here.
     fn boundary_obj(&self, obj: &Expr) -> bool {
         let Expr::Identifier { name, .. } = obj else {
             return false;
@@ -235,14 +228,6 @@ impl Analyzer {
             .is_some_and(|b| b.shape.aliases.contains(&BOUNDARY_ROOT))
     }
 
-    // Card 79: the desugared for's numeric control reads — the init
-    // decl's and the for$limit latch's bare bracket/field reads on
-    // the boundary row. The elem is unresolved at the checker, so the
-    // numeric refusals the local twins die at compile never reach the
-    // boundary spelling; the control read lowers as the trap (die on
-    // absent) instead of the plain read that silently rendered
-    // Int(0) and ran zero iterations where the Luas die "bad 'for'
-    // limit/initial value (number expected)".
     fn note_for_control_read(&mut self, expr: &Expr) {
         let read_obj = match expr {
             Expr::Index { obj, .. } | Expr::Field { obj, .. } => obj,
@@ -256,9 +241,6 @@ impl Analyzer {
     fn walk_stmt_inner(&mut self, rec: Gate, stmt: &Stmt) -> Result<(), ShapeError> {
         match stmt {
             Stmt::LocalDecl { names, exprs, .. } => {
-                // Card 79: the desugared for's limit latch — a bare
-                // bracket/field read as the latch's initializer is the
-                // for's numeric control read.
                 if names.len() == 1 && names[0] == "for$limit" && exprs.len() == 1 {
                     self.note_for_control_read(&exprs[0]);
                 }
@@ -274,14 +256,6 @@ impl Analyzer {
                             .map(|b| b.shape.clone())
                     })
                     .collect();
-                // Card P2b: an identifier copy of a fn binding hands the
-                // copy the source's fn node — `resolve_fn` on the alias
-                // then reaches the callee's ret-shape splice (infer.rs),
-                // and the scope-exit planners see the returned row's
-                // site (the alias-call leak faces). All pointers resolve
-                // from the PRE-DECL scope (Lua's simultaneous RHS), so
-                // `local mk = mk` reads the outer fn and `local a, b =
-                // f(), b` reads the old b.
                 let ptrs: Vec<Option<NodeId>> = exprs
                     .iter()
                     .map(|expr| match expr {
@@ -306,8 +280,6 @@ impl Analyzer {
                         .last_mut()
                         .unwrap()
                         .insert(name.clone(), bind);
-                    // omni keeps the literal face (None for copies) —
-                    // only the binding's fn_ptr propagates.
                     let omni_ptr = if let Expr::Function { .. } = expr {
                         ptr
                     } else {
@@ -475,10 +447,6 @@ impl Analyzer {
                         stmt.loc().line as usize,
                     )?;
                     let prov = self.prov_for_bind(exprs.get(idx), &set);
-                    // Card 60: the declaration's init expr pins the
-                    // binding's key const (a literal, or a copy of
-                    // another binding's const) — derived before the
-                    // slot borrow
                     let key_const = exprs.get(idx).and_then(|e| self.key_const_of(e));
                     let twin = set.clone();
                     let slot = self
@@ -686,7 +654,6 @@ impl Analyzer {
                         lineage: BTreeMap::new(),
                     };
                     slot.prov = None;
-                    // Card 60: the value is a function — no key const
                     slot.key_const = None;
                     return Ok(());
                 }
@@ -697,15 +664,6 @@ impl Analyzer {
                         .expect("just checked")
                         .shape
                         .clone();
-                    // Card P1b: the MULTI-param mixed self-rebind —
-                    // the call may return this name's row OR another
-                    // parameter's, so the rebind's ownership is mixed
-                    // and no single static free covers both faces.
-                    // Refuse cleanly (the runtime face was the
-                    // presence-test UAF on the self arm); a ghost-only
-                    // donor never enters here (the housing's reclaim
-                    // owns it), and single-position faces stay with
-                    // Card P1.
                     if self.multi_param_self_returning_call(expr, name)
                         && old.aliases.iter().any(|s| !is_root(s) && !is_ghost(s))
                     {
@@ -716,20 +674,6 @@ impl Analyzer {
                              the result to a fresh local instead"
                         ))));
                     }
-                    // Card P1: the self-returning call rebind — the
-                    // RHS hands this very name's row back. STRICT
-                    // face (one ret position, no fresh return):
-                    // nothing dies here — no claim, no grant — and
-                    // the name keeps its prior sites so the scope-exit
-                    // planner frees the row exactly once at exit. MIXED
-                    // face (the fresh twin): the grant stays, and the
-                    // flag alone tells the lowerer to spare the
-                    // returned row in the grant's keeps.
-                    // The face needs the donor to hold a REAL site
-                    // (a ctor or a read-owned row): a ghost-only donor
-                    // (a slot borrower like `r = pass(r)` with r read
-                    // from a[0]) rides the housing's own reclaim and
-                    // must keep the walk-era grant untouched.
                     let call_self = self.self_returning_call(expr, name)
                         && old.aliases.iter().any(|s| !is_root(s) && !is_ghost(s));
                     let call_strict = call_self
@@ -755,15 +699,9 @@ impl Analyzer {
                         stmt.loc().line as usize,
                     )?;
                     let prov = self.prov_for_bind(Some(expr), &bind);
-                    // Card 60: the assigned expr re-derives the key
-                    // const — a literal pins it, anything else frees it
-                    // (derived before the slot borrow)
                     let key_const = self.key_const_of(expr);
                     let slot = self.walk.scopes[depth].get_mut(name).expect("just checked");
                     slot.shape = bind;
-                    // Card P1 (strict): the row is the same one the
-                    // name already held — conserve its prior sites so
-                    // the exit planner owns the row and frees it once.
                     if call_strict {
                         for s in old.aliases.iter().copied().filter(|s| !is_root(s)) {
                             slot.shape.aliases.insert(s);
@@ -831,9 +769,6 @@ impl Analyzer {
 
                 let (vt, vsites, vlineage) = self.infer_expr(rec, value)?;
 
-                // Card 50: a Field read feeding a typed store joins the
-                // trap-store candidates beside the Index read — the
-                // store-worded skey trap fires on the string-map miss.
                 if matches!(*value, Expr::Index { .. } | Expr::Field { .. }) {
                     self.reads
                         .trap_store_read_candidates
@@ -1266,10 +1201,6 @@ impl Analyzer {
                 self.walk.arm_depth -= 1;
                 let else_exit = self.walk.scopes.clone();
                 merge_table_scopes(&mut self.walk.scopes, &then_exit, &else_exit);
-                // Card 60: a binding's key const survives the join only
-                // when both arms agree on it — disagreeing arms make the
-                // key a runtime value. The live binding carries the else
-                // arm's const (the merge joined shapes, not consts).
                 for depth in 0..self.walk.scopes.len() {
                     let Some(then_scope) = then_exit.get(depth) else {
                         continue;
@@ -1320,12 +1251,6 @@ impl Analyzer {
             }
 
             Stmt::Do { body, .. } => {
-                // Card 79: the desugared for — [local var = start,
-                // local for$limit = limit, while var < for$limit], the
-                // desugar's exact emission (analysis.rs's census
-                // validates the shape). The init decl's bare bracket
-                // read is the for's initial-value control read — the
-                // same boundary-filtered trap face as the limit.
                 if let [
                     Stmt::LocalDecl {
                         names: inames,
@@ -1413,12 +1338,6 @@ impl Analyzer {
                     let frame = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()));
                     if let Some((fn_ptr, params)) = frame {
                         let reaches = self.return_reaches_param(v, &params);
-                        // Card P1: a table return that reaches NO
-                        // parameter is a fresh row leaving the
-                        // function (a ctor, a slot read, an outer
-                        // value). The strict-alias detection reads
-                        // this as the negative half: a function here
-                        // never hands its parameter back verbatim.
                         if matches!(ty, Tbl(_) | Pending) && reaches.is_empty() {
                             self.fn_ret_fresh.insert(fn_ptr);
                         }
@@ -1483,13 +1402,6 @@ impl Analyzer {
         self.walk.scope_housed_ghosts.push(BTreeSet::new());
     }
 
-    /// Card P3a-1: records a housed ghost against the lattice AND every
-    /// scope open at the housing — the spare filter
-    /// (`housed_in_release_scoped`) reads the dying binding's own scope
-    /// set, so a ghost housed in one function's walk is never spared by
-    /// another function's dying bindings (the inline call's return edge
-    /// resolves before the housing's capture could ever run), while an
-    /// ancestor scope's dying owner still spares it.
     pub(super) fn record_housed_ghost(&mut self, g: usize) {
         debug_assert_eq!(
             self.walk.scopes.len(),
@@ -1553,10 +1465,6 @@ impl Analyzer {
         Ok(self.resolve(name)?.1.aliases)
     }
 
-    // Card 60: the compile-time key value an expression carries — a
-    // string or integer literal, or a copy of another binding's const.
-    // Integers adjust by the surface's index base, the way
-    // const_key_value does for index keys. None is the wildcard.
     pub(super) fn key_const_of(&self, expr: &Expr) -> Option<GhostKey> {
         match expr {
             Expr::String { value, .. } => Some(GhostKey::Str(value.clone())),
@@ -1640,8 +1548,6 @@ fn merge_table_scopes(into: &mut [Scope], a: &[Scope], b: &[Scope]) {
         for (name, val) in into_slot.iter_mut() {
             if let Some(x) = a_slot.get(name) {
                 val.shape.join(&x.shape);
-                // Card 60: the const joins with each source — it
-                // survives only when every source agrees on it
                 join_key_const(&mut val.key_const, &x.key_const);
             }
             if let Some(x) = b_slot.get(name) {

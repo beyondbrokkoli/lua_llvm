@@ -54,10 +54,6 @@ pub fn front(src: &SourceFile, surface: &Surface) -> FrontOutput {
     front_with_mint(src, surface, &mut Mint::new())
 }
 
-/// The bridge-facing `front` keeps its signature; a `front()`-only
-/// caller compiles one chunk, so the counter starts at 0 and the
-/// numbers are identical to the pre-Mint eras. `analyze_stage` owns
-/// its Mint so the same counter flows into the require splice.
 fn front_with_mint(src: &SourceFile, surface: &Surface, mint: &mut Mint) -> FrontOutput {
     let out = lexer::lex(src);
     let mut diagnostics = Vec::new();
@@ -92,8 +88,6 @@ pub fn analyze_stage(
     analyze_stage_with_plan(src, surface, module_root, walk_pins, standalone, &plan)
 }
 
-/// Card F6a Stage 2: the plan-bearing analyze — `CompilePlan.overrides`
-/// reaches the marking pass.
 pub fn analyze_stage_with_plan(
     src: &SourceFile,
     surface: &Surface,

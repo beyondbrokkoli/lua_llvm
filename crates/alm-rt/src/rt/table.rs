@@ -115,11 +115,6 @@ fn stamp_border(tbl: &mut AlmTable, index: i64) {
     }
 }
 
-// The quarantine keeps a freed header readable and marks exactly one
-// field: esize. A face that answers from any other field must read the
-// mark first, or a released row answers as a live one. The cell and
-// register faces take the mark through esize_dispatch! and
-// esize_register_lane!; the three header-only faces take it here.
 macro_rules! refuse_released_row {
     ($t:expr, $what:literal) => {
         if unsafe { (*$t).esize } == FREE_POISON_ESIZE {
@@ -934,10 +929,6 @@ unsafe fn get_skey_core<C: CellRepr>(t: *mut AlmTable, key: i64) -> C {
     C::from_lane(0)
 }
 
-/// The skey trap twin (Card 50): the plain skey read's miss swapped for
-/// the fatal. The trap fires on a STRING-MAP MISS only — it never
-/// inspects the dense extent (len, span_len, border), which is what
-/// makes it safe under Card 51's Field-read spare.
 unsafe fn get_skey_trap_core<C: CellRepr>(t: *mut AlmTable, key: i64, nil_msg: &'static str) -> C {
     debug_assert!(is_str_key(key), "skey trap read outside the reserved range");
     let tbl = unsafe { &mut *t };

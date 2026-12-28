@@ -4,24 +4,11 @@ use std::collections::BTreeMap;
 pub struct NodeId(u32);
 
 impl NodeId {
-    /// The node's raw number — for census and debug messages. Reading
-    /// is legal anywhere; construction is `Mint`'s alone, so no module
-    /// outside this one can forge a `NodeId` from a bare integer.
     pub const fn raw(self) -> u32 {
         self.0
     }
 }
 
-/// node identity is this compilation's: ids are 0..n in deterministic
-/// parse-and-splice order — the main chunk's parse (including parse-time
-/// desugars), then depth-first require resolution (per required module:
-/// parse and module desugar, then its nested requires, then its splice
-/// glue); comparing ids for program order is forbidden — program order is
-/// the CFG's, not the counter's.
-///
-/// Created once per compilation and threaded through the parser, the
-/// desugars and the require splice; minting is `&mut self` and fails
-/// loud on overflow. Not `Clone`: one compilation, one counter.
 #[derive(Debug, Default)]
 pub struct Mint {
     next: u32,
@@ -42,13 +29,6 @@ impl Mint {
         NodeId(id)
     }
 
-    /// Mints a fresh id whose VALUE provenance is `origin` — the node
-    /// whose value the fresh node carries (a desugar temp's initializer).
-    /// The assert fails loud on an origin this Mint never minted (a
-    /// cross-Mint or forged id), and acyclicity is by construction:
-    /// `origin.raw() < fresh.raw()` strictly, so a provenance walk cannot
-    /// loop. The H9 census re-checks the map against the surviving tree
-    /// at the analysis seam (analysis::build_context_with_origins).
     pub fn mint_with_origin(&mut self, origin: NodeId) -> NodeId {
         assert!(
             origin.raw() < self.next,
@@ -61,10 +41,6 @@ impl Mint {
         fresh
     }
 
-    /// Consumes the Mint, yielding the recorded origins — the analysis
-    /// seam's handoff (pipeline::analyze_stage passes the map into
-    /// analysis::build_context_with_origins). Consuming closes the map:
-    /// no post-splice mint can add provenance the census never saw.
     pub fn into_origins(self) -> BTreeMap<NodeId, NodeId> {
         self.origins
     }

@@ -1,9 +1,5 @@
 use super::*;
 
-/// Card F6a: one compiled fn's lowering result — the identity and
-/// signature the `CompiledFn` assembly needs, plus the block index the
-/// body started at (the body's blocks stay in the shared stream until
-/// `lower_program` partitions them out).
 pub(super) struct CompiledBody {
     pub fn_node: NodeId,
     pub symbol: String,
@@ -13,11 +9,6 @@ pub(super) struct CompiledBody {
     pub start: usize,
 }
 
-/// Card F6a (audit fix 3): the function-scoped lowerer state, saved and
-/// restored around every compiled-body lowering so a compiled body can
-/// never resolve an `@alm_exec` SSA register, drain `@alm_exec`'s envs,
-/// or read its keep/death plans. Each fn lowers against a FRESH set;
-/// the root's snapshot restores after the whole mark loop.
 pub(super) struct FnIsolation {
     scopes: Vec<BTreeMap<String, Local>>,
     scope_shadowed: Vec<BTreeMap<(usize, String, u64), Local>>,
@@ -49,17 +40,11 @@ pub(super) struct FnIsolation {
     reg_len_policies: BTreeMap<u32, LenPolicy>,
     ctrl_depth: u32,
     cur_loc: Option<SourceLoc>,
-    /// Card F6b Stage 1: the fat-closure companion side table is
-    /// fn-scoped like every other register-keyed map — a compiled
-    /// body's fat pairs never leak into the next body's (or the
-    /// root's) lowering. Empty under the Stage-1 guards.
     fat_fns: BTreeMap<RegId, RegId>,
     maybe_null_env_phis: BTreeSet<RegId>,
 }
 
 impl<'a> IrLowerer<'a> {
-    /// Audit fix 3: snapshot the root's function-scoped state and
-    /// install a fresh set for one compiled body.
     pub(super) fn isolate_fn_state(&mut self) -> FnIsolation {
         FnIsolation {
             scopes: std::mem::replace(&mut self.scopes, vec![BTreeMap::new()]),
@@ -102,9 +87,6 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    /// Audit fix 3: restore the snapshotted state (used both between
-    /// fns — each fn keeps its fresh set until the next isolate call —
-    /// and after the whole loop, which hands the root's dead set back).
     pub(super) fn restore_fn_state(&mut self, saved: FnIsolation) {
         self.scopes = saved.scopes;
         self.scope_shadowed = saved.scope_shadowed;
@@ -141,16 +123,6 @@ impl<'a> IrLowerer<'a> {
         self.current_compiled_fn = None;
     }
 
-    /// Card F6a: lower one compiled fn's body into the shared block
-    /// stream (ids stay dense; the partition at the end splits the
-    /// ranges out). The frame/context machinery is the inline
-    /// expansion's: a fresh `ReturnCtx::Inline` + `FnFrame`, the body
-    /// under `in_block` (the scope machinery's own close drains), the
-    /// FnExit frees, and `finalize_return_ctx` with F4's
-    /// `real_edges > 1` J4 gate — the exit block terminates with
-    /// `ReturnVal`, the boundary `Return` being the root body's alone.
-    /// The `%env` parameter is BORROWED: it never enters `env_regs`,
-    /// so no fn-side drain can fire on the caller's mint.
     pub(super) fn lower_compiled_fn(
         &mut self,
         fn_node: NodeId,
@@ -182,15 +154,6 @@ impl<'a> IrLowerer<'a> {
                  a structural desync, not a program error",
             )));
         }
-        // Card F6b Stage 2a (the audit guard): a body the compiled route
-        // never CHECKED cannot lower — its `fn_defs.ret` would be the
-        // unresolved `ensure_fn_ret` node (the inline route reads
-        // per-instance rets and never writes it back), and
-        // `repr_of(unresolved Unknown)` = `ptr` would silently lower a
-        // typed return as a pointer. Every mark (the seal's compiled set
-        // and the divergent targets alike) was through
-        // `expand_compiled_call_typed`'s once-guard body check, which
-        // writes the resolved ret.
         assert!(
             self.shape.compiled_body_checked.contains(&fn_node),
             "a compiled mark lowers an un-checked body — fn {} was never \
@@ -211,9 +174,6 @@ impl<'a> IrLowerer<'a> {
             .env_faces
             .get(&fn_node)
             .is_none_or(|f| f.is_empty());
-        // Audit fix 4: the frame's own env identity — recursive and
-        // same-SCC calls inside the body forward THIS register (`ptr
-        // %env`) instead of re-reading any caller scope.
         let saved_current = self.current_compiled_fn;
         self.current_compiled_fn = Some((fn_node, env_reg));
         let scope_base = self.scopes.len();
@@ -237,15 +197,6 @@ impl<'a> IrLowerer<'a> {
             for (p, ty) in def.params.iter().zip(sig) {
                 let r = an.next_reg();
                 let reg = repr_of(&ty).reg(r);
-                // Card F6b Stage 2b round 2 (the R3 fn-word ABI): a
-                // closure-typed parameter arrives carrying the FN WORD
-                // (the caller's argument ABI) — the LLVM parameter
-                // register keeps that word, and the body's binding
-                // takes a fresh NULL env register with the pair
-                // recorded (`fat_fns[null_env] = p_reg`). The fn word
-                // never rides an env phi: the drain machinery only
-                // ever frees the null (the runtime's null-safe free
-                // no-ops it), never the word.
                 let bind_reg = if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
                     let null_r = an.next_reg();
                     an.emit(bridges::load_null(Reg::new(null_r)));
@@ -270,21 +221,13 @@ impl<'a> IrLowerer<'a> {
                     ty: ty.clone(),
                 });
             }
-            // Ruling 1: the env face mounts only when non-empty (an
-            // empty face's call sites pass `ptr null`; mounting zero
-            // views would be a no-op either way).
             if !face_empty {
                 an.enter_env_ctx(env_reg, fn_node)?;
             }
             for s in &def.body {
                 an.lower_stmt(s)?;
             }
-            // The expansion's body close, verbatim (impl_expr.rs's
-            // splice tail): the detached-box drain rides ahead of the
-            // FnExit frees.
             an.emit_detached_cell_frees_from(an.scopes.len() - 1, true, None);
-            // O2-Q3: the fn body's exit point names the fn node — the
-            // suppression map's FnExit key.
             if let Some(key) = scope_key {
                 an.emit_scope_frees(key, PointKey::FnExit(fn_node))?;
             }
@@ -315,27 +258,10 @@ impl<'a> IrLowerer<'a> {
         })
     }
 
-    /// Card F6b Stage 1: the union fresh-table-return verdict over a
-    /// dispatch target set — a `$ret#` caller-owned death registers
-    /// when ANY target the dispatch may reach returns a fresh table.
-    /// The verdict reads the shape's own `fn_ret_fresh` (complete
-    /// before any lowering — the SHAPE-driven law audit fix 5 pinned);
-    /// over the Stage-1 singleton target set it is exactly the
-    /// `contains()` it replaces, byte-identically.
     pub(super) fn union_ret_fresh(&self, targets: &[NodeId]) -> bool {
         targets.iter().any(|t| self.shape.fn_ret_fresh.contains(t))
     }
 
-    /// Card F6a: one compiled call — args lower in the caller's frame,
-    /// the call emits `CallDirect` (env first, then the typed params),
-    /// and a fresh-table return registers the target register as a
-    /// caller-owned `$ret#` death (audit fix 5: the ownership verdict
-    /// is SHAPE-driven — `fn_ret_fresh` is complete before any
-    /// lowering starts, so recursion lowering order can never starve
-    /// it). This runs BEFORE the instance dispatch: the checker's
-    /// zero-instance route never mints kids for a compiled callee, and
-    /// the `kids.is_none()` lanes below would misfile the call into
-    /// the ffi/builtin faces.
     pub(super) fn lower_compiled_call(
         &mut self,
         call_ptr: NodeId,
@@ -343,17 +269,6 @@ impl<'a> IrLowerer<'a> {
         args: &[Expr],
         reg: RegId,
     ) -> Result<TypedReg, LowerError> {
-        // Card F6b Stage 2a: a WITNESSED divergent call site routes to
-        // the fat-value indirect call; the mono path below is
-        // byte-identical to its sealed shape. The witness is the
-        // checker's `divergent_calls` — `call_fns` accumulates across
-        // inline instances and never witnesses a site. The VALUE'S OWN
-        // flow narrows the witness: the set rides the fat indirect
-        // dispatch; a MONO closure value (a same-block rebind dominated
-        // the site) rides the DIRECT mono dispatch to the value's fn
-        // with the value's own env word — the checker's per-target body
-        // checks covered every witness target, and a mono value outside
-        // the witness set (never body-checked) refuses.
         if let Some(_witnessed) = self.shape.divergent_calls.get(&call_ptr) {
             let name = match callee {
                 Expr::Identifier { name, .. } => name.clone(),
@@ -454,16 +369,6 @@ impl<'a> IrLowerer<'a> {
         }
         let ret_ty = def.ret.clone();
 
-        // Audit fix 4: the env actual never crosses frames by SSA read.
-        // An empty face passes `ptr null` (Ruling 1 — the runtime's
-        // NULL-tolerant read contract makes the views no-ops); a
-        // same-SCC callee inside a compiled body forwards the CURRENT
-        // frame's `ptr %env` (direct and mutual recursion share the one
-        // creation mint); at the root stream a capturing callee mints
-        // its env here (`mint_env`, memoized per statement); anything
-        // else — a capturing callee outside the current SCC, called
-        // from inside a compiled body — refuses (its env mint lives in
-        // another frame; F6b's fat closures lift this).
         let face_nonempty = self
             .shape
             .env_faces
@@ -482,11 +387,6 @@ impl<'a> IrLowerer<'a> {
                 && local.ty == Ty::Closure(fn_node)
                 && matches!(local.reg, crate::ir::AnyReg::Ptr(_))
             {
-                // Card F6b Stage 2b (the Ruling 4 lift): the callee's
-                // OWN local carries its creation env — an inner closure
-                // the body just bound (the creation-site mint) or a
-                // witnessed home / env-route rebind value. The env box
-                // exists in this frame; the call passes it by value.
                 match local.reg {
                     crate::ir::AnyReg::Ptr(p) => p,
                     _ => unreachable!("the Ptr guard matched above"),
@@ -503,23 +403,9 @@ impl<'a> IrLowerer<'a> {
             self.mint_env(fn_node)?
         };
 
-        // Trap-3 contract: the callee's stored positions ride the
-        // shape's `contains_tables_forced` set (the analyzer flags the
-        // args' ctor mints at the shape stage and refuses any stored
-        // table arg whose mint sites it cannot flag); the mints carry
-        // the runtime's child-lane reclaim, so the callee-stored rows
-        // die with the housing and no caller-side register names them.
-        // By the time a compiled call lowers, every stored arg's
-        // housing flag is exact.
         let mut arg_vec: Vec<AnyReg> = Vec::with_capacity(args.len());
         for a in args.iter() {
             let tr = self.lower_expr(a, None)?;
-            // Card F6b Stage 2b (the R3 arg ABI): a closure-typed
-            // argument crosses the compiled frame as its FN WORD — the
-            // fat value's env word cannot cross (one ptr per
-            // parameter), and a capture-free closure needs no env at
-            // all. The callee's closure-typed parameters self-pair
-            // their fn words at their own declarations.
             let arg_reg = match &tr.ty {
                 Ty::Closure(node) => {
                     if self
@@ -543,11 +429,6 @@ impl<'a> IrLowerer<'a> {
                     AnyReg::Ptr(Reg::new(r))
                 }
                 Ty::ClosureSet(targets) => {
-                    // Card F6b Stage 2b round 2 (the arg-ABI hardening):
-                    // a set whose ANY target captures refuses with the
-                    // same F7 diagnostic as a mono capturing argument —
-                    // the dispatch inside the callee would hand the
-                    // capturing target a NULL env word.
                     if targets
                         .iter()
                         .any(|n| self.shape.env_faces.get(n).is_some_and(|f| !f.is_empty()))
@@ -588,15 +469,6 @@ impl<'a> IrLowerer<'a> {
         let target = repr_of(&ret_ty).reg(reg);
         let symbol = format!("alm_fn_{}", fn_node.raw());
         self.emit(bridges::call_direct(target, symbol, env, arg_vec));
-        // Card F6b Stage 2b round 2 (the R3 fn-word ABI): the call's
-        // result register carries the FN WORD (the callee's return
-        // fold's runtime value) — the value the caller binds takes a
-        // fresh NULL env register. For a closure-set return the pair
-        // records the word (`fat_fns[null_env] = target`) so the
-        // dispatch through the value reads it; for a mono return the
-        // dispatch is symbol-based and needs no pair. Either way the
-        // fn word never rides an env phi, so the join/drain machinery
-        // never frees it.
         let value_reg = if matches!(&ret_ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
             let null_r = self.next_reg();
             self.emit(bridges::load_null(Reg::new(null_r)));
@@ -609,13 +481,6 @@ impl<'a> IrLowerer<'a> {
             target
         };
 
-        // Audit fix 5: the caller-owned death for a FRESH table return
-        // (`fn_ret_fresh` — a table return reaching no parameter). The
-        // death rides the target register: a consumed-or-unused result
-        // frees at the statement's end; a returned or re-housed result
-        // is spared by the existing rematch/housing-claim machinery.
-        // A param pass-through return (`fn_ret_params`) registers
-        // NOTHING — the caller already owns the argument.
         let result_id = target.id();
         let caller_scope = self.scopes.len() - 1;
         let ret_walk_depth = self.cur_walk_depth();
@@ -625,7 +490,6 @@ impl<'a> IrLowerer<'a> {
                 key.clone(),
                 PendingDeath {
                     reg: Reg::new(result_id),
-                    // $ret# synthetic keys are never in `captured`.
                     decl_fn: None,
                     walk_depth: ret_walk_depth,
                     orphaned: true,
@@ -641,13 +505,6 @@ impl<'a> IrLowerer<'a> {
         })
     }
 
-    /// Card F6b Stage 2a: the divergent dispatch — the callee value is
-    /// a fat pair (the env word is the joined register, the fn word the
-    /// companion phi the fat join recorded); the call emits
-    /// `CallIndirect` (`call <ret> %vF(ptr %vE, <typed args...>)`), and
-    /// a fresh-table return registers the caller-owned `$ret#` death
-    /// over the target set (`union_ret_fresh`). The targets' return
-    /// types unified at the checker, so the dispatch binds one `<ret>`.
     fn lower_divergent_call(
         &mut self,
         call_ptr: NodeId,
@@ -667,10 +524,6 @@ impl<'a> IrLowerer<'a> {
             }
         };
         let local = self.read_var(&name)?;
-        // Card F6b Stage 2a (the audit guard): the dispatch's value must
-        // BE the divergent set — a straight-line overwrite of a
-        // divergent local leaves a mono value whose register carries no
-        // fn word (the join's pair died with the overwrite).
         if !matches!(local.ty, Ty::ClosureSet(_)) {
             return Err(LowerError(Diagnostic::ty(format!(
                 "the divergent dispatch through '{name}' has no fat value — \
@@ -706,8 +559,6 @@ impl<'a> IrLowerer<'a> {
         }
         let target = repr_of(&ret_ty).reg(reg);
         self.emit(bridges::call_indirect(Some(target), fnp, env_reg, arg_vec));
-        // The caller-owned death for a FRESH table return, unioned over
-        // the target set — the same contract the mono dispatch spells.
         let result_id = target.id();
         let caller_scope = self.scopes.len() - 1;
         let ret_walk_depth = self.cur_walk_depth();
@@ -717,7 +568,6 @@ impl<'a> IrLowerer<'a> {
                 key.clone(),
                 PendingDeath {
                     reg: Reg::new(result_id),
-                    // $ret# synthetic keys are never in `captured`.
                     decl_fn: None,
                     walk_depth: ret_walk_depth,
                     orphaned: true,

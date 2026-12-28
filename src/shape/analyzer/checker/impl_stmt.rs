@@ -40,23 +40,13 @@ impl Checker {
                 for (i, (name, ty)) in names.iter().zip(expr_types.iter()).enumerate() {
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), ty.clone(), key)?;
-                    // Card F6b Stage 2b (the audit hygiene): the DECL
-                    // binding's fn home stamps AFTER the declaration's
-                    // own supersede-clear — the fresh literal is its
-                    // binding's first home, and a stale home from a
-                    // redeclared slot died with the clear above.
                     if let Some(Expr::Function { .. }) = exprs.get(i) {
                         self.stamp_original_home(name, exprs[i].id());
                     }
                 }
                 for ((name, expr), ty) in names.iter().zip(exprs.iter()).zip(expr_types.iter()) {
                     self.track_mint_binding(name, expr);
-                    // Card F6a round 2 (Ruling 6): a local initialized
-                    // from an env capture's table (or from another
-                    // such alias) is itself env-borrowed.
                     self.note_env_borrowed_table(lat, name, expr, ty);
-                    // Card F6a hardening (compile-diff S3): the
-                    // compiled-call fresh-table tracker.
                     self.track_frame_borrow(name, expr, ty);
                 }
                 for name in &names[exprs.len()..] {
@@ -77,78 +67,23 @@ impl Checker {
             }
             Stmt::Assignment { name, expr, .. } => {
                 if let Expr::Function { .. } = expr {
-                    // Card F1: a fn literal REBINDING an existing home
-                    // inside an arm/loop keeps the pre-F1 silent drop
-                    // (bind_function declares into the arm's frame,
-                    // end_scope buries it, the outer name keeps its old
-                    // binding) — the card's conditional tried the crisp
-                    // Tier-2 refusal and the locked corpus FAILED it
-                    // (fn_lexical_dead_branch / fn_lexical_while_false
-                    // pin the drop's semantics: the dead-branch closure
-                    // never materializes and the old fn answers), so
-                    // the refusal waits for F4's deliberate relock.
-                    // Card F4 (W4): a STRAIGHT-LINE fn-literal rebind
-                    // whose literal captures a block-local routes
-                    // through the ENV — the lowerer eager-mints at this
-                    // assignment and the calls through the name mount
-                    // the env face (the old W4 refusal's escape). The
-                    // arm/loop faces keep the silent drop above: the
-                    // oversight ruling defers divergent fn joins to
-                    // F5/F6.
-                    // Card F6b Stage 2a (the W6 lift): an ARM/LOOP
-                    // fn-literal rebind over a name whose value is a
-                    // closure — a VALUE (a `Closure`/`ClosureSet` flow)
-                    // or an FN HOME (the literal's Unknown value node;
-                    // the name's FIRST fn home names the fn the old
-                    // value resolves to) — takes the fat-closure env
-                    // route: the join dispatches indirectly and the
-                    // runtime phi selects the taken arm's fn. This is
-                    // what keeps the live-branch rebind honest
-                    // (`f = fn2` answers 2) AND the dead-arm semantics
-                    // exact (the dispatch selects fn1 — the sealed
-                    // `fn_lexical_*` pins stay 1/0). The straight-line
-                    // rebind (cond_depth == 0) keeps its own route
-                    // byte-for-byte, and a name with no prior closure
-                    // value or home (the bare-decl nil-path shape) keeps
-                    // the silent drop.
                     let prev = self.var_type(lat, name).ok();
                     let ty = self.bind_function(lat, name, expr, true);
                     self.refuse_shared_compiled_captures(expr.id())?;
                     let prev_value = match &prev {
                         Some(t @ (Ty::Closure(_) | Ty::ClosureSet(_))) => Some(t.clone()),
-                        _ => {
-                            // The fn-HOME flow: the pre-construct fn is
-                            // the name's FIRST fn home (the decl-time
-                            // binding — immutable across the checker's
-                            // passes; the current home is the walk's
-                            // pre-registered rebind). A name whose FIRST
-                            // fn binding IS this literal (the bare-decl
-                            // nil-path shape) is not a rebind — the
-                            // silent drop stays. Card F6b Stage 2a
-                            // polish (Fix C): the home rides the
-                            // binding's coordinate.
-                            self.original_homes
-                                .get(&self.flow_coord_read(name))
-                                .filter(|old| **old != expr.id())
-                                .map(|old| Ty::Closure(*old))
-                        }
+                        _ => self
+                            .original_homes
+                            .get(&self.flow_coord_read(name))
+                            .filter(|old| **old != expr.id())
+                            .map(|old| Ty::Closure(*old)),
                     };
                     if self.cond_depth > 0
                         && let Some(prev_c) = prev_value
                     {
                         let joined = join_ty(&prev_c, &Ty::Closure(expr.id()));
-                        // The DIVERGENT FLOW override: the join's type
-                        // rides the checker's own pass-stable map — the
-                        // dispatch routing (and every read of the name)
-                        // sees the set here, ahead of the frames the
-                        // interleave's snapshots restore. Card F6b
-                        // Stage 2a polish (Fix C): the write rides the
-                        // binding's coordinate.
                         self.divergent_flow_tys
                             .insert(self.flow_coord_read(name), joined.clone());
-                        // The fn-HOME flow's witness: the join construct
-                        // and the pre-construct fn (the lowerer's join
-                        // mints the old fn's fn word on the pre edge).
                         if !matches!(
                             prev.as_ref(),
                             Some(Ty::Closure(_)) | Some(Ty::ClosureSet(_))
@@ -161,9 +96,6 @@ impl Checker {
                         }
                         self.assign_fn_binding(name, Some(expr.id()));
                         self.env_route_rebinds.insert(stmt.id(), expr.id());
-                        // The face rides the rebind: the eager mint and
-                        // every call through the name read it from here
-                        // on.
                         self.stamp_rebind_env_face(lat, expr.id())?;
                         if let Some(frame) = self
                             .frames
@@ -187,9 +119,6 @@ impl Checker {
                             .is_some_and(|depths| depths.values().any(|&d| d > 0))
                     {
                         self.env_route_rebinds.insert(stmt.id(), expr.id());
-                        // The face rides the rebind: the eager mint and
-                        // every call through the name read it from here
-                        // on.
                         self.stamp_rebind_env_face(lat, expr.id())?;
                     }
                     if let Some(frame) = self
@@ -214,8 +143,6 @@ impl Checker {
                         .last()
                         .is_some_and(|o| o.contains_key(name));
                 if matches!(expr, Expr::Nil { .. }) {
-                    // Card F6a round 2 (Ruling 6): nil releases the
-                    // table — the alias verdict dies with it.
                     self.note_env_borrowed_table(lat, name, expr, &expected);
                     if !matches!(expected, Ty::Tbl(_) | Ty::Unknown(_)) {
                         return Err(Diagnostic::ty(format!(
@@ -231,34 +158,12 @@ impl Checker {
                     return Ok(());
                 }
                 let actual = self.check_expr(lat, expr)?;
-                // Card F6a round 2 (Ruling 6): the assigned value's
-                // provenance decides the alias verdict.
                 self.note_env_borrowed_table(lat, name, expr, &actual);
-                // Card F6a hardening (compile-diff S3): the
-                // compiled-call fresh-table tracker.
                 self.track_frame_borrow(name, expr, &actual);
-                // Card F4: the Tier-1 assign escape guard is LIFTED —
-                // a closure assigned to an outer local from inside an
-                // arm/loop carries its env through F4's null-phi joins
-                // (the merge collapses the surviving mints onto the
-                // join register) and the pre-overwrite reclaims. The
-                // narrow residual: a CAPTURED (boxed) carrier has no
-                // dominating env register for the join — its box slot
-                // rewrites per path and the displaced envs' entries
-                // cannot fold — those wait for F5/F6 and keep the
-                // verbatim refusal. `fn_captures` is the conservative
-                // boxing proxy (any fn capturing the name); every
-                // shape it refuses was already refused at baseline, so
-                // the lift is drift-free by construction.
                 if matches!(lat.resolve(&actual), Ty::Closure(_) | Ty::ClosureSet(_))
                     && let Some(&floor) = self.cond_floors.last()
                     && self.name_is_boxed_capture(name)
                 {
-                    // The declaring frame: the innermost frame holding
-                    // the name's type. A name NO frame holds is
-                    // declared outside every pushed frame (root-scope
-                    // locals ride `top`/the walk snapshot) — with an
-                    // arm floor open it is outer by definition.
                     let target_is_outer =
                         match self.frames.iter().rposition(|f| f.types.contains_key(name)) {
                             Some(idx) => idx < floor,
@@ -275,18 +180,6 @@ impl Checker {
                 Self::reject_face_extraction(expr, &actual)?;
                 self.track_mint_binding(name, expr);
                 if expected != actual {
-                    // Card F6b Stage 2a (the W6 lift): two DIFFERENT
-                    // closure values meeting at one name join into the
-                    // divergent set — the value phi at the join carries
-                    // both and the dispatch selects the runtime target
-                    // (the old law refused here). The stored flow type
-                    // is the JOIN (`join_ty`'s ClosureSet arms); every
-                    // other type keeps the lattice's own law verbatim.
-                    // A straight-line overwrite also joins (the fat
-                    // value it would need does not exist, so a later
-                    // dispatch through it refuses at the lowerer — a
-                    // refusal where the old law refused too, never a
-                    // new acceptance).
                     let exp_resolved = lat.resolve(&expected);
                     let act_resolved = lat.resolve(&actual);
                     let divergent = matches!(&exp_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
@@ -299,12 +192,6 @@ impl Checker {
                         lat.resolve(&actual)
                     };
                     self.write_back(name, resolved.clone());
-                    // Card F6b Stage 2a: the flow override tracks the
-                    // straight-line rebind too — the value replaces the
-                    // flow (a later witnessed dispatch then refuses at
-                    // the lowerer's fat-value guard, never
-                    // misdispatches). Card F6b Stage 2a polish (Fix
-                    // C): the update rides the binding's coordinate.
                     if let Some(flow) = self.divergent_flow_tys.get_mut(&self.flow_coord_read(name))
                     {
                         *flow = resolved;
@@ -317,10 +204,6 @@ impl Checker {
             Stmt::IndexAssign {
                 obj, key, value, ..
             } => {
-                // Card F6a hardening (compile-diff S3): the
-                // compiled-call fresh-table store wall (root-stream
-                // class; ungated in the check itself — the wall's own
-                // doc below carries the law).
                 self.refuse_compiled_call_result_store(obj, key)?;
                 let (elem, _obj_desc) = self.check_index_base(lat, obj)?;
                 let _key_ty = self.check_index_key(lat, key)?;
@@ -386,8 +269,6 @@ impl Checker {
                 self.cond_floors.push(self.frames.len() - 1);
                 self.loop_depth += 1;
                 self.cond_depth += 1;
-                // Card F6b Stage 2a: the open construct's id — the
-                // fn-home flow's divergent-join witness keys it.
                 self.cond_constructs.push(stmt.id());
                 self.check_block(lat, body);
                 self.cond_constructs.pop();
@@ -411,8 +292,6 @@ impl Checker {
                 self.begin_scope();
                 self.cond_floors.push(self.frames.len() - 1);
                 self.cond_depth += 1;
-                // Card F6b Stage 2a: the open construct's id spans both
-                // arms (the fn-home flow's witness keys it).
                 self.cond_constructs.push(stmt.id());
                 self.check_block(lat, then_body);
                 self.cond_depth -= 1;
@@ -490,14 +369,6 @@ impl Checker {
                         }
                     };
                     let actual = self.check_expr(lat, expr)?;
-                    // Card F6a (Ruling 6): a compiled fn cannot return
-                    // an env-borrowed table — the row's housing is the
-                    // callee's env, and the caller would share its
-                    // ownership across the frame boundary. The
-                    // hardening extends the face to ROW reads: `return
-                    // cap[k]` returns a row whose housing is the env's
-                    // table (measured: the row double-frees at exit in
-                    // the compiled twin).
                     if let Some(cfn) = self.checking_compiled
                         && let Some(base) = self.env_borrowed_source(cfn, expr)
                         && matches!(lat.resolve(&actual), Ty::Tbl(_))
@@ -509,27 +380,7 @@ impl Checker {
                              lifts this)"
                         )));
                     }
-                    // Card F4: the Tier-1 return escape guard (the
-                    // `!pre_arm_closure_val` predicate) is LIFTED — a
-                    // closure returned from inside a conditional
-                    // arm/loop carries its env on the return edge, and
-                    // with more than one real return edge the edges'
-                    // envs fold onto the result phi (the one register
-                    // that dominates every path past the call); a
-                    // single-edge body's mint already dominates the
-                    // exit. Every internal return carries a value
-                    // (the R15 gate), so an arm return always implies
-                    // a second edge — the fold always covers the
-                    // arm-minted faces. A boxed carrier cannot reach
-                    // here: its assignment was already refused by the
-                    // assign face's captured residual.
                     lat.unify(&expected, &actual)?;
-                    // Card F6b Stage 2a (the W6 lift): two DIFFERENT
-                    // closure values returning from one body join into
-                    // the divergent set — the return edges' phi carries
-                    // both and the dispatch selects (the old law
-                    // refused here). The return context's type is the
-                    // JOIN.
                     let exp_resolved = lat.resolve(&expected);
                     let act_resolved = lat.resolve(&actual);
                     let divergent = matches!(&exp_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
@@ -550,11 +401,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Card F6a hardening (compile-diff S3): the fn-home lookup the
-    /// tracker uses, WITHOUT the omni resolution telemetry — the
-    /// tracker's bookkeeping must not move the census (the F4 law).
-    /// Mirrors resolve_fn_binding's frames / creation-chain / root
-    /// tiers silently.
     pub(super) fn compiled_fn_home(&self, name: &str) -> Option<NodeId> {
         let base = self.expansion_frame_bases.last().copied().unwrap_or(0);
         self.frames[base..]
@@ -574,19 +420,7 @@ impl Checker {
             .or_else(|| self.root_fns.get(name).copied().flatten())
     }
 
-    /// Card F6a hardening (compile-diff S3): the root-stream tracker
-    /// for the compiled-call fresh-table return class. A local bound
-    /// to a compiled-marked call's table return rides an ownership
-    /// contract the per-instance solve cannot model across the
-    /// compiled dispatch (no instance exists for it), so a later
-    /// store over a slot that a same-frame local row-borrowed refuses
-    /// (the pd_escape class). The bookkeeping is mode-independent;
-    /// the wall itself fires only under `--compile=compiled`.
     pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty) {
-        // The claims a binding drops die with the rebind ONLY on a
-        // straight-line path: inside a conditional arm the old value
-        // may survive, so the row-borrow claims (and the alias
-        // verdicts) stand until the join.
         if self.cond_depth == 0 {
             self.call_result_locals.remove(name);
             self.frame_row_borrows.retain(|_, borrowers| {
@@ -605,10 +439,6 @@ impl Checker {
         }
         match expr {
             Expr::Identifier { name: src, .. } => {
-                // A fn-value alias of a compiled-marked fn: the alias's
-                // calls are compiled dispatches too. A non-compiled
-                // rebind clears the alias verdict on the straight-line
-                // path.
                 let compiled = self
                     .compiled_fn_home(src)
                     .is_some_and(|ptr| self.ctx.compiled_fns.contains(&ptr))
@@ -660,12 +490,6 @@ impl Checker {
         }
     }
 
-    /// Card F6a hardening (compile-diff S3): the store-side face of
-    /// the compiled-call fresh-table tracker — UNGATED on the surface
-    /// mode: under `--compile=auto` a compiled-marked (recursive) fn's
-    /// dispatch carries the same hole; the wall reads the tracker's
-    /// compiled-call bindings, which only exist where a compiled
-    /// dispatch produced them.
     pub(super) fn refuse_compiled_call_result_store(
         &self,
         obj: &Expr,
@@ -692,12 +516,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Card F6a hardening (compile-diff S3): the env-borrowed source
-    /// of a returned expression — the capture (or env-borrowed alias)
-    /// whose housing the returned table/row shares. Direct
-    /// identifiers ride the existing law; the ROW-READ face (`return
-    /// cap[k]`, `return cap.field`) borrows the env's housing too
-    /// (measured: the row double-frees at exit in the compiled twin).
     fn env_borrowed_source(&self, cfn: NodeId, expr: &Expr) -> Option<String> {
         let is_borrowed = |n: &str| {
             self.ctx
@@ -724,20 +542,6 @@ impl Checker {
         }
     }
 
-    /// Card F6a round 2 (Ruling 6): record or clear the env-borrowed
-    /// table verdict for one body local of the compiled fn being
-    /// checked. A local whose value IS an env capture's table —
-    /// directly, or through a chain of such locals — shares the
-    /// capture's env housing, so returning it must refuse exactly
-    /// like returning the capture itself (`local alias = cap_tbl;
-    /// return alias` can no longer bypass the guard). Any other
-    /// initializer (a fresh ctor, a call result, nil) REPLACES the
-    /// verdict — the binding no longer rides the env. The tracking is
-    /// name-scoped per fn (the direct-alias law this card charters;
-    /// scope-shadowed redeclarations of one name stay beyond it). The
-    /// hardening adds the ROW-READ face: `local alias = cap[k]` binds
-    /// a row of the env's housing — returning it shares the env's
-    /// ownership exactly like the table itself.
     fn note_env_borrowed_table(&mut self, lat: &UnknownStore, name: &str, expr: &Expr, ty: &Ty) {
         let Some(cfn) = self.checking_compiled else {
             return;
@@ -751,8 +555,6 @@ impl Checker {
         }
         let src: Option<&str> = match expr {
             Expr::Identifier { name, .. } => Some(name.as_str()),
-            // the ROW-READ face: `local alias = cap[k]` binds a row of
-            // the env's housing — env-borrowed like the table itself.
             Expr::Index { obj, .. } | Expr::Field { obj, .. } => match obj.as_ref() {
                 Expr::Identifier { name, .. } => Some(name.as_str()),
                 _ => None,

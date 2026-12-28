@@ -19,9 +19,6 @@ pub enum Terminator {
     },
     Halt,
     Return(Reg<Ptr>),
-    /// Card F6a: a compiled fn's typed return — the value register
-    /// leaves the fn's frame for its caller. The boundary `Return`
-    /// (ptr-typed, the args-table hand-off) is the root body's alone.
     ReturnVal(AnyReg),
 }
 
@@ -235,12 +232,6 @@ pub enum Instr {
 
     Phi(PhiRegs),
 
-    /// Card F6a: a direct call into a compiled function — `target`
-    /// receives the callee's typed return, `env` is always the first
-    /// actual (parameter 0 of the callee's define, the F6b hook), and
-    /// `args` are the monomorphic typed parameters. The callee symbol
-    /// rides the instruction (`alm_fn_<id>`), so the artifact text is
-    /// self-describing without a shape lookup.
     CallDirect {
         target: AnyReg,
         symbol: String,
@@ -248,27 +239,11 @@ pub enum Instr {
         args: Vec<AnyReg>,
     },
 
-    /// Card F6b Stage 1: materialize one compiled fn's code pointer —
-    /// the fat closure's fn word. `symbol` is the callee's
-    /// `alm_fn_<id>`; the backend spells this module's own internal
-    /// define's address as an opaque pointer. Dormant under the
-    /// Stage-1 guards: no lowerer path emits it yet.
     FnPtr {
         target: Reg<Ptr>,
         symbol: String,
     },
 
-    /// Card F6b Stage 1: the fat-closure indirect dispatch — `fnp` is
-    /// the callee's code pointer (the fat value's fn word, invoked
-    /// directly: under opaque pointers the register stands alone in
-    /// the callee position, no `ptr` token), `env` the callee's
-    /// parameter 0 (the fat value's env word — possibly the null
-    /// register for a capture-free callee, which ignores it), `args`
-    /// the monomorphic typed parameters. `target` is `None` only for
-    /// a value-discarding dispatch; the checker guarantees every
-    /// compiled callee returns a value, so `None` is the Stage-2
-    /// statement-position spelling. Dormant under the Stage-1 guards:
-    /// no lowerer path emits it yet.
     CallIndirect {
         target: Option<AnyReg>,
         fnp: Reg<Ptr>,

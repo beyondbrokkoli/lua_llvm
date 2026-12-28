@@ -1,12 +1,3 @@
-// Card O7c: the builder's read-only input seam, split out of
-// own_build.rs as a pure move (zero behavior change). `OwnInputs`
-// (and its `gather`), the per-instance `Prep` precompute, and the AST
-// indexers/scopers the solve reads at setup: the call-callee index,
-// the scope maps, the break floors, the gated-arm census, the
-// creation captures, the index-key lanes, and the constructor-alloc
-// collection. The solve itself lives in `own_build.rs`; the verdict
-// derivations live in `own_derive.rs`.
-
 use super::BindingKey;
 use super::own::{AllocId, CellId};
 use crate::analysis::AnalysisContext;
@@ -16,11 +7,6 @@ use crate::shape::facts::{InstanceId, InstanceInfo, KeyLane};
 use crate::surface::Surface;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The builder's read-only input seam — everything the solve may
-/// see, borrowed at Step 5.5 while both the converged `Analyzer`
-/// evidence and the complete checker exports are alive. The bare
-/// `usize` site indexes cross into `AllocId`s at the `ctor_alloc`
-/// boundary and never appear inside the solve.
 pub struct OwnInputs<'a> {
     pub ast: &'a [Stmt],
     pub sites: &'a BTreeMap<NodeId, usize>,
@@ -30,7 +16,6 @@ pub struct OwnInputs<'a> {
     pub fn_body_depths: &'a BTreeMap<NodeId, usize>,
     pub fn_capture_depths: &'a BTreeMap<NodeId, BTreeMap<String, usize>>,
     pub fn_capture_gens: &'a BTreeMap<NodeId, BTreeMap<String, u64>>,
-    /// Card P3g: the declaring owner per captured name (capturer keyed).
     pub fn_capture_owners: &'a BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     pub env_faces: &'a BTreeMap<NodeId, BTreeMap<String, crate::shape::Ty>>,
     pub env_face_depths: &'a BTreeMap<NodeId, BTreeMap<String, usize>>,
@@ -38,43 +23,23 @@ pub struct OwnInputs<'a> {
     pub ref_keys: &'a BTreeMap<NodeId, BindingKey>,
     pub bind_keys: &'a BTreeMap<(NodeId, String), BindingKey>,
     pub surface: Surface,
-    /// O5: the walk's edge rows — the arbitration's fallback side.
-    /// Where the derivation reproduces a statement's rows exactly
-    /// (the measured-equivalence rules), the derived verdicts render;
-    /// where it has no cover (the four measured classes: the
-    /// loop-fixpoint self-displacement, the interproc-alias blind
-    /// events, the captured-rebind overwrites, the ffi-mint rows),
-    /// these rows transport verbatim.
     pub legacy_ret_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
     pub legacy_break_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
     pub legacy_ret_keep_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
     pub site_names: &'a BTreeMap<usize, String>,
-    /// O5 (PF-4): the call expression → its callee's name.
     pub call_callee: &'a BTreeMap<NodeId, String>,
-    /// O7: the Step-4 deferrals (the walk's recorded would-be
-    /// refusals — the adjudication's inputs).
     pub step4_deferrals: &'a [super::own_facts::Step4Deferral],
-    /// O7: the ghost→site bridge (the owner row's site evidence).
     pub ghost_site: &'a BTreeMap<usize, usize>,
-    /// Card P1: the self-returning call rebinds (per statement, the
-    /// rebound names) — the assignment transfer reads this to conserve
-    /// the strict face's ownership instead of the demoted borrow.
     pub self_rebinds: &'a BTreeMap<NodeId, BTreeSet<String>>,
 }
 
 impl<'a> OwnInputs<'a> {
-    /// The callee name at a call expression, if it was an identifier
-    /// call (the displacement refusals' wordings name it).
     pub fn call_callee_name(&self, call: &NodeId) -> Option<&'a String> {
         self.call_callee.get(call)
     }
 }
 
 impl<'a> OwnInputs<'a> {
-    /// Gathers the seam at Step 5.5: the analysis context (ast,
-    /// sites, origins, ctor lines), the analyzer's converged evidence
-    /// (the binding keys, the capture census, the surface), and the
-    /// checker's complete exports (the instances and the env faces).
     pub(super) fn gather(
         ctx: &'a AnalysisContext<'a>,
         a: &'a super::Analyzer,
@@ -109,7 +74,6 @@ impl<'a> OwnInputs<'a> {
     }
 }
 
-/// One instance's precomputed solve context.
 pub(super) struct Prep<'a> {
     pub(super) stmts: BTreeMap<NodeId, &'a Stmt>,
     pub(super) param_keys: Vec<BindingKey>,
@@ -120,12 +84,6 @@ pub(super) struct Prep<'a> {
     pub(super) conditional: BTreeSet<NodeId>,
 }
 
-/// O5 scratch: per instance, per break statement, the crossed scopes'
-/// floor — the innermost enclosing loop's body scope depth (the
-/// binding keys' declaring-depth space; the legacy `plan_break_exits`
-/// iterates `loop_scope_entries.last()..`). Mirrors the walk's scope
-/// pushes: a Do block, a While body and each If arm push one scope.
-/// Nested fn literals are other instances' territory — skipped.
 pub(super) fn break_floors_of(
     inputs: &OwnInputs<'_>,
     info: &InstanceInfo,
@@ -173,11 +131,6 @@ fn walk_break_floors(
     }
 }
 
-/// O5 (PF-4): the walk's `arm_depth` mirror — the statements inside a
-/// While body or an If arm (Do blocks do not bump `arm_depth`; nested
-/// fn literals are other instances' territory). A store on a gated
-/// statement is a `may-displace` fact — the walk's policy never
-/// refuses it, so the heal never touches its call sites.
 pub(super) fn gated_of(
     inputs: &OwnInputs<'_>,
     info: &InstanceInfo,
@@ -210,17 +163,12 @@ fn walk_gated(body: &[Stmt], gated: bool, out: &mut BTreeSet<NodeId>) {
     }
 }
 
-/// Indexes a body: every call expression → its enclosing statement
-/// (nested fn bodies are other instances' territory — their calls map
-/// in their own instance's walk).
 pub(super) fn index_call_stmts(body: &[Stmt], call_stmt: &mut BTreeMap<NodeId, NodeId>) {
     for stmt in body {
         index_call_stmt(stmt, stmt.id(), call_stmt);
     }
 }
 
-/// O5 (PF-4): indexes every call's callee name (identifier callees;
-/// the dotted routes never carried a displacement refusal).
 pub fn index_call_callees_root(ast: &[Stmt]) -> BTreeMap<NodeId, String> {
     let mut map = BTreeMap::new();
     index_call_callees(ast, &mut map);
@@ -378,18 +326,11 @@ fn index_call_expr(expr: &Expr, enclosing: NodeId, call_stmt: &mut BTreeMap<Node
             index_call_expr(left, enclosing, call_stmt);
             index_call_expr(right, enclosing, call_stmt);
         }
-        // A nested fn body is another instance's territory.
         Expr::Function { .. } => {}
         _ => {}
     }
 }
 
-/// Per instance, per statement: the bindings in scope there. The
-/// parameters and the captures ride the whole body; a declared binding
-/// joins its block's scope from its declaration onward; the block
-/// bodies (do/while/if arms) each scope their own declarations. The
-/// nested fn bodies are other instances' territory (their statements
-/// never appear in this body).
 pub(super) fn scope_map_of(
     inputs: &OwnInputs<'_>,
     info: &InstanceInfo,
@@ -474,8 +415,6 @@ fn walk_scope_stmts(
     }
 }
 
-/// The capture census the solver reads at creation sites: per fn
-/// expression node, the creator-chain `BindingKey` per captured name.
 pub(super) fn build_creation_captures(
     inputs: &OwnInputs<'_>,
 ) -> BTreeMap<NodeId, BTreeMap<String, BindingKey>> {
@@ -499,10 +438,6 @@ pub(super) fn build_creation_captures(
     out
 }
 
-/// The per-instance `index_key_lanes` joined into one view — the
-/// lane of an index key is a property of the key expression's type,
-/// and the monomorphism law keeps every instance of a body in
-/// agreement, so the join cannot conflict.
 pub(super) fn join_index_key_lanes(inputs: &OwnInputs<'_>) -> BTreeMap<NodeId, KeyLane> {
     let mut out = BTreeMap::new();
     for info in inputs.instances.values() {
@@ -539,9 +474,6 @@ pub(super) fn instance_capture_keys(
         .collect()
 }
 
-/// Builds one instance's precomputes: the statement index, the
-/// conditional-statement set, the loop-nested (summary) and local
-/// allocations, the parameter keys, and the owned-key set.
 pub(super) fn build_prep<'a>(
     inputs: &OwnInputs<'a>,
     info: &'a InstanceInfo,
@@ -590,9 +522,6 @@ pub(super) fn build_prep<'a>(
     }
 }
 
-/// Indexes the body: every statement (skipping nested fn bodies —
-/// another instance's territory), whether it sits in a loop's
-/// extent, and every ctor allocation's summary-ness.
 #[allow(clippy::too_many_arguments)]
 fn index_body<'a>(
     inputs: &OwnInputs<'_>,
@@ -662,9 +591,6 @@ fn index_body<'a>(
     }
 }
 
-/// The ctor allocations an expression names (its own and its
-/// nested entries' — a nested ctor is an entry of the outer one and
-/// is its own allocation).
 fn collect_ctor_allocs(
     inputs: &OwnInputs<'_>,
     stmt: &Stmt,
@@ -785,14 +711,10 @@ fn collect_ctor_allocs_expr(
     }
 }
 
-/// The ctor node's allocation — the shared Origin Separation Law-legal
-/// lookup (`own::ctor_alloc_of`), read off the builder's inputs.
 fn ctor_alloc_of(inputs: &OwnInputs<'_>, id: NodeId) -> Option<AllocId> {
     super::own::ctor_alloc_of(inputs.sites, inputs.origins, id)
 }
 
-/// The owned-key set: every binding this body declares (the
-/// `bind_keys` entries keyed at its statements) plus its parameters.
 fn owned_keys_of(
     inputs: &OwnInputs<'_>,
     stmts: &BTreeMap<NodeId, &Stmt>,

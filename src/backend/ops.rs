@@ -105,8 +105,6 @@ pub(super) fn cmp_regs(
     }
 }
 
-/// Card F6a: `labels` spells a block id as its label text (`b{id}` for
-/// the root body — the sealed text; `fn<i>_b<n>` inside compiled fns).
 pub(super) fn emit_phi<R: Repr>(
     target: &Reg<R>,
     args: &[(BlockId, Reg<R>)],

@@ -42,11 +42,6 @@ impl Checker {
                  a closure cannot capture itself"
             )));
         }
-        // Card F1: the V1 straight-line gate is OPEN — closures may be
-        // created inside conditional arms and loop bodies. Their
-        // Tier-1 boundary is the escape guards (Stmt::Return,
-        // Stmt::Assignment, record literals) reading `cond_floors` /
-        // `fn_base_frames`; F4's null-phi env teardown lifts it.
         let caps = self.ctx.fn_captures.get(&ptr).cloned().unwrap_or_default();
         let depths = self.ctx.fn_capture_depths.get(&ptr).cloned();
         let gens = self.ctx.fn_capture_gens.get(&ptr).cloned();
@@ -125,13 +120,6 @@ impl Checker {
         Ok(Ty::Closure(ptr))
     }
 
-    /// Card F4 (W4): the rebind-time face stamp — a fn literal
-    /// assigned to an outer name must carry its env face from the
-    /// ASSIGNMENT on (the lowerer's eager mint reads it; the calls
-    /// through the name mount it), not lazily at a first value use.
-    /// Mirrors `create_closure`'s construction: the face resolves the
-    /// captured bindings while they are alive, stamps depths/gens,
-    /// and unifies against any earlier creation site's face.
     pub(super) fn stamp_rebind_env_face(
         &mut self,
         lat: &mut UnknownStore,
