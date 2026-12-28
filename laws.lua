@@ -814,9 +814,9 @@ M.laws = {
     kind = "REFUSAL-LAW",
     scope = { "cases/async_yield_drain_word_panics.lua" },
     statement =
-      "The drain word 0x0005000000000000 is a reserved NaN64 cell: async.yield " ..
-      "of it (or of the numeric face 1407374883553280) is a runtime fatal naming " ..
-      "the reserved word.",
+      "The drain word 0x0005000000000000 is a reserved NaN64 cell — the ABI's " ..
+      "ALM_ASYNC_DRAIN constant — and async.yield of it (or of the numeric " ..
+      "face 1407374883553280) is a runtime fatal naming the reserved word.",
     rationale =
       "The reserved NaN64 encoding space belongs to the runtime's internal tags " ..
       "(the drain word among them); user data colliding with it must die loudly " ..
@@ -830,6 +830,161 @@ M.laws = {
     },
     anchors = {
       { file = "cases/async_yield_drain_word_panics.lua", needle = "drain word" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "ALM_ASYNC_DRAIN" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section AB — the value/table ABI (crates/alm-abi + its consumers)
+  -- alm-driver is deliberately left out (außen vor): its laws are
+  -- CLI/driver-behavior laws, a separate concern from the data ABI.
+  -- The abi crate carries almost no prose: its laws are encoded as
+  -- constants and compile-time asserts — the catalog names them.
+  -- ================================================================
+
+  {
+    id = "AB-table-64-byte",
+    kind = "CONTRACT",
+    scope = { "crates/alm-abi/src/lib.rs", "src/backend/table.rs",
+              "crates/alm-rt/src/rt/table.rs" },
+    statement =
+      "RawAlmTable is the fixed 64-byte table header ABI: the twelve field " ..
+      "offsets are pinned by the ALM_TABLE_*_OFFSET constants and by the " ..
+      "compile-time assert ('AlmTable must stay the 64-byte ABI'); every " ..
+      "consumer reads fields and header bytes through those constants — the " ..
+      "backend's field addressing and the runtime's flag decode — never " ..
+      "through private arithmetic.",
+    rationale =
+      "Single-sourced layout: a field added or resized moves the offsets for " ..
+      "both sides in one patch, because both sides name the same constants. " ..
+      "The static assert IS the enforcement — deleting it is losing the law, " ..
+      "which is why this record's needle sits on the assert's own message: " ..
+      "the day it rots, the law has lost its teeth and must be re-derived.",
+    enforced_by = {
+      { pin = { suite = "crates/alm-abi/src/lib.rs",
+                mentions = "must stay the 64-byte ABI" } },
+      { pin = { suite = "src/backend/table.rs",
+                mentions = "ALM_TABLE_LEN_OFFSET" } },
+    },
+    anchors = {
+      { file = "crates/alm-abi/src/lib.rs", needle = "assert_abi_offsets!" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "ALM_TABLE_SPARSE_MAP_OFFSET" },
+      { file = "src/backend/table.rs", needle = "ALM_TABLE_BORDER_OFFSET" },
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "alm_abi::TABLE_FLAG_CONTAINS_TABLES" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "AB-str-key-tag-space",
+    kind = "CONTRACT",
+    scope = { "crates/alm-abi/src/lib.rs" },
+    statement =
+      "STR_KEY_TAG = i64::MIN carves the string-key range out of the integer " ..
+      "key space: a key is a string key iff its top two bits are 11 " ..
+      "((index & (3 << 62)) == STR_KEY_TAG); str_key_of_bytes packs an FNV-1a " ..
+      "hash into the low 62 bits under the tag; integer keys inside the " ..
+      "reserved range refuse at the boundary and immediately reclaim their " ..
+      "rows, leak-free.",
+    rationale =
+      "The two-bit mask (not equality with the minimum) is what keeps the " ..
+      "reserved range closed under the hash — every string key lands inside " ..
+      "it and no honest integer key can reach it. The boundary refusal is the " ..
+      "conservative direction: a collision must die loudly, never alias a " ..
+      "string-map slot.",
+    enforced_by = {
+      { pin = { suite = "tests/neg_key_pins.rs", mentions = "STR_KEY_TAG" } },
+    },
+    anchors = {
+      { file = "crates/alm-abi/src/lib.rs", needle = "pub const STR_KEY_TAG" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "pub fn is_str_key" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "pub const fn str_key_of_bytes" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "AB-cell-tag-space",
+    kind = "LAW",
+    scope = { "crates/alm-abi/src/lib.rs" },
+    statement =
+      "An Any cell word carries its tag in the top 16 bits (ALM_CELL_INT/NIL/" ..
+      "BOOL/STR/BIGINT << 48) over the 48-bit payload mask ALM_CELL_PAYLOAD; " ..
+      "floats ride tags >= NAN64_FLOAT_MIN through the NAN64_BIAS XOR, and a " ..
+      "NaN canonicalizes to NAN64_CANON_NAN before packing (NaN64 Ruling 2) — " ..
+      "an Int == Flt comparison stays false across the tag line. " ..
+      "ALM_ASYNC_DRAIN (0x0005_0000_0000_0000) sits in the reserved tag space " ..
+      "as the async drain word.",
+    rationale =
+      "The tag space is one encoding holding three laws: the dialect's strict " ..
+      "numeric separation (the basis its catalog law int-flt-cross-tag cites), " ..
+      "the canonical-NaN rule that keeps NaN payloads from smuggling bits " ..
+      "across the int/float line, and the runtime's reserved-word space (the " ..
+      "drain word RT-drain-word-reserved pins at the boundary).",
+    enforced_by = {
+      { dialect_law = { id = "int-flt-cross-tag" } },
+      { pin = { suite = "crates/alm-abi/src/lib.rs", mentions = "NAN64_CANON_NAN" } },
+    },
+    anchors = {
+      { file = "crates/alm-abi/src/lib.rs", needle = "ALM_CELL_PAYLOAD" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "pub fn any_pack_float" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "ALM_ASYNC_DRAIN" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "AB-tbl-new-congruence",
+    kind = "LAW",
+    scope = { "crates/alm-abi/src/lib.rs", "tests/ll_elem_congruence.rs" },
+    statement =
+      "Every alm_tbl_new names the walk's element verdict in its esize and " ..
+      "flags byte — TABLE_FLAG_SPARSE, the 3-bit elem-kind field under " ..
+      "TABLE_FLAG_ELEM_KIND_SHIFT/MASK, TABLE_FLAG_CONTAINS_TABLES, " ..
+      "TABLE_FLAG_LEN_RUN, TABLE_FLAG_BASE1 (LenPolicy Reserve=0/RunBase0=1/" ..
+      "RunBase1=2 rides the same header encoding) — and every access face " ..
+      "rides the matching family.",
+    rationale =
+      "The header bytes are the mutable face of the ABI contract: the " ..
+      "congruence suite compiles generated programs, reads the emitted IR " ..
+      "text, and compares each allocation's esize/flags against the Elem " ..
+      "lattice the generator tracked — so drift in the flag encoding or the " ..
+      "esize mapping fails loudly instead of silently misreading every " ..
+      "later access.",
+    enforced_by = {
+      { pin = { suite = "tests/ll_elem_congruence.rs",
+                mentions = "@alm_tbl_new(i64 " } },
+    },
+    anchors = {
+      { file = "crates/alm-abi/src/lib.rs", needle = "TABLE_FLAG_ELEM_KIND_MASK" },
+      { file = "crates/alm-abi/src/lib.rs", needle = "pub enum LenPolicy" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "AB-registry-symmetry",
+    kind = "CONTRACT",
+    scope = { "src/backend/decls.rs", "tests/seam_pins.rs", "tests/rt_abi.rs" },
+    statement =
+      "The RT_ABI registry is the single source of the runtime symbol decls: " ..
+      "its length is statically asserted equal to SymId::ALL (one symbol, one " ..
+      "decl), the one-table/one-head law holds at the seam tier, and " ..
+      "declared-vs-used is graded off the emitted modules themselves.",
+    rationale =
+      "Two layers, one ABI symbol face: the registry's static assert keeps " ..
+      "the decl table and the SymId enum from diverging, the seam pins keep " ..
+      "each registry consumer at a single named site, and the rt_abi pins " ..
+      "read the emitted modules so nothing is called that the module neither " ..
+      "declares nor defines.",
+    enforced_by = {
+      { pin = { suite = "tests/seam_pins.rs", mentions = "one-table/one-head" } },
+      { pin = { suite = "tests/rt_abi.rs",
+                mentions = "fn every_reference_is_declared_and_every_conditional_declare_is_used" } },
+    },
+    anchors = {
+      { file = "src/backend/decls.rs", needle = "RT_ABI.len() == SymId::ALL.len()" },
     },
     status = "active",
   },
