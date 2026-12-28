@@ -7,6 +7,9 @@ alm_out
 *.md
 !README.md
 /benches/
-cases
-test.lua
 gauntlet_main.lua
+.alm_fast/
+lock/
+diff/
+tests/census/
+tests/goldens/

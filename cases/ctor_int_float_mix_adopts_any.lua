@@ -1,0 +1,4 @@
+-- EXPECT: 1
+-- EXPECT_LUA54: nil
+local t = {1, 2.5}
+print(t[0])
