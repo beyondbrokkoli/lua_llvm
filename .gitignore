@@ -13,3 +13,4 @@ lock/
 diff/
 tests/census/
 tests/goldens/
+/docs/
