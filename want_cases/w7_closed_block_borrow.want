@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the closed-block regression witness. r borrows
+# t[0]'s row inside a do block and dies with it; the store after the
+# block displaces a row nobody holds. The Stage 2a plan prunes
+# borrowers whose scope closed, so no keep is planned (the pre-fix
+# raw-name plan panicked here resolving the dead borrower). Both
+# lanes accept and free exactly once.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n9\n$/
+luajit: out /^1\n9\n$/

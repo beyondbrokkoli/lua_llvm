@@ -98,7 +98,11 @@ impl Checker {
                      interprocedural ownership summaries)"
                 )));
             }
-            if matches!(lat.resolve(ty), Ty::Tbl(_)) && self.call_result_locals.contains(cap) {
+            if matches!(lat.resolve(ty), Ty::Tbl(_))
+                && self
+                    .call_result_locals
+                    .contains(&(self.bind_depth_of(cap), cap.to_string()))
+            {
                 return Err(Diagnostic::ty(format!(
                     "a compiled fn captures the call-initialized binding \
                      '{cap}' — the capture's cell borrows the call's \
@@ -202,10 +206,16 @@ impl Checker {
     ) -> Result<(), Diagnostic> {
         let body = def.body();
 
+        let mut returned = super::ReturnedCollector::default();
+        for stmt in body {
+            let _ = walk_stmts(&mut returned, std::slice::from_ref(stmt));
+        }
+        let returned = returned.finish();
         let mut borrow_probe = FrameBorrowProbe::new(
             &def.params,
             arg_tys,
             &self.env_faces.get(&fn_ptr).cloned().unwrap_or_default(),
+            returned,
         );
         for stmt in body {
             let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
@@ -213,6 +223,12 @@ impl Checker {
         if !borrow_probe.diags.is_empty() {
             let mut diags = std::mem::take(&mut borrow_probe.diags);
             return Err(diags.remove(0));
+        }
+        for (stmt, borrowers) in borrow_probe.plans {
+            self.compiled_store_keeps
+                .entry(stmt)
+                .or_default()
+                .extend(borrowers);
         }
         let mut summary = FnSummary {
             params: Vec::with_capacity(def.params.len()),
@@ -781,14 +797,22 @@ enum FrameKind {
 
 struct FrameBorrowProbe {
     scopes: Vec<BTreeMap<String, FrameKind>>,
-    borrowed: BTreeMap<(String, String), BTreeSet<String>>,
+    borrowed: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
     frame_root: BTreeMap<String, String>,
     cond_depth: usize,
+    loop_depth: usize,
+    returned: BTreeSet<String>,
+    plans: BTreeMap<NodeId, Vec<(usize, String)>>,
     diags: Vec<Diagnostic>,
 }
 
 impl FrameBorrowProbe {
-    fn new(params: &[String], arg_tys: &[Ty], face: &BTreeMap<String, Ty>) -> Self {
+    fn new(
+        params: &[String],
+        arg_tys: &[Ty],
+        face: &BTreeMap<String, Ty>,
+        returned: BTreeSet<String>,
+    ) -> Self {
         let mut seed = BTreeMap::new();
         let mut frame_root = BTreeMap::new();
         for (p, ty) in params.iter().zip(arg_tys.iter()) {
@@ -808,6 +832,9 @@ impl FrameBorrowProbe {
             borrowed: BTreeMap::new(),
             frame_root,
             cond_depth: 0,
+            loop_depth: 0,
+            returned,
+            plans: BTreeMap::new(),
             diags: Vec::new(),
         }
     }
@@ -839,7 +866,7 @@ impl FrameBorrowProbe {
         }
     }
 
-    fn note_borrow(&mut self, obj: &Expr, kspel: &str, borrower: &str) -> FrameKind {
+    fn note_borrow(&mut self, obj: &Expr, kspel: &str, borrower: &(usize, String)) -> FrameKind {
         let Some(base) = Self::base_name(obj) else {
             return FrameKind::Other;
         };
@@ -848,21 +875,21 @@ impl FrameBorrowProbe {
                 self.borrowed
                     .entry((base, kspel.to_string()))
                     .or_default()
-                    .insert(borrower.to_string());
+                    .insert(borrower.clone());
                 FrameKind::FrameRow
             }
             FrameKind::CallResult => {
                 self.borrowed
                     .entry((base, kspel.to_string()))
                     .or_default()
-                    .insert(borrower.to_string());
+                    .insert(borrower.clone());
                 FrameKind::CallResult
             }
             other => other,
         }
     }
 
-    fn classify_init(&mut self, expr: &Expr, borrower: &str) -> FrameKind {
+    fn classify_init(&mut self, expr: &Expr, borrower: &(usize, String)) -> FrameKind {
         match expr {
             Expr::Identifier { name, .. } => self.kind_of(name),
             Expr::Index { obj, key, .. } => {
@@ -874,11 +901,44 @@ impl FrameBorrowProbe {
         }
     }
 
-    fn retire_borrower(&mut self, name: &str) {
+    fn depth_of(&self, name: &str) -> usize {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains_key(name) {
+                return i;
+            }
+        }
+        self.scopes.len() - 1
+    }
+
+    fn retire_borrower(&mut self, depth: usize, name: &str) {
         self.borrowed.retain(|_, borrowers| {
-            borrowers.remove(name);
+            borrowers.remove(&(depth, name.to_string()));
             !borrowers.is_empty()
         });
+    }
+
+    fn prune_borrowers(&mut self, depth: usize) {
+        self.borrowed.retain(|_, borrowers| {
+            borrowers.retain(|(d, _)| *d < depth);
+            !borrowers.is_empty()
+        });
+    }
+
+    // a row-borrow rides an identifier copy: `local y = r` / `y = r`
+    // makes y a borrower of every slot r borrows, at y's own depth —
+    // without this the copy defeats the store's keep plan (the
+    // block-pop prune drops r, y is never recorded, and the store
+    // lowers keepless over y's row)
+    fn propagate_borrow(&mut self, src: &str, src_depth: usize, dst: (usize, String)) {
+        let inherit: Vec<(String, String)> = self
+            .borrowed
+            .iter()
+            .filter(|(_, vs)| vs.contains(&(src_depth, src.to_string())))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for slot in inherit {
+            self.borrowed.entry(slot).or_default().insert(dst.clone());
+        }
     }
 }
 
@@ -893,9 +953,10 @@ impl Visitor for FrameBorrowProbe {
         _id: NodeId,
     ) -> Result<(), Self::Break> {
         for (i, name) in names.iter().enumerate() {
+            let depth = self.scopes.len() - 1;
             let kind = exprs
                 .get(i)
-                .map(|e| self.classify_init(e, name))
+                .map(|e| self.classify_init(e, &(depth, name.clone())))
                 .unwrap_or(FrameKind::Other);
             if matches!(kind, FrameKind::Frame(_))
                 && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
@@ -906,6 +967,12 @@ impl Visitor for FrameBorrowProbe {
                     .cloned()
                     .unwrap_or_else(|| src.clone());
                 self.frame_root.insert(name.clone(), root);
+            }
+            if matches!(kind, FrameKind::FrameRow | FrameKind::CallResult)
+                && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
+            {
+                let src_depth = self.depth_of(src);
+                self.propagate_borrow(src, src_depth, (depth, name.clone()));
             }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.insert(name.clone(), kind);
@@ -924,6 +991,7 @@ impl Visitor for FrameBorrowProbe {
         _loc: Loc,
         _id: NodeId,
     ) -> Result<(), Self::Break> {
+        let depth = self.depth_of(name);
         match self.kind_of(name) {
             FrameKind::Frame(_) => {
                 if matches!(expr, Expr::Nil { .. }) {
@@ -946,12 +1014,21 @@ impl Visitor for FrameBorrowProbe {
                 }
             }
             FrameKind::FrameRow if self.cond_depth == 0 => {
-                self.retire_borrower(name);
+                self.retire_borrower(depth, name);
             }
             FrameKind::FrameRow => {}
             _ => {}
         }
-        let kind = self.classify_init(expr, name);
+        let kind = self.classify_init(expr, &(depth, name.to_string()));
+        if let Expr::Identifier { name: src, .. } = expr
+            && matches!(
+                self.kind_of(src),
+                FrameKind::FrameRow | FrameKind::CallResult
+            )
+        {
+            let src_depth = self.depth_of(src);
+            self.propagate_borrow(src, src_depth, (depth, name.to_string()));
+        }
         if matches!(kind, FrameKind::Frame(_))
             && let Expr::Identifier { name: src, .. } = expr
         {
@@ -974,7 +1051,7 @@ impl Visitor for FrameBorrowProbe {
         key: &Expr,
         value: &Expr,
         _loc: Loc,
-        _id: NodeId,
+        id: NodeId,
     ) -> Result<(), Self::Break> {
         let kspel = Self::key_spelling(key);
         if let Some(base) = Self::base_name(obj) {
@@ -1016,19 +1093,36 @@ impl Visitor for FrameBorrowProbe {
                 }
                 _ => {}
             }
-            if self
+            let hit: Vec<(usize, String)> = self
                 .borrowed
-                .keys()
-                .any(|(b, k)| *b == base && (*k == kspel || *k == "?" || kspel == "?"))
-            {
-                self.diags.push(Diagnostic::ty(format!(
-                    "a compiled fn overwrites '{base}[{kspel}]' while a \
-                     local of this frame still borrows the row it held — \
-                     the displacement's keep verdict is \
-                     per-inline-instance (F7's interprocedural ownership \
-                     summaries)"
-                )));
-                return Ok(());
+                .iter()
+                .filter(|((b, k), _)| *b == base && (*k == kspel || *k == "?" || kspel == "?"))
+                .flat_map(|(_, vs)| vs.iter().cloned())
+                .collect();
+            if !hit.is_empty() {
+                let shadowed = hit
+                    .iter()
+                    .any(|(d, n)| self.scopes.iter().skip(d + 1).any(|s| s.contains_key(n)));
+                if self.loop_depth == 0
+                    && !shadowed
+                    && !matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
+                    && hit.iter().all(|(_, n)| !self.returned.contains(n))
+                {
+                    let dedup: BTreeSet<(usize, String)> = hit.into_iter().collect();
+                    self.plans.insert(id, dedup.into_iter().collect());
+                    // the plan does not short-circuit the walk: the value
+                    // expression's own faces (W4's record-field park) and
+                    // the child walks must still run.
+                } else {
+                    self.diags.push(Diagnostic::ty(format!(
+                        "a compiled fn overwrites '{base}[{kspel}]' while a \
+                         local of this frame still borrows the row it held — \
+                         the displacement's keep verdict is \
+                         per-inline-instance (F7's interprocedural ownership \
+                         summaries)"
+                    )));
+                    return Ok(());
+                }
             }
         }
         walk_expr(self, obj)?;
@@ -1070,11 +1164,14 @@ impl Visitor for FrameBorrowProbe {
     ) -> Result<(), Self::Break> {
         self.scopes.push(BTreeMap::new());
         self.cond_depth += 1;
+        self.loop_depth += 1;
         let roots = self.frame_root.clone();
         let r = walk_expr(self, condition).and_then(|_| walk_stmts(self, body));
+        self.loop_depth -= 1;
         self.cond_depth -= 1;
         self.frame_root = roots;
         self.scopes.pop();
+        self.prune_borrowers(self.scopes.len());
         r
     }
 
@@ -1088,14 +1185,16 @@ impl Visitor for FrameBorrowProbe {
     ) -> Result<(), Self::Break> {
         walk_expr(self, condition)?;
         self.scopes.push(BTreeMap::new());
+        let arm_depth = self.scopes.len() - 1;
         self.cond_depth += 1;
         let roots = self.frame_root.clone();
         let borrowed_before = self.borrowed.clone();
         let r = walk_stmts(self, then_body);
         self.cond_depth -= 1;
-        let then_borrows = std::mem::replace(&mut self.borrowed, borrowed_before);
+        let mut then_borrows = std::mem::replace(&mut self.borrowed, borrowed_before);
         self.frame_root = roots;
         self.scopes.pop();
+        self.prune_borrowers(arm_depth);
         r?;
         self.scopes.push(BTreeMap::new());
         self.cond_depth += 1;
@@ -1104,7 +1203,12 @@ impl Visitor for FrameBorrowProbe {
         self.cond_depth -= 1;
         self.frame_root = roots;
         self.scopes.pop();
+        self.prune_borrowers(arm_depth);
         r?;
+        for borrowers in then_borrows.values_mut() {
+            borrowers.retain(|(d, _)| *d < arm_depth);
+        }
+        then_borrows.retain(|_, vs| !vs.is_empty());
         for (slot, borrowers) in then_borrows {
             self.borrowed.entry(slot).or_default().extend(borrowers);
         }
@@ -1117,6 +1221,7 @@ impl Visitor for FrameBorrowProbe {
         let r = walk_stmts(self, body);
         self.frame_root = roots;
         self.scopes.pop();
+        self.prune_borrowers(self.scopes.len());
         r
     }
 

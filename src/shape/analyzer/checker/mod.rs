@@ -147,6 +147,7 @@ pub(super) struct CheckCtx {
     pub call_site_borrows: super::CallSiteBorrows,
     pub transitive_call_site_borrows: super::CallSiteBorrows,
     pub call_site_borrow_census: super::CallSiteBorrowCensus,
+    pub root_returned: BTreeSet<String>,
 }
 
 pub(super) struct CheckFacts {
@@ -171,6 +172,7 @@ pub(super) struct CheckFacts {
     pub divergent_targets: BTreeSet<NodeId>,
     pub divergent_home_joins: BTreeMap<(NodeId, String), NodeId>,
     pub compiled_body_checked: BTreeSet<NodeId>,
+    pub compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
     pub site_names: BTreeMap<usize, String>,
     pub eq_folds: BTreeMap<NodeId, bool>,
     pub diagnostics: Vec<Diagnostic>,
@@ -218,8 +220,9 @@ pub(super) struct Checker {
     cond_depth: usize,
     body_checked: BTreeSet<NodeId>,
     fn_summaries: BTreeMap<NodeId, FnSummary>,
-    call_result_locals: BTreeSet<String>,
-    frame_row_borrows: BTreeMap<(String, String), BTreeSet<String>>,
+    call_result_locals: BTreeSet<(usize, String)>,
+    frame_row_borrows: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
+    compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
     compiled_fn_aliases: BTreeSet<String>,
     scc_faces_applied: BTreeSet<NodeId>,
     checking_compiled: Option<NodeId>,
@@ -246,4 +249,153 @@ pub(super) struct Checker {
     eq_folds: BTreeMap<NodeId, bool>,
     diagnostics: Vec<Diagnostic>,
     stmt_position_call: bool,
+}
+
+/// The root chunk's returned names, collected before the walk so the
+/// W7' plan predicate sees the whole root body's returns regardless of
+/// statement order. Only identifiers in VALUE position of a `return`
+/// expression are collected — an identifier under an index/field
+/// dereference (`return q[0]`) is a read of the row, not the row
+/// escaping. Does not descend into fn literals: a nested fn's returns
+/// belong to that fn's own body check.
+#[derive(Default)]
+pub(crate) struct ReturnedCollector {
+    pub(crate) returned: BTreeSet<String>,
+    in_return: bool,
+    mode_read: bool,
+    copies: Vec<(String, String)>,
+}
+
+impl ReturnedCollector {
+    /// The returned-name set closed over identifier copies: `local y =
+    /// r` / `y = r` feeds a returned binding from a copied one, so a
+    /// copy destination in the set pulls its source in (to the
+    /// fixed point) — the alias cannot launder a borrowed row past
+    /// the pre-pass.
+    pub(crate) fn finish(self) -> BTreeSet<String> {
+        let mut set = self.returned;
+        loop {
+            let mut changed = false;
+            for (dst, src) in &self.copies {
+                if set.contains(dst) && set.insert(src.clone()) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        set
+    }
+}
+
+impl crate::visit::Visitor for ReturnedCollector {
+    type Break = std::convert::Infallible;
+
+    fn visit_return(
+        &mut self,
+        value: Option<&crate::ast::Expr>,
+        _loc: crate::ast::Loc,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved_in = self.in_return;
+        let saved_read = self.mode_read;
+        self.in_return = true;
+        self.mode_read = false;
+        if let Some(e) = value {
+            crate::visit::walk_expr(self, e)?;
+        }
+        self.in_return = saved_in;
+        self.mode_read = saved_read;
+        Ok(())
+    }
+
+    fn visit_identifier(&mut self, name: &str, _id: crate::ast::NodeId) -> Result<(), Self::Break> {
+        if self.in_return && !self.mode_read {
+            self.returned.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    fn visit_index(
+        &mut self,
+        obj: &crate::ast::Expr,
+        key: &crate::ast::Expr,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved = self.mode_read;
+        self.mode_read = true;
+        crate::visit::walk_expr(self, obj)?;
+        self.mode_read = saved;
+        crate::visit::walk_expr(self, key)
+    }
+
+    fn visit_field(
+        &mut self,
+        obj: &crate::ast::Expr,
+        _name: &str,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved = self.mode_read;
+        self.mode_read = true;
+        let r = crate::visit::walk_expr(self, obj);
+        self.mode_read = saved;
+        r
+    }
+
+    fn visit_call(
+        &mut self,
+        callee: &crate::ast::Expr,
+        args: &[crate::ast::Expr],
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        let saved = self.mode_read;
+        self.mode_read = true;
+        crate::visit::walk_expr(self, callee)?;
+        self.mode_read = saved;
+        for a in args {
+            crate::visit::walk_expr(self, a)?;
+        }
+        Ok(())
+    }
+
+    fn visit_function(
+        &mut self,
+        _params: &[String],
+        _body: &[crate::ast::Stmt],
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        Ok(())
+    }
+
+    fn visit_local_decl(
+        &mut self,
+        names: &[String],
+        exprs: &[crate::ast::Expr],
+        _loc: crate::ast::Loc,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        for (name, expr) in names.iter().zip(exprs.iter()) {
+            if let crate::ast::Expr::Identifier { name: src, .. } = expr {
+                self.copies.push((name.clone(), src.clone()));
+            }
+        }
+        for e in exprs {
+            crate::visit::walk_expr(self, e)?;
+        }
+        Ok(())
+    }
+
+    fn visit_assignment(
+        &mut self,
+        name: &str,
+        expr: &crate::ast::Expr,
+        _loc: crate::ast::Loc,
+        _id: crate::ast::NodeId,
+    ) -> Result<(), Self::Break> {
+        if let crate::ast::Expr::Identifier { name: src, .. } = expr {
+            self.copies.push((name.to_string(), src.clone()));
+        }
+        crate::visit::walk_expr(self, expr)
+    }
 }

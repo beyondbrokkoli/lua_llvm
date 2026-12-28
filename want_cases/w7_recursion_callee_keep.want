@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the default-lane (--compile=auto) regression
+# witness: helper holds a W7 displacement shape and is a CALLEE of the
+# recursive rec, so the Auto mark policy compiles helper in the DEFAULT
+# lane. Pre-lift the default lane refused (the W7 wall on a marked
+# body); post-lift the compiled body plans the keep and runs clean in
+# every lane. Pins the mark-gated lift end to end.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

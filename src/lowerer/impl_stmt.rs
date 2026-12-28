@@ -426,7 +426,17 @@ impl<'a> IrLowerer<'a> {
                     .displace_keeps
                     .get(&self.current_instance())
                     .and_then(|m| m.get(&stmt.id()));
-                let lane = if displace_keeps.is_some_and(|k| !k.is_empty()) {
+                let compiled_keeps = if self.current_instance() == InstanceId::ROOT {
+                    self.shape.compiled_store_keeps.get(&stmt.id())
+                } else {
+                    // an inlined copy of a body that was also compiled once:
+                    // the instance-keyed native keeps govern here, never the
+                    // compiled-body plan
+                    None
+                };
+                let lane = if compiled_keeps.is_some_and(|k| !k.is_empty())
+                    || displace_keeps.is_some_and(|k| !k.is_empty())
+                {
                     StoreLane::Checked
                 } else {
                     lane
@@ -514,13 +524,22 @@ impl<'a> IrLowerer<'a> {
                         let layout = self.lookup_layout_for(obj)?;
                         self.table_set_fast(t_reg, k, v_reg, &store_elem, layout, !sealed)?;
                     }
-                    StoreLane::Checked => match displace_keeps.filter(|k| !k.is_empty()) {
-                        Some(verdicts) => {
-                            let keep_regs = self.resolve_own_keeps(verdicts)?;
-                            self.table_set_keep(t_reg, key, v_reg, &store_elem, keep_regs)?;
+                    StoreLane::Checked => {
+                        let mut merged: Vec<KeepVerdict> = Vec::new();
+                        if let Some(names) = compiled_keeps.filter(|k| !k.is_empty()) {
+                            merged.extend(self.compiled_keep_verdicts(names));
                         }
-                        None => self.table_set(t_reg, key, v_reg, &store_elem)?,
-                    },
+                        if let Some(verdicts) = displace_keeps.filter(|k| !k.is_empty()) {
+                            merged.extend(verdicts.iter().cloned());
+                        }
+                        match (!merged.is_empty()).then_some(merged) {
+                            Some(verdicts) => {
+                                let keep_regs = self.resolve_own_keeps(&verdicts)?;
+                                self.table_set_keep(t_reg, key, v_reg, &store_elem, keep_regs)?;
+                            }
+                            None => self.table_set(t_reg, key, v_reg, &store_elem)?,
+                        }
+                    }
                 }
 
                 if let AnyReg::Ptr(row) = stored_row {

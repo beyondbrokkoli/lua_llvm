@@ -993,6 +993,11 @@ pub fn analyze_with_own_plan(
             .push(Diagnostic::ty(text).with_site(Some(witness.line)));
     }
 
+    let root_returned = {
+        let mut collector = checker::ReturnedCollector::default();
+        let _ = crate::visit::walk_stmts(&mut collector, ctx.ast);
+        collector.finish()
+    };
     let mut chk = checker::Checker::new(checker::CheckCtx {
         index_base: a.surface.index_base(),
         div_mode: a.surface.div_mode(),
@@ -1019,6 +1024,7 @@ pub fn analyze_with_own_plan(
         call_site_borrows: a.call_site_borrows.clone(),
         transitive_call_site_borrows: a.transitive_call_site_borrows.clone(),
         call_site_borrow_census: a.call_site_borrow_census.clone(),
+        root_returned,
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;
@@ -1527,6 +1533,7 @@ impl Recorded {
             divergent_targets: self.chk.divergent_targets,
             divergent_home_joins: self.chk.divergent_home_joins,
             compiled_body_checked: self.chk.compiled_body_checked,
+            compiled_store_keeps: self.chk.compiled_store_keeps,
             ffi_verbs: self.chk.ffi_verbs,
             builtin_verbs: self.chk.builtin_verbs,
             ffi_mints: self.chk.ffi_mints,

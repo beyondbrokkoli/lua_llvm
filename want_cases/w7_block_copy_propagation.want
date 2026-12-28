@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the block-copy propagation witness. r borrows
+# t[0]'s row inside the do block and the copy `y = r` moves the borrow
+# to y (y inherits r's borrower entries at y's own depth); the store
+# after the block plans the keep for y and the read through y is
+# honest. The pre-fix plan saw no borrower here (r was pruned, y was
+# never recorded) and freed the row under y.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

@@ -1,0 +1,14 @@
+# Card F7 Stage 2a — the shadowed-borrower regression witness. The
+# outer r borrows t[0]'s row; the arm's inner `local r` shadows the
+# name without borrowing it; the arm's store displaces the OUTER r's
+# row. The Stage 2a keep plan binds each borrower by scope depth and
+# refuses any store whose borrower name is shadowed at a deeper
+# scope, so the compiled twin keeps the W7 wall for this shape and
+# the compiled lane never binds the keep to the shadow (the UAF the
+# raw-name plan would have caused). The default lane's native solve
+# handles the shadow and accepts.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

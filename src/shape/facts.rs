@@ -282,6 +282,7 @@ pub struct ShapeFacts {
     pub divergent_targets: BTreeSet<NodeId>,
     pub divergent_home_joins: BTreeMap<(NodeId, String), NodeId>,
     pub compiled_body_checked: BTreeSet<NodeId>,
+    pub compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
     pub ffi_verbs: BTreeMap<NodeId, FfiVerb>,
     pub builtin_verbs: BTreeMap<NodeId, BuiltinVerb>,
     pub ffi_mints: BTreeMap<NodeId, FfiMint>,

@@ -1,0 +1,10 @@
+# Card F7 Stage 2a — the post-conditional store witness. The borrower
+# predates the if and the store follows it: the checker's scope-exit
+# prune must use the walk's depth space (one deeper than the frame
+# stack) or the arm's close wipes the outer borrower and the store
+# lowers keepless. Pins the prune's depth-space fix end to end.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n1\n$/
+luajit: out /^1\n1\n$/

@@ -2240,13 +2240,15 @@ local COMPILE_DIFF_ALLOWED = {
     alias_base_upval_factory_multi_instance = "'make' returns a closure",
     temp_arg_factory_capture = "'make' returns a closure",
     temp_arg_fresh_factory_capture = "'make' returns a closure",
-    -- F7 · W7 (the FrameBorrowProbe displacement wall): the inner
-    -- closures borrow a row a same-frame local still holds when the
-    -- body stores over the slot.
-    alias_base_param_nested_closure = "while a local of this frame still borrows the row it held",
-    alias_base_param_nested_return = "while a local of this frame still borrows the row it held",
-    nested_closure_row_return = "while a local of this frame still borrows the row it held",
-    pd_slot_box_escape = "while a local of this frame still borrows the row it held",
+    -- F7 · W7 (the FrameBorrowProbe displacement wall): the Stage 2a
+    -- keep lift took the frame-local faces. The two nested-return
+    -- shapes now refuse at the DEEPER wall the lift exposed (Ruling 6:
+    -- the nested fn returning its captured row); the escape shape
+    -- descends past it to the compiled call grammar (a call through a
+    -- captured closure value needs the F6b fat-closure machinery).
+    alias_base_param_nested_return = "is an env%-borrowed table",
+    nested_closure_row_return = "is an env%-borrowed table",
+    pd_slot_box_escape = "'g' is not an expansion",
     -- F7 · W2 (the captured-table fresh-row store): the displaced
     -- row's owner lives in the caller's frame.
     nested_closure_row_return_upval = "stores a fresh row into the captured table",
@@ -2344,21 +2346,29 @@ local COMPILE_DIFF_ALLOWED = {
     cap_rebind_root_two_readers = "captures the severed binding",
     -- F7 · W7 (FrameBorrowProbe, in-body): a store over a slot a
     -- local of the same frame still borrows — the keep verdict is
-    -- per-inline-instance.
-    alias_base_param_callee_borrower = "while a local of this frame still borrows",
-    callee_swap_idiom = "while a local of this frame still borrows",
+    -- per-inline-instance. The Stage 2a lift took the frame-local
+    -- faces; these three return the kept row out of the frame, and
+    -- the return-channel death transfer needs the ret summaries (2b).
     f1_swap_idiom_repro = "while a local of this frame still borrows",
     pd_cond_return_remap = "while a local of this frame still borrows",
     pd_return_remap = "while a local of this frame still borrows",
     -- F7 · W7' (root-stream tracker, refuse_compiled_call_result_store):
-    -- a store over a compiled call's fresh table while a same-frame
-    -- local borrows the row it held.
-    pd_cond_rebind_false = "is stored over while a local of this frame",
-    pd_cond_rebind_true = "is stored over while a local of this frame",
-    pd_escape_tbl = "is stored over while a local of this frame",
-    pd_outer_assign_remap = "is stored over while a local of this frame",
-    pd_shadow_name_dedup = "is stored over while a local of this frame",
-    pd_slot_borrower_nonescape = "is stored over while a local of this frame",
+    -- the Stage 2a keep lift took every frame-local face of this wall;
+    -- the plan binds each borrower by scope depth and the compiled
+    -- body's store lowers with the keep. The wall's surviving faces
+    -- (loops, shadowed borrowers) live in the W7 entries above.
+    -- F7 · W7 (the FrameBorrowProbe displacement wall): the faces the
+    -- Stage 2a keep lift does not take — a store inside a loop (the
+    -- keep verdict is per-iteration), a borrower shadowed by an
+    -- inner binding (the plan binds by scope depth and refuses), and
+    -- an alias-fed return (the returned-name closure covers copies;
+    -- the shape rides the unproven return-edge with the trio below).
+    w7_loop_nested_borrow_store = "while a local of this frame still borrows the row it held",
+    w7_shadowed_borrower_store = "while a local of this frame still borrows the row it held",
+    w7_alias_return = "while a local of this frame still borrows",
+    -- F7 · W7' (the root-stream tracker): the shadowed-borrower face
+    -- the Stage 2a plan refuses for keeps — the wall's live W7' face.
+    w7p_shadowed_borrower_store = "is stored over while a local of this frame",
     -- F7 · RC-2 backstop (lowerer resolve_keeps): a keep whose
     -- borrower lives in the caller's scopes — the cross-frame keep
     -- the compiled body cannot resolve.

@@ -642,12 +642,13 @@ print(g())
 }
 
 /// Pin 20 (R4 negative — the walls that STAY): inner closures inside
-/// compiled fns still hit W7 (a same-frame borrow of a row followed
-/// by a store that displaces it) and G' (a binding captured by two
-/// or more compiled fns — here two inner closures of one compiled
-/// fn). Both refuse with their own wall wordings.
+/// compiled fns still hit R6 (a same-frame borrow of a row, a nested
+/// closure returning it — the W7 keep lift exposed the env-borrowed
+/// return wall beneath) and G' (a binding captured by two or more
+/// compiled fns — here two inner closures of one compiled fn). Both
+/// refuse with their own wall wordings.
 #[test]
-fn f6b_r4_inner_closure_w7_and_gprime_stay_refused() {
+fn f6b_r4_inner_closure_r6_and_gprime_stay_refused() {
     assert_refuses(
         "f6b_r4_inner_w7",
         "\
@@ -659,7 +660,7 @@ local function outer(t)
 end
 outer({{1}})
 ",
-        "still borrows the row",
+        "is an env-borrowed table",
     );
     assert_refuses(
         "f6b_r4_inner_gprime",

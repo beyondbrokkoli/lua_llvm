@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the alias-to-return witness. The store's borrower
+# is copied into `y` and `y` is returned: the returned-name pre-pass
+# closes over identifier copies, so the copy cannot launder the
+# borrowed row past the wall. The shape rides the same unproven
+# return-edge the return-channel trio rides — walled until the ret
+# summaries land (2b).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

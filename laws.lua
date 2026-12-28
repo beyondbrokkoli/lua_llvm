@@ -168,11 +168,13 @@ M.laws = {
       "rc-134 double-free class; the keep verdict cannot be shared across inline " ..
       "instances of the same body.",
     enforced_by = {
-      { compile_diff = { case = "alias_base_param_nested_closure",
+      { compile_diff = { case = "w7_loop_nested_borrow_store",
                          pattern = "while a local of this frame still borrows the row it held" } },
-      { compile_diff = { case = "callee_swap_idiom",
+      { compile_diff = { case = "w7_shadowed_borrower_store",
+                         pattern = "while a local of this frame still borrows the row it held" } },
+      { compile_diff = { case = "w7_alias_return",
                          pattern = "while a local of this frame still borrows" } },
-      { compile_diff = { case = "pd_cond_rebind_false",
+      { compile_diff = { case = "w7p_shadowed_borrower_store",
                          pattern = "is stored over while a local of this frame" } },
     },
     anchors = {

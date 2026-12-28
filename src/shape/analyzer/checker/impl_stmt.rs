@@ -204,7 +204,7 @@ impl Checker {
             Stmt::IndexAssign {
                 obj, key, value, ..
             } => {
-                self.refuse_compiled_call_result_store(obj, key)?;
+                self.compiled_call_result_store_plan(obj, key, stmt.id())?;
                 let (elem, _obj_desc) = self.check_index_base(lat, obj)?;
                 let _key_ty = self.check_index_key(lat, key)?;
                 self.check_mint_bounds(obj, key)?;
@@ -420,11 +420,16 @@ impl Checker {
             .or_else(|| self.root_fns.get(name).copied().flatten())
     }
 
+    pub(super) fn bind_depth_of(&self, name: &str) -> usize {
+        self.binds.get(name).map(|k| k.depth).unwrap_or(0)
+    }
+
     pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty) {
+        let depth = self.bind_depth_of(name);
         if self.cond_depth == 0 {
-            self.call_result_locals.remove(name);
+            self.call_result_locals.remove(&(depth, name.to_string()));
             self.frame_row_borrows.retain(|_, borrowers| {
-                borrowers.remove(name);
+                borrowers.remove(&(depth, name.to_string()));
                 !borrowers.is_empty()
             });
             if !matches!(
@@ -448,6 +453,22 @@ impl Checker {
                 } else if self.cond_depth == 0 {
                     self.compiled_fn_aliases.remove(name);
                 }
+                // a row-borrow rides an identifier copy: y inherits
+                // r's borrower entries at y's own depth, so a store
+                // over the copied row still plans its keep
+                let src_depth = self.bind_depth_of(src);
+                let inherit: Vec<(String, String)> = self
+                    .frame_row_borrows
+                    .iter()
+                    .filter(|(_, vs)| vs.contains(&(src_depth, src.to_string())))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for slot in inherit {
+                    self.frame_row_borrows
+                        .entry(slot)
+                        .or_default()
+                        .insert((depth, name.to_string()));
+                }
             }
             Expr::Call { callee, .. } => {
                 if matches!(ty, Ty::Tbl(_))
@@ -457,7 +478,8 @@ impl Checker {
                         .is_some_and(|ptr| self.ctx.compiled_fns.contains(&ptr))
                         || self.compiled_fn_aliases.contains(cn))
                 {
-                    self.call_result_locals.insert(name.to_string());
+                    self.call_result_locals
+                        .insert((self.bind_depth_of(name), name.to_string()));
                 } else if self.cond_depth == 0 {
                     self.compiled_fn_aliases.remove(name);
                 }
@@ -470,12 +492,15 @@ impl Checker {
                 };
                 if matches!(ty, Ty::Tbl(_))
                     && let Expr::Identifier { name: base, .. } = obj.as_ref()
-                    && self.call_result_locals.contains(base)
+                    && self
+                        .call_result_locals
+                        .contains(&(self.bind_depth_of(base), base.to_string()))
                 {
+                    let depth = self.binds.get(name).map(|k| k.depth).unwrap_or(0);
                     self.frame_row_borrows
                         .entry((base.clone(), kspel))
                         .or_default()
-                        .insert(name.to_string());
+                        .insert((depth, name.to_string()));
                 }
             }
             _ => {}
@@ -490,30 +515,63 @@ impl Checker {
         }
     }
 
-    pub(super) fn refuse_compiled_call_result_store(
+    pub(super) fn compiled_call_result_store_plan(
+        &mut self,
+        obj: &Expr,
+        key: &Expr,
+        stmt: NodeId,
+    ) -> Result<(), Diagnostic> {
+        let Some((base, borrowers)) = self.compiled_call_result_borrowers(obj, key) else {
+            return Ok(());
+        };
+        if self.loop_depth == 0
+            && self.inline_stack.is_empty()
+            && self.checking_compiled.is_none()
+            && borrowers.iter().all(|(d, n)| {
+                !self.ctx.root_returned.contains(n)
+                    && !self.frames.iter().skip(*d).any(|f| f.types.contains_key(n))
+            })
+        {
+            self.compiled_store_keeps
+                .entry(stmt)
+                .or_default()
+                .extend(borrowers);
+            return Ok(());
+        }
+        Err(Diagnostic::ty(format!(
+            "a compiled call's fresh table '{base}' is stored over \
+             while a local of this frame still borrows the row it \
+             held — the displacement's keep verdict is \
+             per-inline-instance and the compiled dispatch mints \
+             none (F7's interprocedural ownership summaries)"
+        )))
+    }
+
+    fn compiled_call_result_borrowers(
         &self,
         obj: &Expr,
         key: &Expr,
-    ) -> Result<(), Diagnostic> {
-        if let Expr::Identifier { name: base, .. } = obj
-            && self.call_result_locals.contains(base)
+    ) -> Option<(String, Vec<(usize, String)>)> {
+        let Expr::Identifier { name: base, .. } = obj else {
+            return None;
+        };
+        if !self
+            .call_result_locals
+            .contains(&(self.bind_depth_of(base), base.to_string()))
         {
-            let kspel = Self::store_key_spelling(key);
-            let live = self
-                .frame_row_borrows
-                .keys()
-                .any(|(b, k)| b == base && (*k == kspel || *k == "?" || kspel == "?"));
-            if live {
-                return Err(Diagnostic::ty(format!(
-                    "a compiled call's fresh table '{base}' is stored over \
-                     while a local of this frame still borrows the row it \
-                     held — the displacement's keep verdict is \
-                     per-inline-instance and the compiled dispatch mints \
-                     none (F7's interprocedural ownership summaries)"
-                )));
-            }
+            return None;
         }
-        Ok(())
+        let kspel = Self::store_key_spelling(key);
+        let dedup: std::collections::BTreeSet<(usize, String)> = self
+            .frame_row_borrows
+            .iter()
+            .filter(|((b, k), _)| b == base && (*k == kspel || *k == "?" || kspel == "?"))
+            .flat_map(|(_, vs)| vs.iter().cloned())
+            .collect();
+        if dedup.is_empty() {
+            return None;
+        }
+        Some((base.clone(), dedup.into_iter().collect()))
     }
 
     fn env_borrowed_source(&self, cfn: NodeId, expr: &Expr) -> Option<String> {

@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the exact-depth retirement witness. The inner
+# `local r` shadows the outer borrower and its own rebind retires ONLY
+# the inner (depth, name): the outer (0, "r") survives the do block,
+# so the store after it plans the keep and the read is honest. The
+# pre-fix name-only retirement wiped the outer borrower here and the
+# compiled lane freed the row under it (the released-row fatal).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

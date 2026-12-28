@@ -1,0 +1,10 @@
+# Card F7 Stage 2a — the W7' shadowed-borrower witness. The arm's
+# inner `local r` shadows the outer borrower of the compiled call's
+# fresh row; the W7' plan refuses shadowed borrowers (the same
+# conservative face the W7 probe carries), so the compiled twin keeps
+# the wall. The default lane's native solve handles the shadow.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

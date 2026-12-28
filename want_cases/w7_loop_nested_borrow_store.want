@@ -1,0 +1,11 @@
+# Card F7 Stage 2a — the loop-nested W7 witness. The displacing store
+# lives inside the while body, so the same statement fires per
+# iteration and the keep verdict is per-iteration: the Stage 2a plan
+# guards on per-statement loop depth and keeps this shape walled (the
+# W7 wording). The default lane's native machinery handles the loop
+# and accepts. This case is W7-frame-borrow-refusal's live trigger.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

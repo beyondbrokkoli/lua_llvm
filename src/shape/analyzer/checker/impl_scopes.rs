@@ -49,6 +49,16 @@ impl Checker {
             }
         }
         self.frames.pop();
+        // the borrowers' depths live in the walk's scope space, which
+        // is one deeper than the frame stack (the boundary root scope
+        // has no checker frame): the scope that just closed sits at
+        // frames.len() + 1 in that space
+        let closed = self.frames.len() + 1;
+        self.frame_row_borrows.retain(|_, borrowers| {
+            borrowers.retain(|(d, _)| *d < closed);
+            !borrowers.is_empty()
+        });
+        self.call_result_locals.retain(|(d, _)| *d < closed);
     }
 
     pub(super) fn flow_coord_read(&self, name: &str) -> BindingCoord {

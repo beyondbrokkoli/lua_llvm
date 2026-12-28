@@ -1049,6 +1049,45 @@ impl<'a> IrLowerer<'a> {
         Ok(regs)
     }
 
+    pub(super) fn compiled_keep_verdicts(&self, borrowers: &[(usize, String)]) -> Vec<KeepVerdict> {
+        // the plan's depths are body-relative (the probe's seed scope is
+        // the body's root); the lowerer's stack adds the isolation base
+        // scope plus the fn frame's own root, so shift by the frame's base
+        let base = self.fn_frames.last().map(|f| f.base).unwrap_or(0);
+        borrowers
+            .iter()
+            .map(|(depth, n)| {
+                let local = self
+                    .scopes
+                    .get(base + depth)
+                    .and_then(|s| s.get(n))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "a compiled keep's borrower '{n}' at body depth {depth} is \
+                             out of scope — the probe's pruning and the \
+                             lowerer's scopes must agree (a structural \
+                             desync, not a program error)"
+                        )
+                    });
+                KeepVerdict {
+                    key: BindingKey {
+                        depth: local.decl_depth,
+                        name: n.clone().into(),
+                        generation: local.binding_gen,
+                    },
+                    shape: if local.cell.is_some() {
+                        KeepShape::Slot
+                    } else {
+                        KeepShape::Name(n.clone())
+                    },
+                    orphaned: false,
+                    displaced_allocs: BTreeSet::new(),
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn resolve_own_keeps(
         &mut self,
         verdicts: &[KeepVerdict],

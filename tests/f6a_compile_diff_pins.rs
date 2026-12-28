@@ -380,14 +380,16 @@ print(buf[0])
     );
 }
 
-// --- S3 W7: the same-frame borrow-then-store wall ---
+// --- S3 W7: the same-frame borrow-then-store lift ---
 
 #[test]
-fn s3_w7_borrow_then_store_refuses() {
+fn s3_w7_borrow_then_store_keeps() {
     // callee_swap_idiom's shape: the callee reads the record's row
-    // into a local and stores over the slot — the displaced row's
-    // keep verdict is per-inline-instance.
-    assert_refuses(
+    // into a local and stores over the slot. The Stage 2a keep plan
+    // binds the borrower by scope depth and the store lowers with the
+    // keep — the displaced row is spared and the read after the call
+    // is honest.
+    let run = build_and_run_compiled(
         "s3_w7_swap",
         "\
 local a = { {1} }
@@ -398,18 +400,20 @@ local f = function(t)
 end
 print(f(a))
 ",
-        "still borrows the row it held",
-    );
+    )
+    .expect("the borrow-then-store shape lifts");
+    assert_clean(&run, "1\n");
 }
 
-// --- S3 W7': the root-stream compiled-call-result store wall ---
+// --- S3 W7': the root-stream compiled-call-result store lift ---
 
 #[test]
-fn s3_w7p_root_call_result_store_refuses() {
+fn s3_w7p_root_call_result_store_keeps() {
     // pd_escape_tbl's shape: a root-level store over a compiled
     // call's fresh table while a same-frame local borrows the row it
-    // held.
-    assert_refuses(
+    // held. The Stage 2a plan records the borrower and the root
+    // frame's store lowers with the keep.
+    let run = build_and_run_compiled(
         "s3_w7p_root_store",
         "\
 local function mk() return { {1} } end
@@ -421,8 +425,9 @@ do
     print(r[0])
 end
 ",
-        "is stored over while a local of this frame",
-    );
+    )
+    .expect("the root-frame keep lifts");
+    assert_clean(&run, "1\n");
 }
 
 // --- S3 W6: the severed-capture wall (live as of the Round-2 fixup) ---
@@ -447,14 +452,16 @@ g()
     );
 }
 
-// --- S3 W7: the dynamic-key store over a constant-key borrow ---
+// --- S3 W7: the dynamic-key store over a constant-key borrow lifts ---
 
 #[test]
-fn s3_w7_dynamic_key_over_borrow_refuses() {
+fn s3_w7_dynamic_key_over_borrow_keeps() {
     // The borrow pins a constant key; the store's key is dynamic —
-    // the symmetry arm refuses any store over a base the frame still
-    // borrows (the dynamic key may displace the borrowed row).
-    assert_refuses(
+    // the Stage 2a keep passes the borrower's row register and the
+    // runtime's pointer-identity check detaches the displaced row
+    // only when the store actually hits it: sound for every key the
+    // store lands on, precise without a compile-time key.
+    let run = build_and_run_compiled(
         "s3_w7_dynamic_key",
         "\
 local a = { {1} }
@@ -465,31 +472,57 @@ local f = function(t, i)
 end
 print(f(a, 1))
 ",
-        "still borrows the row it held",
-    );
+    )
+    .expect("the dynamic-key store over a borrow lifts");
+    assert_clean(&run, "1\n");
 }
 
-// --- S3 W7: the conditional retirement does not weaken the wall ---
+// --- S3 W7: the conditional rebind rides the runtime-precise keep ---
 
 #[test]
-fn s3_w7_conditional_retirement_still_refuses() {
-    // The borrower is nil-ed inside a conditional arm — the arm may
-    // not run, so the claim stands and the store after the `if`
-    // still refuses.
-    assert_refuses(
-        "s3_w7_cond_retire",
+fn s3_w7_conditional_rebind_keeps() {
+    // The borrower is re-bound inside a conditional arm — the arm may
+    // not run. The Stage 2a keep passes the borrower's (join)
+    // register and the runtime detaches the displaced row only when
+    // that register still holds it: on the taken arm the re-bound
+    // borrower holds another row and the store frees normally; on the
+    // skipped arm (this spelling) the row is spared and the read is
+    // honest. (The nil-retirement spelling of this shape is
+    // unrepresentable — the dialect's nil law rejects the merge-point
+    // read before any wall is reached.)
+    let run = build_and_run_compiled(
+        "s3_w7_cond_rebind",
         "\
-local a = { {1} }
+local a = { {1}, {2} }
 local f = function(t, c)
     local r = t[0]
-    if c then r = nil end
+    if c then r = t[1] end
+    t[0] = {9}
+    return r[0]
+end
+print(f(a, false))
+",
+    )
+    .expect("the conditional-rebind shape lifts");
+    assert_clean(&run, "1\n");
+    // the taken arm too: the re-bound borrower holds another row, the
+    // displaced row is nobody's, and the store frees normally — the
+    // runtime-precise keep never spares an unowned row
+    let run = build_and_run_compiled(
+        "s3_w7_cond_rebind_taken",
+        "\
+local a = { {1}, {2} }
+local f = function(t, c)
+    local r = t[0]
+    if c then r = t[1] end
     t[0] = {9}
     return r[0]
 end
 print(f(a, true))
 ",
-        "still borrows the row it held",
-    );
+    )
+    .expect("the conditional-rebind shape lifts on the taken arm");
+    assert_clean(&run, "2\n");
 }
 
 // --- the walls' safe faces stay open ---
