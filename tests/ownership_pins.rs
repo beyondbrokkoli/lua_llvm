@@ -1157,7 +1157,7 @@ fn e2_boundary_return() {
         "the program returns at its root"
     );
     let mut rows = edge_at(&dump, "exit-edge-frees", 3);
-    rows.sort_by(|a, b| a.site.cmp(&b.site));
+    rows.sort_by_key(|r| r.site);
     assert_eq!(
         rows,
         [

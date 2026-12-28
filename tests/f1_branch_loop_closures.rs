@@ -104,27 +104,6 @@ fn f1_assert_run(name: &str, source: &str, want_stdout: &str) -> F1Run {
     r
 }
 
-/// The negative-path core: the build must REFUSE with the exact
-/// Tier-2 message and no ICE (no Rust panic, no backend crash).
-fn f1_assert_refuse(name: &str, source: &str, want_msg: &str) {
-    let r = f1_run(name, source);
-    assert!(
-        !r.build_ok,
-        "{name}: the build must refuse, but it compiled and ran {:?}",
-        r.stdout
-    );
-    assert!(
-        r.build_err.contains(want_msg),
-        "{name}: the refusal must name the Tier-2 law: {}",
-        r.build_err
-    );
-    assert!(
-        !r.build_err.contains("panicked at"),
-        "{name}: a refusal must never ICE: {}",
-        r.build_err
-    );
-}
-
 // The three Tier-2 refusal messages are GONE at Card F4 — the F4
 // pins (f4_null_phi_reclaim.rs) own the escape matrix; the flipped
 // pins below pin the lift's positive behavior.

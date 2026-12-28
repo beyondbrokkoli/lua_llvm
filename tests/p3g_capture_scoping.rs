@@ -7,8 +7,8 @@
 //! owner-scoped dump facts.
 
 /// The build+run+dump witness: compiles with the default dialect
-/// (0-indexed lanes), runs the exe, and captures `--dump-own` /
-/// `--dump-shape` / `--dump-ir`. Scratch lives only in `.alm_fast/tmp`
+/// (0-indexed lanes), runs the exe, and captures `--dump-own`.
+/// Scratch lives only in `.alm_fast/tmp`
 /// and is removed on return.
 struct P3gRun {
     build_ok: bool,
@@ -17,8 +17,6 @@ struct P3gRun {
     stdout: String,
     stderr: String,
     own: String,
-    shape: String,
-    ir: String,
 }
 
 fn p3g_run(name: &str, source: &str) -> P3gRun {
@@ -59,8 +57,6 @@ fn p3g_run(name: &str, source: &str) -> P3gRun {
         (-1, String::new(), String::new())
     };
     let own = dump("dump-own");
-    let shape = dump("dump-shape");
-    let ir = dump("dump-ir");
     let _ = std::fs::remove_dir_all(&dir);
     P3gRun {
         build_ok,
@@ -69,8 +65,6 @@ fn p3g_run(name: &str, source: &str) -> P3gRun {
         stdout,
         stderr,
         own,
-        shape,
-        ir,
     }
 }
 
@@ -81,16 +75,6 @@ fn alm_bin_beside_tests() -> std::path::PathBuf {
         .and_then(|p| p.parent())
         .map(|p| p.join("alm"))
         .expect("no alm binary in the test executable's profile dir")
-}
-
-fn leak_of(stderr: &str) -> u32 {
-    stderr
-        .lines()
-        .find_map(|l| {
-            let rest = l.strip_prefix("alm leak error: ")?;
-            rest.split_whitespace().next()?.parse().ok()
-        })
-        .unwrap_or(0)
 }
 
 /// The `captures:` sections of a `--dump-own` text: one entry per

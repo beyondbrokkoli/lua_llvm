@@ -1115,7 +1115,7 @@ mod f6b_fat_closure_pins {
 
     #[test]
     fn call_indirect_non_void_null_env_typed_args() {
-        let mut code = emit_one(&ir_bridges::load_null(Reg::<Ptr>::new(6)).view());
+        let mut code = emit_one(ir_bridges::load_null(Reg::<Ptr>::new(6)).view());
         let call = ir_bridges::call_indirect(
             Some(AnyReg::Int(Reg::new(9))),
             Reg::<Ptr>::new(5),

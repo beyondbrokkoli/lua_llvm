@@ -460,12 +460,11 @@ fn own_route_populates_callee_upval_allocs() {
         .own_facts
         .exit_allocs
         .get(&callee)
-        .map(|m| {
+        .and_then(|m| {
             m.iter()
                 .find(|(key, _)| key.name.as_ref() == "u")
                 .map(|(_, allocs)| allocs.clone())
         })
-        .flatten()
         .expect("u is a binding of the closure's body");
     assert!(
         !u_allocs.is_empty(),
@@ -636,7 +635,6 @@ fn own_o2_suppresses_alias_of_upval_and_preserves_rebound_local() {
     let out = analyzed(
         "local t = { {1} }\nlocal r = t[0]\nlocal f = function()\n  local u = t\n  u[0] = {0, 7}\nend\nf()\nprint(r[0])\n",
     );
-    let callee = find_callee(&out);
     let root_pt = out
         .own_facts
         .suppressed_exit_frees
@@ -955,34 +953,6 @@ fn own_o25_class_of_mixed_join_rises_to_conflicted() {
 }
 
 // --- Card O3a (the review's Part III.B unit pins) -----------------------
-
-/// The `Assignment` statement ids in program order (the A8 pins name
-/// their kill/self-read sites by their assignment).
-fn assignment_ids(ast: &[alm::ast::Stmt]) -> Vec<alm::ast::NodeId> {
-    fn walk(stmts: &[alm::ast::Stmt], out: &mut Vec<alm::ast::NodeId>) {
-        for stmt in stmts {
-            if let alm::ast::Stmt::Assignment { id, .. } = stmt {
-                out.push(*id);
-            }
-            let bodies: &[&[alm::ast::Stmt]] = match stmt {
-                alm::ast::Stmt::While { body, .. } => &[body],
-                alm::ast::Stmt::Do { body, .. } => &[body],
-                alm::ast::Stmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => &[then_body, else_body],
-                _ => &[],
-            };
-            for body in bodies {
-                walk(body, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(ast, &mut out);
-    out
-}
 
 #[test]
 fn own_o3a_seeds_the_descendant_slot_tree_into_the_callee() {
