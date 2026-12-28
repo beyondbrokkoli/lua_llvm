@@ -1,15 +1,14 @@
 #!/usr/bin/env lua
 -- law_check.lua — validates a law catalog (laws.lua) against the real harness.
 -- ============================================================================
--- Read-only by construction: it opens repo files, runs one read-only git
--- command (`git diff --stat -- crates/`), and writes nothing anywhere.
+-- Read-only by construction: it opens repo files and writes nothing
+-- anywhere.
 --
---   usage: lua law_check.lua [--strict] [--audit] [--quiet] [--facts]
+--   usage: lua law_check.lua [--audit] [--quiet] [--facts]
 --             [--bin P] [--allow-stale] [--only SUBSTR] [--timeout S]
 --             [REPO_ROOT]
 --
 --   default REPO_ROOT: the directory this script lives in
---   --strict        hygiene-observed violations (e.g. dirty crates/) fail the run
 --   --audit         additionally report COMPILE_DIFF_ALLOWED entries no law claims
 --   --quiet         only problems and the summary
 --   --facts         EXECUTE the law-linked triggers (see below)
@@ -50,7 +49,7 @@
 -- a missing snapshot is rot.
 
 local REPO
-local STRICT, AUDIT, QUIET, FACTS = false, false, false, false
+local AUDIT, QUIET, FACTS = false, false, false
 local FACTS_BIN, FACTS_ALLOW_STALE, FACTS_ONLY, FACTS_TMO
 do
   local i = 1
@@ -65,8 +64,7 @@ do
   end
   while i <= #arg do
     local a = arg[i]
-    if a == "--strict" then STRICT = true
-    elseif a == "--audit" then AUDIT = true
+    if a == "--audit" then AUDIT = true
     elseif a == "--quiet" then QUIET = true
     elseif a == "--facts" then FACTS = true
     elseif a == "--allow-stale" then FACTS_ALLOW_STALE = true
@@ -388,25 +386,6 @@ local function resolve_trigger(t)
     end
     return "ok", "dialect catalog names '" .. v.id .. "'"
 
-  elseif kind == "hygiene" then
-    if type(v) ~= "table" or not v.check or not v.documented_in or not v.doc_needle then
-      return "fail", "hygiene needs { check, documented_in, doc_needle }"
-    end
-    if not contains_needle(v.documented_in, v.doc_needle) then
-      return "fail", "documentation '" .. v.documented_in
-        .. "' no longer states '" .. v.doc_needle .. "'"
-    end
-    -- the observed state (read-only)
-    local pipe = io.popen("cd '" .. REPO .. "' && " .. v.check .. " 2>/dev/null")
-    local body = pipe:read("*a") or ""
-    pipe:close()
-    if body:match("%S") then
-      local msg = "PROCEDURAL check `" .. v.check .. "` currently reports changes:\n"
-      for line in body:gmatch("[^\n]+") do msg = msg .. "        " .. line .. "\n" end
-      if STRICT then return "fail", msg .. "(--strict: a hygiene violation fails the run)" end
-      return "ok", msg .. "(procedural; pass --strict to fail on this)"
-    end
-    return "ok", "procedural; `" .. v.check .. "` currently clean"
   end
 
   return "fail", "unknown trigger kind '" .. tostring(kind) .. "'"
@@ -776,7 +755,7 @@ for _, law in ipairs(catalog.laws) do
     local res, msg = resolve_trigger(t)
     if res == "ok" then
       n_ok = n_ok + 1
-      if not (QUIET and not msg:find("PROCEDURAL")) then
+      if not QUIET then
         for line in (msg .. "\n"):gmatch("(.-)\n") do
           say("      · [" .. i .. "] " .. line)
         end

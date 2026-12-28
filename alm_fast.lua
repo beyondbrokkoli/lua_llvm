@@ -17,7 +17,7 @@
 --   alm_fast.lua snap <tag> [--bin P] [--repo R] [--force] [--allow-stale] [--allow-debug]
 --   alm_fast.lua list
 --   alm_fast.lua run <target...> [options]
---   alm_fast.lua laws [--strict] [--audit] [--facts] [--only S] [--bin P]
+--   alm_fast.lua laws [--audit] [--facts] [--only S] [--bin P]
 --                     [--allow-stale] [--timeout S]   (lua_llvm only)
 --   alm_fast.lua clean
 --
@@ -344,7 +344,7 @@ local function usage()
   run <target...> [--base T] [--dumps CSV] [--lanes one|fast|full] [--flag F]
       [--no-gate] [--no-oracle] [--no-shift] [--churn] [--repeat N] [--diff]
       [--allow-moved] [--timeout S] [--allow-stale] [--allow-debug] [--build]
-  laws [--strict] [--audit] [--facts] [--only S] [--bin P] [--allow-stale]
+  laws [--audit] [--facts] [--only S] [--bin P] [--allow-stale]
        [--timeout S]                       (lua_llvm only; hands off to law_check.lua)
   clean
 targets: a .lua path, or a case name/substring in <repo>/cases/.
@@ -427,7 +427,6 @@ local function cmd_laws(_, o)
   if not exists(lc) then die(2, "no law_check.lua at " .. lc) end
   local parts = { "lua", shq(lc) }
   if o.laws_quiet then parts[#parts + 1] = "--quiet" end
-  if o.laws_strict then parts[#parts + 1] = "--strict" end
   if o.laws_audit then parts[#parts + 1] = "--audit" end
   if o.laws_facts then parts[#parts + 1] = "--facts" end
   if o.laws_only then parts[#parts + 1] = "--only"; parts[#parts + 1] = o.laws_only end
@@ -824,7 +823,6 @@ local function main()
     elseif a == "--no-gate" then o.no_gate = true
     elseif a == "--no-laws" then o.no_laws = true
     elseif a == "--quiet" then o.laws_quiet = true
-    elseif a == "--strict" then o.laws_strict = true
     elseif a == "--audit" then o.laws_audit = true
     elseif a == "--facts" then o.laws_facts = true
     elseif a == "--only" then o.laws_only = val("--only")

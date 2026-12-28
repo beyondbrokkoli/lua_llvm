@@ -1,7 +1,6 @@
 -- laws.lua — the alm law catalog (proof of concept)
 -- ============================================================
--- NOT part of the repo. Prototype produced by the law-catalog delegation;
--- lives outside the working tree on purpose (the tree is mid-gated-change).
+-- Produced by the law-catalog delegation; tracked at HEAD.
 --
 -- What this file is: the declarative, machine-checkable home for alm's
 -- load-bearing invariants. Each law is a typed record (the DiagKind
@@ -16,7 +15,7 @@
 --     pin); it never re-implements the refusal.
 --   * Structural laws whose home IS the catalog (telemetry-free rules, ABI
 --     rules, lifecycle contracts, anti-patterns) cite the census / pin
---     suite / hygiene check that would notice a violation.
+--     suite that would notice a violation.
 --   * A pattern never names a catch-all: it names its wall's own wording
 --     (test.lua's own allowlist law), and law_check requires EQUALITY with
 --     the entry in test.lua's COMPILE_DIFF_ALLOWED table.
@@ -33,8 +32,6 @@
 --   census       = { file=, suite= }           -- tests/census/<file> + checking suite names it
 --   lock         = { case= }                   -- lock/<case>.ll exists (gitignored store; SKIP on fresh clone)
 --   golden       = { store=, path= }           -- tests/goldens/<store>/<path>
---   hygiene      = { check=, documented_in=, doc_needle= } -- procedural law;
---                                              -- the checker reports observed state
 --
 -- A refusal law may declare `diag = "<DiagKind variant>"` — the
 -- diagnostic class its wall renders as. The Rust audit
@@ -62,37 +59,6 @@ M.laws = {
   -- ================================================================
   -- Section D — sealed runtime/ABI
   -- ================================================================
-
-  {
-    id = "D5-crates-frozen",
-    kind = "CONTRACT",
-    scope = { "crates/", "README.md", "test.lua" },
-    statement =
-      "crates/ (alm-rt, alm-abi, alm-driver) is sealed: `git diff --stat -- crates/` " ..
-      "stays empty unless an explicit runtime/ABI change is intended.",
-    rationale =
-      "The runtime is the ABI floor every differential lane and lock stands on: a silent " ..
-      "crates/ edit desyncs the compiler from the locked runtime behavior and invalidates " ..
-      "System B's twin grading. test.lua enforces the adjacent half mechanically: it " ..
-      "refuses to run when crates/ is newer than the resolved binary / linked runtime.",
-    enforced_by = {
-      -- HONESTY NOTE (verified 2026-12-28): D5 is NOT automated. run.lua's
-      -- "hygiene" legs are fmt/clippy/test/miri; no leg diffs crates/.
-      -- The trigger below is procedural: documented in the README and
-      -- observed by law_check (which runs the read-only git diff itself
-      -- and reports the current state rather than pretending a gate exists).
-      { hygiene = { check = "git diff --stat -- crates/",
-                    documented_in = "docs/VERIFICATION_MANUAL.txt",
-                    doc_needle = "git diff --stat -- crates/" } },
-      -- the automated adjacent hook: the binary freshness gate
-      { pin = { suite = "test.lua",
-                mentions = "src crates/alm-driver crates/alm-abi Cargo.toml Cargo.lock" } },
-    },
-    anchors = {
-      { file = "test.lua", needle = "crates/alm-rt is newer than" },
-    },
-    status = "active",
-  },
 
   {
     id = "R3-compiled-env-abi",

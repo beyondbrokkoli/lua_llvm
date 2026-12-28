@@ -1535,7 +1535,7 @@ fn verify_split(name: &str, law: Law, expect: &[String], alm: &Path, failures: &
     }
 }
 
-/// The frozen tables' own hygiene: sorted, unique, disjoint — a
+/// The frozen tables' own invariants: sorted, unique, disjoint — a
 /// catalog is a record, and a record with duplicates or disorder is
 /// not one.
 #[test]

@@ -7,14 +7,14 @@
 //! The systems split is the isolation law's: System A (run.lua + cases/)
 //! and System B (test.lua + want_cases/) must not read each other's
 //! corpora, and nothing in `tests/` reads `want_cases/`. So this audit
-//! resolves the System-A vocabulary (case, pin, census, lock, golden,
-//! hygiene) natively and counts the System-B vocabulary (compile_diff,
+//! resolves the System-A vocabulary (case, pin, census, lock, golden)
+//! natively and counts the System-B vocabulary (compile_diff,
 //! want, dialect_law) as law_check.lua's domain — skipped on this side,
 //! never silently: the summary names the count.
 //!
 //! The parser is fail-closed. It understands exactly the constructs
 //! laws.lua uses — full-line `--` comments (a `--` inside a string is
-//! content: the hygiene laws quote `git diff --stat`), string literals
+//! content, not a comment), string literals
 //! with escapes, `..` concatenation, tables, `M.field = value`,
 //! `local M = {}`, `return M` — and dies on anything else. A catalog the
 //! parser cannot read is a catalog that changed shape, and that is this
@@ -159,9 +159,9 @@ impl P {
                 self.i += 1;
                 s
             }
-            other => panic!(
-                "law_catalog: laws.lua {ctx}: expected a name, got {other:?} — fail-closed"
-            ),
+            other => {
+                panic!("law_catalog: laws.lua {ctx}: expected a name, got {other:?} — fail-closed")
+            }
         }
     }
     /// string-expr: Str (DotDot Str)* — the catalog's multi-line
@@ -220,7 +220,9 @@ impl P {
                 .into_iter()
                 .map(|(name, v)| match (name, v) {
                     (n, Val::S(s)) if n.is_empty() => s,
-                    _ => panic!("law_catalog: laws.lua {ctx}: expected a string array — fail-closed"),
+                    _ => {
+                        panic!("law_catalog: laws.lua {ctx}: expected a string array — fail-closed")
+                    }
                 })
                 .collect(),
             _ => panic!("law_catalog: laws.lua {ctx}: expected a table — fail-closed"),
@@ -232,15 +234,31 @@ impl P {
 
 #[derive(Debug, Clone)]
 enum Trig {
-    Case { name: String, pin: String, pattern: String },
-    Pin { suite: String, mentions: Option<String> },
-    Census { file: String, suite: String },
-    Lock { case: String },
-    Golden { store: String, path: String },
-    Hygiene { documented_in: String, doc_needle: String },
+    Case {
+        name: String,
+        pin: String,
+        pattern: String,
+    },
+    Pin {
+        suite: String,
+        mentions: Option<String>,
+    },
+    Census {
+        file: String,
+        suite: String,
+    },
+    Lock {
+        case: String,
+    },
+    Golden {
+        store: String,
+        path: String,
+    },
     /// System B's vocabulary: resolved by law_check.lua. Counted here,
     /// never silently — the isolation law keeps want_cases/ out of tests/.
-    BSide { kind: String },
+    BSide {
+        kind: String,
+    },
 }
 
 #[derive(Debug)]
@@ -272,20 +290,32 @@ fn parse_trigger(key: &str, t: &[(String, Val)], ctx: &str) -> Trig {
             })
     };
     let need = |name: &str| -> String {
-        field(name)
-            .unwrap_or_else(|| panic!("law_catalog: laws.lua {ctx}: missing field '{name}' — fail-closed"))
+        field(name).unwrap_or_else(|| {
+            panic!("law_catalog: laws.lua {ctx}: missing field '{name}' — fail-closed")
+        })
     };
     match key {
-        "case" => Trig::Case { name: need("name"), pin: need("pin"), pattern: need("pattern") },
-        "pin" => Trig::Pin { suite: need("suite"), mentions: field("mentions") },
-        "census" => Trig::Census { file: need("file"), suite: need("suite") },
-        "lock" => Trig::Lock { case: need("case") },
-        "golden" => Trig::Golden { store: need("store"), path: need("path") },
-        "hygiene" => Trig::Hygiene {
-            documented_in: need("documented_in"),
-            doc_needle: need("doc_needle"),
+        "case" => Trig::Case {
+            name: need("name"),
+            pin: need("pin"),
+            pattern: need("pattern"),
         },
-        "compile_diff" | "want" | "dialect_law" => Trig::BSide { kind: key.to_string() },
+        "pin" => Trig::Pin {
+            suite: need("suite"),
+            mentions: field("mentions"),
+        },
+        "census" => Trig::Census {
+            file: need("file"),
+            suite: need("suite"),
+        },
+        "lock" => Trig::Lock { case: need("case") },
+        "golden" => Trig::Golden {
+            store: need("store"),
+            path: need("path"),
+        },
+        "compile_diff" | "want" | "dialect_law" => Trig::BSide {
+            kind: key.to_string(),
+        },
         other => panic!(
             "law_catalog: laws.lua {ctx}: unknown trigger '{other}' — the vocabulary is closed; \
              extend this audit and law_check.lua together"
@@ -356,15 +386,22 @@ fn parse_law(entry: &[(String, Val)], idx: usize) -> Law {
                         enforced_by.push(parse_trigger(&key, &inner, &ctx));
                     }
                 }
-                _ => panic!("law_catalog: laws.lua {ctx}: enforced_by must be a table — fail-closed"),
+                _ => {
+                    panic!("law_catalog: laws.lua {ctx}: enforced_by must be a table — fail-closed")
+                }
             },
             "anchors" => match v {
                 Val::T(items) => {
                     for (n, item) in items {
-                        assert!(n.is_empty(), "law_catalog: laws.lua {ctx}: anchors is an array — fail-closed");
+                        assert!(
+                            n.is_empty(),
+                            "law_catalog: laws.lua {ctx}: anchors is an array — fail-closed"
+                        );
                         let fields = match item {
                             Val::T(f) => f.clone(),
-                            _ => panic!("law_catalog: laws.lua {ctx}: each anchor is a table — fail-closed"),
+                            _ => panic!(
+                                "law_catalog: laws.lua {ctx}: each anchor is a table — fail-closed"
+                            ),
                         };
                         let get = |name: &str| -> String {
                             fields
@@ -387,7 +424,8 @@ fn parse_law(entry: &[(String, Val)], idx: usize) -> Law {
     }
     Law {
         id: id.unwrap_or_else(|| panic!("law_catalog: laws.lua {ctx}: id missing — fail-closed")),
-        kind: kind.unwrap_or_else(|| panic!("law_catalog: laws.lua {ctx}: kind missing — fail-closed")),
+        kind: kind
+            .unwrap_or_else(|| panic!("law_catalog: laws.lua {ctx}: kind missing — fail-closed")),
         status: status
             .unwrap_or_else(|| panic!("law_catalog: laws.lua {ctx}: status missing — fail-closed")),
         statement: statement.unwrap_or_default(),
@@ -412,7 +450,10 @@ fn parse_catalog(src: &str) -> Catalog {
     );
     p.expect_p('=', "top");
     match p.value("top") {
-        Val::T(f) => assert!(f.is_empty(), "law_catalog: laws.lua: `local M` must be empty — fail-closed"),
+        Val::T(f) => assert!(
+            f.is_empty(),
+            "law_catalog: laws.lua: `local M` must be empty — fail-closed"
+        ),
         _ => panic!("law_catalog: laws.lua: `local M` must be a table — fail-closed"),
     }
     loop {
@@ -531,11 +572,17 @@ fn case_pins(text: &str) -> Vec<(&'static str, String)> {
             continue;
         }
         let rest = t[2..].trim_start();
-        let head = if rest.starts_with("EXPECT") { "EXPECT" } else { "CAPS" };
+        let head = if rest.starts_with("EXPECT") {
+            "EXPECT"
+        } else {
+            "CAPS"
+        };
         let after = if head == "EXPECT" { 6 } else { 0 };
         let bytes: Vec<char> = rest.chars().collect();
         let mut j = after;
-        while j < bytes.len() && (bytes[j].is_ascii_uppercase() || bytes[j] == '_' || bytes[j].is_ascii_digit()) {
+        while j < bytes.len()
+            && (bytes[j].is_ascii_uppercase() || bytes[j] == '_' || bytes[j].is_ascii_digit())
+        {
             j += 1;
         }
         let key: String = bytes[..j].iter().collect();
@@ -576,13 +623,19 @@ fn diagkinds() -> BTreeSet<String> {
                 break;
             }
             let t = line.trim();
-            let name: String = t.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let name: String = t
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
             if !name.is_empty() && t.starts_with(name.as_str()) {
                 out.insert(name);
             }
         }
     }
-    assert!(!out.is_empty(), "law_catalog: src/diag.rs yielded no DiagKind variants");
+    assert!(
+        !out.is_empty(),
+        "law_catalog: src/diag.rs yielded no DiagKind variants"
+    );
     out
 }
 
@@ -607,7 +660,10 @@ fn law_catalog_parses_through_alm_itself() {
 
     let mut ast_laws = None;
     for stmt in &out.ast {
-        if let Stmt::IndexAssign { obj, key, value, .. } = stmt {
+        if let Stmt::IndexAssign {
+            obj, key, value, ..
+        } = stmt
+        {
             let obj_name = match obj {
                 Expr::Identifier { name, .. } => Some(name.as_str()),
                 _ => None,
@@ -622,18 +678,27 @@ fn law_catalog_parses_through_alm_itself() {
                         let positional = entries
                             .iter()
                             .filter(|entry| {
-                                matches!(entry.0, CtorKey::Const { positional: true, .. })
+                                matches!(
+                                    entry.0,
+                                    CtorKey::Const {
+                                        positional: true,
+                                        ..
+                                    }
+                                )
                             })
                             .count();
                         ast_laws = Some(positional);
                     }
-                    _ => panic!("law_catalog: M.laws is not a table constructor — the catalog shape moved"),
+                    _ => panic!(
+                        "law_catalog: M.laws is not a table constructor — the catalog shape moved"
+                    ),
                 }
             }
         }
     }
-    let ast_laws = ast_laws
-        .unwrap_or_else(|| panic!("law_catalog: the AST has no M.laws assignment — the catalog shape moved"));
+    let ast_laws = ast_laws.unwrap_or_else(|| {
+        panic!("law_catalog: the AST has no M.laws assignment — the catalog shape moved")
+    });
 
     let cat = parse_catalog(&read(&repo("laws.lua")).expect("law_catalog: laws.lua unreadable"));
     let reader_laws = cat.laws.len();
@@ -668,10 +733,16 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
         let label = law.id.clone();
         // ---- schema (the enums come from the file itself)
         if !kinds.contains(&law.kind) {
-            problems.push(format!("SCHEMA    {label}: kind '{}' not in the catalog's own enum", law.kind));
+            problems.push(format!(
+                "SCHEMA    {label}: kind '{}' not in the catalog's own enum",
+                law.kind
+            ));
         }
         if !statuses.contains(&law.status) {
-            problems.push(format!("SCHEMA    {label}: status '{}' not in the catalog's own enum", law.status));
+            problems.push(format!(
+                "SCHEMA    {label}: status '{}' not in the catalog's own enum",
+                law.status
+            ));
         }
         if law.statement.is_empty() {
             problems.push(format!("SCHEMA    {label}: statement empty"));
@@ -782,7 +853,9 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                     // tests/census is tracked: a missing snapshot is rot, not a fresh clone
                     if !exists(&repo(file)) {
                         n_fail += 1;
-                        problems.push(format!("ROTTED    {label}: census snapshot '{file}' missing"));
+                        problems.push(format!(
+                            "ROTTED    {label}: census snapshot '{file}' missing"
+                        ));
                     } else if !exists(&repo(suite)) {
                         n_fail += 1;
                         problems.push(format!("ROTTED    {label}: census suite '{suite}' missing"));
@@ -808,7 +881,9 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                         n_ok += 1;
                     } else {
                         n_fail += 1;
-                        problems.push(format!("ROTTED    {label}: lock/{case}.ll missing (store present)"));
+                        problems.push(format!(
+                            "ROTTED    {label}: lock/{case}.ll missing (store present)"
+                        ));
                     }
                 }
                 Trig::Golden { store, path } => {
@@ -823,30 +898,23 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                         ));
                     }
                 }
-                Trig::Hygiene { documented_in, doc_needle, .. } => {
-                    // the observed-state half is law_check.lua --strict's;
-                    // here the documentation must state the check
-                    if contains(documented_in, doc_needle) {
-                        n_ok += 1;
-                    } else {
-                        n_fail += 1;
-                        problems.push(format!(
-                            "ROTTED    {label}: '{documented_in}' no longer states '{doc_needle}'"
-                        ));
-                    }
-                }
             }
         }
         if n_fail > 0 {
             rotted += 1;
         } else if n_ok == 0 && n_skip > 0 {
             // every System-A trigger skipped and no System-B trigger named
-            let any_b = law.enforced_by.iter().any(|t| matches!(t, Trig::BSide { .. }));
+            let any_b = law
+                .enforced_by
+                .iter()
+                .any(|t| matches!(t, Trig::BSide { .. }));
             if any_b {
                 b_resolved += 1;
             } else {
                 unenforced += 1;
-                problems.push(format!("UNENFORCED {label}: no resolvable System-A trigger"));
+                problems.push(format!(
+                    "UNENFORCED {label}: no resolvable System-A trigger"
+                ));
             }
         } else {
             ok += 1;

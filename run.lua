@@ -987,7 +987,7 @@ end
 if not NO_EXE then
     table.insert(parts, string.format("%d exe twins", exe_passed))
 end
--- The summary's second line: lock provenance, the hygiene legs, the
+-- The summary's second line: lock provenance, the static legs, the
 -- xfail pointer. Line one stays the census.
 local tail = {}
 if not CASES_OVERRIDE and not NO_LOCK then
@@ -1039,12 +1039,12 @@ if not CASES_OVERRIDE and not NO_LOCK then
         end
     end
 end
-local hygiene = {}
-if not NO_TEST and #filters == 0 then table.insert(hygiene, "test") end
-if MIRI then table.insert(hygiene, "miri") end
-if not NO_FMT then table.insert(hygiene, "fmt") end
-if not NO_CLIPPY then table.insert(hygiene, "clippy") end
-if #hygiene > 0 then table.insert(tail, table.concat(hygiene, "+") .. " clean") end
+local checks = {}
+if not NO_TEST and #filters == 0 then table.insert(checks, "test") end
+if MIRI then table.insert(checks, "miri") end
+if not NO_FMT then table.insert(checks, "fmt") end
+if not NO_CLIPPY then table.insert(checks, "clippy") end
+if #checks > 0 then table.insert(tail, table.concat(checks, "+") .. " clean") end
 if xfail_n > 0 then
     table.insert(tail, string.format("xfail %d (target/failures/index.txt)", xfail_n))
 end
