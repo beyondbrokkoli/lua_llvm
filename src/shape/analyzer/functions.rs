@@ -270,6 +270,12 @@ impl Analyzer {
             .filter(|n| params.contains(n))
             .collect();
         self.fn_store_params.insert(fn_ptr, stored);
+        // Card F7 Stage 1: this body's syntactic pass-through edges —
+        // the call sites whose argument resolves to one of this fn's
+        // parameters (the W1 transitive propagation's source facts).
+        // Static facts, recomputed identically on every fixpoint pass.
+        self.fn_passthrough_sites
+            .extend(collect_passthrough_sites(body, params));
         self.fn_rets.push(None);
         self.fn_edge_frames.push(Vec::new());
         self.fn_ret_reaches.push(BTreeSet::new());

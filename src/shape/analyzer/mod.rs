@@ -120,6 +120,8 @@ type Scope = BTreeMap<String, Binding>;
 
 type CallSiteBorrows = BTreeMap<(NodeId, NodeId), BTreeMap<String, BTreeSet<Option<i64>>>>;
 type CallSiteBorrowGhosts = BTreeMap<(NodeId, NodeId), Vec<(String, Option<i64>, usize)>>;
+type CallSiteDisplace = BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>;
+type CallSiteBorrowCensus = BTreeMap<(NodeId, usize), (BTreeSet<Option<i64>>, bool)>;
 
 struct WalkState {
     scopes: Vec<Scope>,
@@ -489,6 +491,252 @@ fn collect_stored_bases(stmts: &[Stmt], params: &[String]) -> BTreeSet<String> {
     stored
 }
 
+/// Card F7 Stage 1, Round 2: the syntactic pass-through edges of one
+/// fn body — per call site, the argument positions whose identifier
+/// may alias one of the fn's parameters, directly or through the
+/// body's alias chains. The roots are SETS (`u` may alias `p1` on one
+/// arm and `p2` on another — both propagate), and the discipline is
+/// the FrameBorrowProbe's made walk-side, hardened:
+///
+/// * parameter names seed their own root sets;
+/// * an identifier-to-identifier assignment carries the source's root
+///   set over, and any other assignment clears it — at `arm_depth == 0`
+///   the assignment REPLACES the binding's root set (a straight-line
+///   rebind away from the parameter ends the alias), inside an arm or
+///   loop body it UNIONS (the arm may not run, so a pre-arm root
+///   survives; the store after the `if` cannot know which arm ran);
+/// * the assignment lands in the INNERMOST scope containing the name
+///   (an outer local rebound inside an arm updates the outer binding,
+///   which survives the arm's pop), falling back to the innermost
+///   scope for a fresh name;
+/// * `local` declarations walk their RHS exprs FIRST (Lua's own
+///   evaluation order: `local p = inner_ret(p)` reads the OUTER `p`,
+///   and `local a, b = b, a` swaps the pre-decl roots), then insert
+///   every declared name's roots into the current scope;
+/// * each `if` arm and loop body walks in its own scope with
+///   `arm_depth` raised (a root minted inside dies with it); `do ...
+///   end` blocks push a scope WITHOUT raising `arm_depth` (they
+///   execute unconditionally, and an outer-local assignment updates
+///   the outer binding directly);
+/// * `for` loops arrive desugared (`do local i = start; while … do
+///   do BODY end; i = i + 1 end end`) — the loop variable is a fresh
+///   `local` declaration, so it can never inherit a parameter's root,
+///   and its body rides the `while`'s raised `arm_depth`;
+/// * nested fn literals are skipped — their calls belong to their own
+///   body's scan.
+fn collect_passthrough_sites(
+    stmts: &[Stmt],
+    params: &[String],
+) -> BTreeMap<NodeId, BTreeMap<usize, BTreeSet<String>>> {
+    let mut v = PassthroughSites {
+        scopes: vec![
+            params
+                .iter()
+                .map(|p| (p.clone(), BTreeSet::from([p.clone()])))
+                .collect::<BTreeMap<String, BTreeSet<String>>>(),
+        ],
+        arm_depth: 0,
+        out: BTreeMap::new(),
+    };
+    let _ = crate::visit::walk_stmts(&mut v, stmts);
+    v.out
+}
+
+struct PassthroughSites {
+    scopes: Vec<BTreeMap<String, BTreeSet<String>>>,
+    arm_depth: usize,
+    out: BTreeMap<NodeId, BTreeMap<usize, BTreeSet<String>>>,
+}
+
+impl PassthroughSites {
+    fn root_of(&self, name: &str) -> BTreeSet<String> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(roots) = scope.get(name) {
+                return roots.clone();
+            }
+        }
+        BTreeSet::new()
+    }
+
+    /// The innermost scope containing `name` — an assignment to an
+    /// outer local (inside an arm, a loop body, or a `do` block)
+    /// updates THAT binding, so the root survives the scope's pop —
+    /// falling back to the innermost scope for a fresh name.
+    fn scope_for(&mut self, name: &str) -> &mut BTreeMap<String, BTreeSet<String>> {
+        let found = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .position(|scope| scope.contains_key(name));
+        match found {
+            Some(idx) => {
+                let len = self.scopes.len();
+                &mut self.scopes[len - 1 - idx]
+            }
+            None => self
+                .scopes
+                .last_mut()
+                .expect("the scanner always keeps a base scope"),
+        }
+    }
+
+    /// The name's root set after this assignment: REPLACED on a
+    /// straight-line path (a rebind away from the parameter ends the
+    /// alias), UNIONED inside an arm or loop body (the arm may not
+    /// run — a pre-arm root must survive it). An EMPTY set is still
+    /// recorded: presence marks the binding's scope, so a later arm
+    /// assignment finds the outer binding instead of minting a
+    /// rootless one in the arm's own scope.
+    fn set_roots(&mut self, name: &str, roots: BTreeSet<String>) {
+        let depth = self.arm_depth;
+        let scope = self.scope_for(name);
+        if depth == 0 {
+            scope.insert(name.to_string(), roots);
+        } else {
+            scope.entry(name.to_string()).or_default().extend(roots);
+        }
+    }
+}
+
+impl crate::visit::Visitor for PassthroughSites {
+    type Break = std::convert::Infallible;
+
+    fn visit_call(&mut self, callee: &Expr, args: &[Expr], id: NodeId) -> Result<(), Self::Break> {
+        for (i, a) in args.iter().enumerate() {
+            if let Expr::Identifier { name, .. } = a {
+                let roots = self.root_of(name);
+                if !roots.is_empty() {
+                    self.out.entry(id).or_default().insert(i, roots);
+                }
+            }
+        }
+        crate::visit::walk_expr(self, callee)?;
+        for a in args {
+            crate::visit::walk_expr(self, a)?;
+        }
+        Ok(())
+    }
+
+    fn visit_local_decl(
+        &mut self,
+        names: &[String],
+        exprs: &[Expr],
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // The RHS exprs walk FIRST, against the PRE-decl scopes: the
+        // declared names do not shadow their own initializers (Lua's
+        // evaluation order), so `local p = inner_ret(p)` passes the
+        // parameter and `local a, b = b, a` swaps the pre-decl roots.
+        for e in exprs {
+            crate::visit::walk_expr(self, e)?;
+        }
+        for (i, name) in names.iter().enumerate() {
+            let roots = match exprs.get(i) {
+                Some(Expr::Identifier { name: src, .. }) => self.root_of(src),
+                _ => BTreeSet::new(),
+            };
+            // An EMPTY set is still recorded (a fresh `local u = {}`
+            // must shadow — and be findable for later assignments —
+            // without inheriting an outer root).
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(name.clone(), roots);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_assignment(
+        &mut self,
+        name: &str,
+        expr: &Expr,
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // The RHS walks FIRST, against the pre-assignment scopes.
+        crate::visit::walk_expr(self, expr)?;
+        let roots = match expr {
+            Expr::Identifier { name: src, .. } => self.root_of(src),
+            _ => BTreeSet::new(),
+        };
+        self.set_roots(name, roots);
+        Ok(())
+    }
+
+    fn visit_while(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        crate::visit::walk_expr(self, condition)?;
+        // The loop body may run any number of times (including zero):
+        // its own scope, with `arm_depth` raised so its assignments
+        // union into the outer bindings instead of replacing them.
+        self.scopes.push(BTreeMap::new());
+        self.arm_depth += 1;
+        let r = crate::visit::walk_stmts(self, body);
+        self.arm_depth -= 1;
+        self.scopes.pop();
+        r
+    }
+
+    fn visit_do(
+        &mut self,
+        body: &[Stmt],
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // A `do` block executes unconditionally: its own scope, but
+        // `arm_depth` UNCHANGED — an outer-local assignment updates
+        // the outer binding directly (replace semantics at depth 0).
+        self.scopes.push(BTreeMap::new());
+        let r = crate::visit::walk_stmts(self, body);
+        self.scopes.pop();
+        r
+    }
+
+    fn visit_if(
+        &mut self,
+        condition: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        crate::visit::walk_expr(self, condition)?;
+        // Each arm walks against the PRE-arm roots in its own scope
+        // with `arm_depth` raised: an arm's assignment UNIONS into the
+        // outer bindings (the arm may not run), and a root minted
+        // inside the arm dies with it — the store after the `if`
+        // cannot know which arm ran, so every arm's new roots stand.
+        self.scopes.push(BTreeMap::new());
+        self.arm_depth += 1;
+        let r = crate::visit::walk_stmts(self, then_body);
+        self.arm_depth -= 1;
+        self.scopes.pop();
+        r?;
+        self.scopes.push(BTreeMap::new());
+        self.arm_depth += 1;
+        let r = crate::visit::walk_stmts(self, else_body);
+        self.arm_depth -= 1;
+        self.scopes.pop();
+        r
+    }
+
+    fn visit_function(
+        &mut self,
+        _params: &[String],
+        _body: &[Stmt],
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // A nested fn literal's body is its own scan (its own
+        // fn-walk entry collects it); this scan never descends.
+        Ok(())
+    }
+}
+
 struct Analyzer {
     walk: WalkState,
     ledger: Ledger,
@@ -537,6 +785,47 @@ struct Analyzer {
     call_site_borrows: CallSiteBorrows,
     call_site_borrow_ghosts: CallSiteBorrowGhosts,
     call_site_once: BTreeSet<(NodeId, NodeId)>,
+    /// Card F7 Stage 1: the transitive displacement records — a
+    /// pass-through argument (this call's argument resolves,
+    /// syntactically, to an enclosing fn's parameter) makes the
+    /// callee's param-store fates the enclosing fn's own: `inner`'s
+    /// store through its parameter, fed `outer`'s parameter,
+    /// displaces rows only the enclosing call sites can see. DEDICATED
+    /// maps — the walk's own displacement facts stay byte-identical
+    /// for every existing consumer; these feed the checker's W1
+    /// summary and the transitive call-site claims only. Monotone
+    /// unions over the fixpoint converge the multi-hop chains and the
+    /// recursion SCCs (table-carrying cycles refuse via
+    /// `refuse_table_cycles` regardless). Dump-excluded (N1–N4).
+    fn_transitive_displace_params: CallSiteDisplace,
+    fn_transitive_may_displace_params: CallSiteDisplace,
+    /// Card F7 Stage 1: the parameters whose recorded stores ride
+    /// inside a loop — the summary's `loop_nested` face. Dump-excluded.
+    fn_loop_store_params: BTreeSet<(NodeId, String)>,
+    /// Card F7 Stage 1: the syntactic pass-through edges — per call
+    /// site, the argument positions whose identifier may alias one of
+    /// an enclosing fn's parameters (direct name or through the body's
+    /// alias chains, the FrameBorrowProbe's frame-root discipline made
+    /// walk-side; Round 2: the roots are SETS, so a may-alias merge
+    /// across arms propagates to every parameter it may name).
+    /// Computed at each fn's body-walk entry; static facts,
+    /// recomputed identically on every fixpoint pass. Dump-excluded.
+    fn_passthrough_sites: BTreeMap<NodeId, BTreeMap<usize, BTreeSet<String>>>,
+    /// Card F7 Stage 1: the transitive call-site claims — the same
+    /// borrower-filtered claim the walk records from a callee's own
+    /// displacement facts, computed from the transitive records so a
+    /// nested compiled store walls the enclosing call site.
+    /// Dump-excluded.
+    transitive_call_site_borrows: CallSiteBorrows,
+    /// Card F7 Stage 1: the site borrower census — per call site whose
+    /// callee has no single fn home (a divergent dispatch's joined
+    /// binding, a Ruling-3 capture-free returned fn bound to a local,
+    /// among them), the arg positions' claimed keys plus the
+    /// dynamic-borrower wildcard. BOTH W1 walls intersect it with the
+    /// fate keys (`w1_claim_hits`). Round 2: the merge is a UNION and
+    /// the lifecycle matches `call_site_borrows` (never pass-cleared).
+    /// Dump-excluded.
+    call_site_borrow_census: CallSiteBorrowCensus,
     fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
@@ -750,6 +1039,12 @@ pub fn analyze_with_own_plan(
         call_site_borrows: BTreeMap::new(),
         call_site_borrow_ghosts: BTreeMap::new(),
         call_site_once: BTreeSet::new(),
+        fn_transitive_displace_params: BTreeMap::new(),
+        fn_transitive_may_displace_params: BTreeMap::new(),
+        fn_loop_store_params: BTreeSet::new(),
+        fn_passthrough_sites: BTreeMap::new(),
+        transitive_call_site_borrows: BTreeMap::new(),
+        call_site_borrow_census: BTreeMap::new(),
         fn_ret_reads: BTreeMap::new(),
         fn_ret_read_impure: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
@@ -895,6 +1190,18 @@ pub fn analyze_with_own_plan(
         compiled_scc: marks.compiled_scc.clone(),
         compiled_fns: marks.compiled_fns.clone(),
         fn_parents: marks.fn_parents.clone(),
+        // Card F7 Stage 1: the walk's displacement facts and the
+        // Stage-1 transitive enrichment, cloned fixpoint-final — the
+        // interleave's recorded pass replays the last fixpoint pass's
+        // values exactly, so the clones are current for every site.
+        fn_displace_params: a.fn_displace_params.clone(),
+        fn_may_displace_params: a.fn_may_displace_params.clone(),
+        fn_transitive_displace_params: a.fn_transitive_displace_params.clone(),
+        fn_transitive_may_displace_params: a.fn_transitive_may_displace_params.clone(),
+        fn_loop_store_params: a.fn_loop_store_params.clone(),
+        call_site_borrows: a.call_site_borrows.clone(),
+        transitive_call_site_borrows: a.transitive_call_site_borrows.clone(),
+        call_site_borrow_census: a.call_site_borrow_census.clone(),
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;

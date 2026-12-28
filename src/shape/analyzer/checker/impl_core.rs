@@ -62,7 +62,7 @@ impl Checker {
             expansion_break_bases: Vec::new(),
             cond_depth: 0,
             body_checked: BTreeSet::new(),
-            compiled_stored_params: BTreeMap::new(),
+            fn_summaries: BTreeMap::new(),
             call_result_locals: BTreeSet::new(),
             frame_row_borrows: BTreeMap::new(),
             compiled_fn_aliases: BTreeSet::new(),

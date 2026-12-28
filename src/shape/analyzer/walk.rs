@@ -139,6 +139,9 @@ impl Analyzer {
                 .entry((fn_ptr, name.clone(), key_val))
                 .or_default()
                 .insert(stmt);
+            if !self.loop_scope_entries.is_empty() {
+                self.fn_loop_store_params.insert((fn_ptr, name.clone()));
+            }
             if self.walk.arm_depth == 0 {
                 self.fn_displace_params
                     .entry(fn_ptr)
@@ -193,6 +196,9 @@ impl Analyzer {
                 .entry((fn_ptr, p.clone(), key_val))
                 .or_default()
                 .insert(stmt);
+            if !self.loop_scope_entries.is_empty() {
+                self.fn_loop_store_params.insert((fn_ptr, p.clone()));
+            }
             if self.walk.arm_depth == 0 {
                 self.fn_displace_params
                     .entry(fn_ptr)

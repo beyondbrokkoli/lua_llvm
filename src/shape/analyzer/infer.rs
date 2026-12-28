@@ -914,6 +914,31 @@ impl Analyzer {
                 };
                 let name = name.as_str();
                 let Some(fn_ptr) = self.resolve_fn(name) else {
+                    // Card F7 Stage 1: the site borrower census — this
+                    // call's callee has no single fn home (a divergent
+                    // dispatch's joined binding, a Ruling-3
+                    // capture-free returned fn bound to a local, among
+                    // them), so the per-callee claim machinery cannot
+                    // key the site. The census records the arg
+                    // bindings' claimed keys outright (both the mono
+                    // wall and the checker's joined dispatch wall
+                    // intersect it with the fate keys). Round 2: the
+                    // merge is a UNION — the map's lifecycle matches
+                    // `call_site_borrows` (never pass-cleared), and a
+                    // later pass can only widen the claim.
+                    for (i, a) in args.iter().enumerate() {
+                        if let Expr::Identifier { name: n, .. } = a
+                            && let Ok((_, bind)) = self.resolve(n)
+                        {
+                            let census = self.borrow_census_of(&bind.aliases, Some(n.as_str()));
+                            let entry = self
+                                .call_site_borrow_census
+                                .entry((expr.id(), i))
+                                .or_default();
+                            entry.0.extend(census.0);
+                            entry.1 |= census.1;
+                        }
+                    }
                     for a in args {
                         let (_, asites, _) = self.infer_expr(rec, a)?;
                         self.note_nil_escape(asites.iter().copied());
@@ -926,6 +951,15 @@ impl Analyzer {
                 let moved_params = self.fn_moved_params.get(&fn_ptr).cloned();
                 let displaced_params = self.fn_displace_params.get(&fn_ptr).cloned();
                 let may_displace_params = self.fn_may_displace_params.get(&fn_ptr).cloned();
+                // Card F7 Stage 1: the callee's transitive param-store
+                // records — the pass-through enrichment's own fates,
+                // joined into this site's claims and propagated one
+                // frame up when an argument routes to an enclosing
+                // parameter.
+                let transitive_displace_params =
+                    self.fn_transitive_displace_params.get(&fn_ptr).cloned();
+                let transitive_may_displace_params =
+                    self.fn_transitive_may_displace_params.get(&fn_ptr).cloned();
                 let ret_params = self.fn_ret_params.get(&fn_ptr).cloned();
                 let mut ret_pinned = false;
                 let mut ret_arg_sites: BTreeSet<usize> = BTreeSet::new();
@@ -1090,6 +1124,140 @@ impl Analyzer {
                                 .entry((fn_ptr, expr.id()))
                                 .or_default()
                                 .extend(hits);
+                        }
+                        // Card F7 Stage 1: the transitive call-site
+                        // claim — the same borrower-filtered claim the
+                        // block above records from the callee's OWN
+                        // displacement facts, computed from the
+                        // callee's TRANSITIVE records so a nested
+                        // compiled store walls this site too. Round 2:
+                        // the merge is a UNION — multi-site visits and
+                        // later passes widen the claim, never narrow
+                        // it (the map's lifecycle matches
+                        // `call_site_borrows`: never pass-cleared).
+                        let mut tr_keys: BTreeSet<Option<i64>> = BTreeSet::new();
+                        if let Some(m) = transitive_displace_params.as_ref()
+                            && let Some(p) = params.get(i)
+                            && let Some(ks) = m.get(p)
+                        {
+                            tr_keys.extend(ks.iter().copied());
+                        }
+                        if let Some(m) = transitive_may_displace_params.as_ref()
+                            && let Some(p) = params.get(i)
+                            && let Some(ks) = m.get(p)
+                        {
+                            tr_keys.extend(ks.iter().copied());
+                        }
+                        if !tr_keys.is_empty()
+                            && let Ok((_, arg_bind)) = self.resolve(n)
+                        {
+                            let p_name = params.get(i).cloned().unwrap_or_default();
+                            let borrowed: BTreeSet<Option<i64>> = tr_keys
+                                .iter()
+                                .copied()
+                                .filter(|k| {
+                                    !self
+                                        .cell_borrowers(&arg_bind.aliases, [*k], Some(n))
+                                        .0
+                                        .is_empty()
+                                })
+                                .collect();
+                            self.transitive_call_site_borrows
+                                .entry((fn_ptr, expr.id()))
+                                .or_default()
+                                .entry(p_name)
+                                .or_default()
+                                .extend(borrowed);
+                        }
+                        // Card F7 Stage 1: the pass-through enrichment
+                        // — when this call's argument routes (directly
+                        // or through the body's alias chains) to an
+                        // enclosing fn's parameter, the callee's
+                        // param-store fates become the enclosing fn's
+                        // own: `inner`'s store through its parameter,
+                        // fed `outer`'s parameter, displaces rows only
+                        // the enclosing call sites can see. The records
+                        // ride the DEDICATED transitive maps (the walk's
+                        // own facts stay byte-identical for every
+                        // existing consumer), and the walk's arm depth
+                        // demotes an arm-gated call's inherited stores
+                        // to may-displace, exactly as the walk records
+                        // a gated store. Round 2: the pass-through
+                        // roots are SETS — `if c then u = p1 else u =
+                        // p2 end; inner(u)` propagates to BOTH p1 and
+                        // p2. Monotone unions over the fixpoint converge
+                        // the multi-hop chains and the recursion SCCs
+                        // (table-carrying cycles refuse via
+                        // refuse_table_cycles regardless).
+                        if let Some(outer_fn) = self.fn_walk.last().map(|(f, _)| *f)
+                            && let Some(roots) = self
+                                .fn_passthrough_sites
+                                .get(&expr.id())
+                                .and_then(|m| m.get(&i))
+                                .cloned()
+                            && !roots.is_empty()
+                        {
+                            let own_disp = displaced_keys.cloned().unwrap_or_default();
+                            let own_may = may_displace_params
+                                .as_ref()
+                                .and_then(|m| params.get(i).and_then(|p| m.get(p)))
+                                .cloned()
+                                .unwrap_or_default();
+                            let tr_disp = transitive_displace_params
+                                .as_ref()
+                                .and_then(|m| params.get(i).and_then(|p| m.get(p)))
+                                .cloned()
+                                .unwrap_or_default();
+                            let tr_may = transitive_may_displace_params
+                                .as_ref()
+                                .and_then(|m| params.get(i).and_then(|p| m.get(p)))
+                                .cloned()
+                                .unwrap_or_default();
+                            if !(own_disp.is_empty()
+                                && own_may.is_empty()
+                                && tr_disp.is_empty()
+                                && tr_may.is_empty())
+                            {
+                                let demote = self.walk.arm_depth != 0;
+                                let mut disp_into: BTreeSet<Option<i64>> = BTreeSet::new();
+                                let mut may_into: BTreeSet<Option<i64>> = own_may;
+                                if demote {
+                                    may_into.extend(own_disp.iter().copied());
+                                    may_into.extend(tr_disp.iter().copied());
+                                } else {
+                                    disp_into.extend(own_disp.iter().copied());
+                                    disp_into.extend(tr_disp.iter().copied());
+                                }
+                                may_into.extend(tr_may.iter().copied());
+                                for param in roots {
+                                    if !disp_into.is_empty() {
+                                        let set = self
+                                            .fn_transitive_displace_params
+                                            .entry(outer_fn)
+                                            .or_default()
+                                            .entry(param.clone())
+                                            .or_default();
+                                        let before = set.len();
+                                        set.extend(disp_into.iter().copied());
+                                        if set.len() != before {
+                                            self.walk.changed = true;
+                                        }
+                                    }
+                                    if !may_into.is_empty() {
+                                        let set = self
+                                            .fn_transitive_may_displace_params
+                                            .entry(outer_fn)
+                                            .or_default()
+                                            .entry(param)
+                                            .or_default();
+                                        let before = set.len();
+                                        set.extend(may_into.iter().copied());
+                                        if set.len() != before {
+                                            self.walk.changed = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if ret_params.as_ref().is_some_and(|r| r.contains(&i))
                             && let Ok((_, bind)) = self.resolve(n)

@@ -2268,8 +2268,6 @@ local COMPILE_DIFF_ALLOWED = {
     -- rows through a table parameter whose argument is not a locally
     -- constructed table — the displaced rows are the caller's.
     alias_base_param_caller_borrower = "stores into its parameter",
-    callee_swap_idiom_other_slot = "stores into its parameter",
-    dyn_key_displacement_no_borrower = "stores into its parameter",
     f1_arm_gated_repro = "stores into its parameter",
     f1_dangling_store_repro = "stores into its parameter",
     f1_id_arg_repro = "stores into its parameter",
@@ -2278,13 +2276,11 @@ local COMPILE_DIFF_ALLOWED = {
     fn_read_panic = "stores into its parameter",
     freed_header_has_read = "stores into its parameter",
     freed_header_len_read = "stores into its parameter",
-    lane_param_row_fill = "stores into its parameter",
     param_displace_cond_double_store = "stores into its parameter",
     param_displace_cond_dyn_key = "stores into its parameter",
     param_displace_cond_panic = "stores into its parameter",
     param_displace_cond_skip = "stores into its parameter",
     param_displace_double_store = "stores into its parameter",
-    param_displace_other_slot = "stores into its parameter",
     param_displace_panic = "stores into its parameter",
     -- F7 · W2 (FrameBorrowProbe): a fresh row stored into a
     -- caller-owned capture or its alias displaces the occupant the

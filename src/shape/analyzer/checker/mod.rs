@@ -111,6 +111,32 @@ pub(super) struct WalkSnap {
     capture_severed: BTreeSet<String>,
 }
 
+/// Card F7 Stage 1: one parameter position's displacement fate — the
+/// keys the fn's body (or its transitive compiled callees through
+/// pass-through arguments) stores rows through. `None` = a dynamic
+/// key, which overlaps every live borrower of the table
+/// (`ghost_borrows_cell`'s None-key predicate answers the same law on
+/// the claim side). Position-keyed, never name-keyed (the W1 lesson:
+/// two targets' parameters may share a spelling while meaning
+/// different positions). Checker-internal — minted from the walk's
+/// displacement records inside the once-guard body check, consumed by
+/// the call-site wall only; never serialized, never dumped (N1–N4).
+#[derive(Default, Clone)]
+pub(super) struct ParamFate {
+    pub table_param: bool,
+    pub displace_keys: BTreeSet<Option<i64>>,
+    pub may_displace_keys: BTreeSet<Option<i64>>,
+    pub loop_nested: bool,
+}
+
+/// Card F7 Stage 1: one compiled fn's interprocedural param-store
+/// summary — the W1 wall's per-fn fact, replacing the name-keyed
+/// `stored_params` set.
+#[derive(Default, Clone)]
+pub(super) struct FnSummary {
+    pub params: Vec<ParamFate>,
+}
+
 pub(super) struct CheckCtx {
     pub index_base: i64,
     pub div_mode: DivMode,
@@ -137,6 +163,23 @@ pub(super) struct CheckCtx {
     /// marking collector's static map) — the capture walls' "this env
     /// will mint inside a compiled frame" detector.
     pub fn_parents: BTreeMap<NodeId, NodeId>,
+    /// Card F7 Stage 1: the walk's displacement facts and the Stage-1
+    /// transitive enrichment, cloned fixpoint-final (the interleave
+    /// replays the last pass's values exactly). The `FnSummary` mint
+    /// and the narrowed W1 wall's per-site claims read them.
+    /// Checker-internal — never serialized, never dumped (N1–N4).
+    pub fn_displace_params: super::CallSiteDisplace,
+    pub fn_may_displace_params: super::CallSiteDisplace,
+    pub fn_transitive_displace_params: super::CallSiteDisplace,
+    pub fn_transitive_may_displace_params: super::CallSiteDisplace,
+    pub fn_loop_store_params: BTreeSet<(NodeId, String)>,
+    pub call_site_borrows: super::CallSiteBorrows,
+    pub transitive_call_site_borrows: super::CallSiteBorrows,
+    /// Card F7 Stage 1: the site borrower census (the unresolved-callee
+    /// sites' arg bindings' claimed keys + the dynamic-borrower
+    /// wildcard) — both W1 walls' claim source where the per-callee
+    /// claims cannot key the site. Dump-excluded.
+    pub call_site_borrow_census: super::CallSiteBorrowCensus,
 }
 
 pub(super) struct CheckFacts {
@@ -270,10 +313,10 @@ pub(super) struct Checker {
     /// per-SCC intra-cycle types the finish-time table-cycle check
     /// resolves.
     body_checked: BTreeSet<NodeId>,
-    /// Card F6a hardening (compile-diff S3): per compiled fn, the
-    /// table-typed parameters its body stores into — the call-site
-    /// wall (W1) reads it at every dispatch.
-    compiled_stored_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Card F7 Stage 1: per compiled fn, the position-keyed param-store
+    /// summary the call-site wall (W1) reads at every dispatch —
+    /// checker-internal, dump-excluded (N1–N4).
+    fn_summaries: BTreeMap<NodeId, FnSummary>,
     /// Card F6a hardening (compile-diff S3): the root-stream tracker —
     /// locals bound to a compiled-marked call's table return, and the
     /// (base, key) slots a same-frame local row-borrowed off one. The

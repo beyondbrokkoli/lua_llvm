@@ -496,6 +496,68 @@ impl Analyzer {
         (borrowers, hits)
     }
 
+    /// Card F7 Stage 1: the site borrower census — the claimed keys of
+    /// a call argument's record, independent of any callee. The scan is
+    /// `cell_borrowers`' (the same scopes, the same ghost test), but
+    /// per matching borrower ghost it takes the ghost's OWN mint key as
+    /// the claimed key, and a ghost with no integer key (a dynamic-key
+    /// read, or a string-keyed face — the `(None, _)` arm of
+    /// `ghost_borrows_cell`'s predicate matches it) claims EVERY key:
+    /// the wildcard face. The divergent dispatch's joined W1 wall
+    /// consumes it — a dispatch's callee binding has no single fn home
+    /// (`resolve_fn` answers None), so the per-callee claim machinery
+    /// cannot key the site and the joined wall intersects this census
+    /// with the targets' joined fates instead.
+    pub(super) fn borrow_census_of(
+        &self,
+        obj_sites: &BTreeSet<usize>,
+        skip: Option<&str>,
+    ) -> (BTreeSet<Option<i64>>, bool) {
+        let targets: Vec<usize> = obj_sites
+            .iter()
+            .copied()
+            .filter_map(|s| self.proj_node(s))
+            .collect();
+        let obj_ghosts: Vec<usize> = obj_sites.iter().copied().filter(is_ghost).collect();
+        if targets.is_empty() && obj_ghosts.is_empty() {
+            return (BTreeSet::new(), false);
+        }
+        let held: BTreeSet<usize> = self
+            .walk
+            .scopes
+            .iter()
+            .flatten()
+            .filter(|(_, ts)| {
+                !ts.shape.aliases.contains(&NULL_ROOT) && !ts.shape.aliases.contains(&MOVED_ROOT)
+            })
+            .flat_map(|(_, ts)| ts.shape.aliases.iter().copied())
+            .filter(is_ghost)
+            .collect();
+        let mut keys: BTreeSet<Option<i64>> = BTreeSet::new();
+        let mut any = false;
+        for scope in &self.walk.scopes {
+            for (n, ts) in scope {
+                if skip.is_some_and(|b| b == n) || value_kind(&ts.shape.ty) {
+                    continue;
+                }
+                for &g in ts.shape.aliases.iter().filter(|s| is_ghost(s)) {
+                    if !self.ghost_borrows_cell(g, &targets, &obj_ghosts, &held, None) {
+                        continue;
+                    }
+                    match self.lattice.ghost_mints.get(&g).map(|m| &m.key) {
+                        Some(Some(GhostKey::Int(i))) => {
+                            keys.insert(Some(*i));
+                        }
+                        _ => {
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        (keys, any)
+    }
+
     pub(super) fn plan_displacement_keep(
         &mut self,
         rec: Gate,
