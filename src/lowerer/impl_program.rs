@@ -88,7 +88,17 @@ impl<'a> IrLowerer<'a> {
         // The marks set is empty until the Stage-2 gate opens, so the
         // loop, the partition, and the program's `fns` field are all
         // inert on every compile that marks no fns.
-        let marks: Vec<NodeId> = self.shape.compiled_fns.iter().copied().collect();
+        // Card F6b Stage 2a: the DIVERGENT dispatch's targets join the
+        // mark set — `divergent_targets` holds exactly the fns some
+        // `expand_divergent_call` dispatched, so every one was
+        // body-checked and signature-fixed (its `fn_defs.ret` written),
+        // and its `@alm_fn_N` define exists for the `fn-ptr` words. The
+        // sealed set is untouched (no sealed case carries a divergent
+        // dispatch). `call_fns` is NEVER the witness: it accumulates
+        // across inline instances.
+        let mut mark_set: BTreeSet<NodeId> = self.shape.compiled_fns.clone();
+        mark_set.extend(self.shape.divergent_targets.iter().copied());
+        let marks: Vec<NodeId> = mark_set.into_iter().collect();
         let mut bodies: Vec<CompiledBody> = Vec::new();
         // Audit fix 3: every compiled body lowers against FRESH
         // function-scoped state (scopes, envs, cells, deaths, drains) —
@@ -215,7 +225,12 @@ impl<'a> IrLowerer<'a> {
                 }
             };
             self.terminate(Terminator::Jump(exit));
-            args.push((self.current_block, fallthrough));
+            // The fallthrough is the body's NIL edge (the zero value):
+            // its type stays Unknown so the divergent return fold spells
+            // it a NULL fn word (the edge is unreachable when every
+            // path returned, and a nil closure's call is the
+            // reference's own error path).
+            args.push((self.current_block, fallthrough, Ty::Unknown(0)));
         }
         let phi_reg = self.next_reg();
         // Card F4 (audit 2, Bug 2): a returned loop carrier's env was
@@ -242,7 +257,7 @@ impl<'a> IrLowerer<'a> {
         if real_edges > 1 {
             let join_inputs: Vec<Reg<Ptr>> = args
                 .iter()
-                .filter_map(|(_, r)| match r {
+                .filter_map(|(_, r, _)| match r {
                     AnyReg::Ptr(p) => Some(*p),
                     _ => None,
                 })
@@ -250,7 +265,19 @@ impl<'a> IrLowerer<'a> {
             self.collapse_env_entries(Reg::new(phi_reg), &join_inputs);
         }
         self.current_block = exit;
-        self.emit(bridges::phi(kind, phi_reg, args));
+        // Card F6b Stage 2a: the divergent return fold — a body whose
+        // return edges carry DIFFERENT closure values mints the fat
+        // value's fn word per edge and joins it beside the result phi
+        // (the dispatch through the returned value selects the runtime
+        // target). Single-edge bodies and flat-cell returns mint
+        // nothing.
+        let fat_args: Vec<(BlockId, AnyReg, Ty)> = args.clone();
+        let phi_args: Vec<(BlockId, AnyReg)> =
+            args.iter().map(|(block, reg, _)| (*block, *reg)).collect();
+        self.emit(bridges::phi(kind, phi_reg, phi_args));
+        if !boundary && real_edges > 1 && matches!(ret_ty, Some(Ty::ClosureSet(_))) {
+            self.mint_fat_join(phi_reg, &fat_args, None);
+        }
         if boundary {
             self.terminate(Terminator::Return(Reg::new(phi_reg)));
             return Ok(None);

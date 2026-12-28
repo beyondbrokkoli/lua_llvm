@@ -12,6 +12,16 @@ pub enum Ty {
     Async,
     Any,
     Closure(NodeId),
+    /// Card F6b Stage 2a (the W6 lift): the DIVERGENT closure join —
+    /// two or more fn literals meeting at one value (an `if`/`else`
+    /// pair of assignments, a loop-carried rebind). The vec is in
+    /// MERGE ORDER (the order the targets joined — source order), not
+    /// NodeId order (N1–N4): every verdict over it (signature
+    /// enforcement, fact unions, dispatch) is order-independent, and
+    /// dumps render the targets' source lines. The single-target
+    /// `Closure(NodeId)` fast path is untouched — static mono calls
+    /// never see this variant.
+    ClosureSet(Vec<NodeId>),
     Unknown(usize),
     Conflict,
 }
@@ -47,6 +57,30 @@ pub fn join_ty(a: &Ty, b: &Ty) -> Ty {
     match (a, b) {
         (Pending, x) | (x, Pending) => x.clone(),
         (Conflict, _) | (_, Conflict) => Conflict,
+        (Ty::Closure(x), Ty::Closure(y)) if x != y => Ty::ClosureSet(vec![*x, *y]),
+        (Ty::ClosureSet(xs), Ty::Closure(y)) => {
+            let mut out = xs.clone();
+            if !xs.contains(y) {
+                out.push(*y);
+            }
+            Ty::ClosureSet(out)
+        }
+        (Ty::Closure(y), Ty::ClosureSet(xs)) => {
+            let mut out = xs.clone();
+            if !xs.contains(y) {
+                out.insert(0, *y);
+            }
+            Ty::ClosureSet(out)
+        }
+        (Ty::ClosureSet(xs), Ty::ClosureSet(ys)) => {
+            let mut out = xs.clone();
+            for y in ys {
+                if !xs.contains(y) {
+                    out.push(*y);
+                }
+            }
+            Ty::ClosureSet(out)
+        }
         (x, y) if x != y && value_kind(x) && value_kind(y) => Any,
         (Tbl(inner_a), Tbl(inner_b)) => {
             let merged = join_ty(inner_a, inner_b);

@@ -24,7 +24,18 @@ impl Checker {
         // the zero-instance path carries its own recursion contract
         // (the once-guard body check), and every inline path keeps the
         // W5 wall verbatim.
-        let is_compiled_call = self.ctx.compiled_calls.contains(&expr.id());
+        // Card F6b Stage 2b (the R3 lift): a call-through-closure site
+        // whose value resolves to a union-marked CAPTURE-FREE fn
+        // dispatches compiled too — the R3 returned closures ride the
+        // mono dispatch (the once-guard body check, the fixed
+        // signature, the fn-word value) instead of re-expanding the
+        // body at the call site. The site's mark rides the facts so
+        // the lowerer's route agrees.
+        let is_compiled_call = self.ctx.compiled_calls.contains(&expr.id())
+            || (call_through
+                && (self.ctx.compiled_fns.contains(&fn_ptr)
+                    || self.divergent_targets.contains(&fn_ptr))
+                && self.env_faces.get(&fn_ptr).is_none_or(|f| f.is_empty()));
         if self.inline_stack.contains(&fn_ptr) && !is_compiled_call {
             return Err(Diagnostic::ty(format!(
                 "'{name}' is recursive — inline closures expand at \
@@ -32,6 +43,7 @@ impl Checker {
             )));
         }
         if is_compiled_call {
+            self.ctx.compiled_calls.insert(expr.id());
             return self.expand_compiled_call(lat, expr, name, fn_ptr, args);
         }
         // Card F4 (W4): the call-through-capture resolution's escape —
@@ -274,8 +286,8 @@ pub(super) fn enforce_monomorphic(
     arg_tys: &[Ty],
 ) -> Result<(), Diagnostic> {
     for (i, (f, a)) in fixed.iter().zip(arg_tys.iter()).enumerate() {
-        let both_closures =
-            matches!(lat.resolve(f), Ty::Closure(_)) && matches!(lat.resolve(a), Ty::Closure(_));
+        let both_closures = matches!(lat.resolve(f), Ty::Closure(_) | Ty::ClosureSet(_))
+            && matches!(lat.resolve(a), Ty::Closure(_) | Ty::ClosureSet(_));
         if both_closures || lat.unify(f, a).is_ok() {
             continue;
         }

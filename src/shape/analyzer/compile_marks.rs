@@ -26,6 +26,11 @@ pub(super) struct CompileMarks {
     pub compiled_fns: BTreeSet<NodeId>,
     pub compiled_calls: BTreeSet<NodeId>,
     pub compiled_scc: BTreeMap<NodeId, NodeId>,
+    /// Card F6b Stage 2b: each inner closure's parent fn literal — the
+    /// static "this env will mint inside a compiled frame" detector
+    /// the capture walls read. Keyed by AST node ids only (N1–N4);
+    /// never dumped.
+    pub fn_parents: BTreeMap<NodeId, NodeId>,
 }
 
 /// One fn literal: its node, params, and body (the AST registry the
@@ -39,6 +44,11 @@ struct FnCollector {
     depth: usize,
     /// Root-level call sites: `(site id, callee name)`.
     root_calls: Vec<(NodeId, String)>,
+    /// The enclosing literal stack and the child→parent map: an inner
+    /// closure's parent fn, so the capture walls can see "this fn's
+    /// env will mint inside a compiled frame" statically.
+    stack: Vec<NodeId>,
+    parents: BTreeMap<NodeId, NodeId>,
 }
 
 impl crate::visit::Visitor for FnCollector {
@@ -56,9 +66,14 @@ impl crate::visit::Visitor for FnCollector {
                 body: body.to_vec(),
             },
         );
+        if let Some(&parent) = self.stack.last() {
+            self.parents.insert(id, parent);
+        }
+        self.stack.push(id);
         self.depth += 1;
         let _ = crate::visit::walk_stmts(self, body);
         self.depth -= 1;
+        self.stack.pop();
         Ok(())
     }
 
@@ -82,10 +97,20 @@ impl crate::visit::Visitor for FnCollector {
 
 /// Per-fn call scan: one fn body's call sites with their resolved
 /// callee fn nodes. Nested fn literals are skipped — their calls
-/// belong to the nested fn's own scan.
+/// belong to the nested fn's own scan. Card F6b Stage 2b (the Ruling
+/// 4 lift): the body's OWN fn-literal bindings join the resolution as
+/// a local chain overlay — an inner closure's call site inside the
+/// body resolves to the inner fn, so the inner closures of a compiled
+/// fn mark compiled and ride the compiled route (the once-guard body
+/// check, the capture-channel walls, the fat dispatch) like every
+/// other compiled callee. The overlay fills as the walk proceeds (a
+/// call before its binding resolves past it, the chain's own law).
 struct EdgeScanner<'a> {
     chain: &'a BTreeMap<String, Option<NodeId>>,
     root_fns: &'a BTreeMap<String, NodeId>,
+    /// The body's own fn-literal bindings, innermost-first resolution
+    /// against the creation chain.
+    locals: BTreeMap<String, NodeId>,
     /// `(site id, callee fn node)` for every name-resolved call.
     out: Vec<(NodeId, NodeId)>,
 }
@@ -102,12 +127,31 @@ impl<'a> crate::visit::Visitor for EdgeScanner<'a> {
         Ok(())
     }
 
+    fn visit_local_decl(
+        &mut self,
+        names: &[String],
+        exprs: &[Expr],
+        _loc: crate::ast::Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        for (name, expr) in names.iter().zip(exprs.iter()) {
+            if let Expr::Function { .. } = expr {
+                self.locals.insert(name.clone(), expr.id());
+            }
+        }
+        for e in exprs {
+            crate::visit::walk_expr(self, e)?;
+        }
+        Ok(())
+    }
+
     fn visit_call(&mut self, callee: &Expr, args: &[Expr], id: NodeId) -> Result<(), Self::Break> {
         if let Expr::Identifier { name, .. } = callee {
             let resolved = self
-                .chain
+                .locals
                 .get(name)
-                .and_then(|c| *c)
+                .copied()
+                .or_else(|| self.chain.get(name).and_then(|c| *c))
                 .or_else(|| self.root_fns.get(name).copied());
             if let Some(ptr) = resolved {
                 self.out.push((id, ptr));
@@ -216,6 +260,8 @@ pub(super) fn compute(a: &Analyzer, ctx: &AnalysisContext<'_>, plan: &CompilePla
         fns: BTreeMap::new(),
         depth: 0,
         root_calls: Vec::new(),
+        stack: Vec::new(),
+        parents: BTreeMap::new(),
     };
     let _ = crate::visit::walk_stmts(&mut collector, ctx.ast);
 
@@ -241,6 +287,7 @@ pub(super) fn compute(a: &Analyzer, ctx: &AnalysisContext<'_>, plan: &CompilePla
         let mut scanner = EdgeScanner {
             chain: &chain,
             root_fns: &root_fns,
+            locals: BTreeMap::new(),
             out: Vec::new(),
         };
         let _ = crate::visit::walk_stmts(&mut scanner, &entry.body);
@@ -275,6 +322,7 @@ pub(super) fn compute(a: &Analyzer, ctx: &AnalysisContext<'_>, plan: &CompilePla
             .compiled_scc
             .insert(*m, scc.get(m).copied().unwrap_or(*m));
     }
+    marks.fn_parents = collector.parents.clone();
 
     match plan.mode {
         CompileMode::Inline => {}

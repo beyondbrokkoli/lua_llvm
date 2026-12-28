@@ -44,7 +44,7 @@ pub(in crate::shape::analyzer) fn type_name(ty: &Ty) -> String {
         Ty::FfiLib => "FfiLib".to_string(),
         Ty::Async => "Async".to_string(),
         Ty::Any => "Any".to_string(),
-        Ty::Closure(_) => "Closure".to_string(),
+        Ty::Closure(_) | Ty::ClosureSet(_) => "Closure".to_string(),
         Ty::Pending => "Pending".to_string(),
         Ty::Conflict => "Conflict".to_string(),
     }

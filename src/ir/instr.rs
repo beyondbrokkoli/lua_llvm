@@ -248,6 +248,34 @@ pub enum Instr {
         args: Vec<AnyReg>,
     },
 
+    /// Card F6b Stage 1: materialize one compiled fn's code pointer —
+    /// the fat closure's fn word. `symbol` is the callee's
+    /// `alm_fn_<id>`; the backend spells this module's own internal
+    /// define's address as an opaque pointer. Dormant under the
+    /// Stage-1 guards: no lowerer path emits it yet.
+    FnPtr {
+        target: Reg<Ptr>,
+        symbol: String,
+    },
+
+    /// Card F6b Stage 1: the fat-closure indirect dispatch — `fnp` is
+    /// the callee's code pointer (the fat value's fn word, invoked
+    /// directly: under opaque pointers the register stands alone in
+    /// the callee position, no `ptr` token), `env` the callee's
+    /// parameter 0 (the fat value's env word — possibly the null
+    /// register for a capture-free callee, which ignores it), `args`
+    /// the monomorphic typed parameters. `target` is `None` only for
+    /// a value-discarding dispatch; the checker guarantees every
+    /// compiled callee returns a value, so `None` is the Stage-2
+    /// statement-position spelling. Dormant under the Stage-1 guards:
+    /// no lowerer path emits it yet.
+    CallIndirect {
+        target: Option<AnyReg>,
+        fnp: Reg<Ptr>,
+        env: Reg<Ptr>,
+        args: Vec<AnyReg>,
+    },
+
     Print {
         operands: Vec<(RegId, Ty)>,
         float_mode: u8,

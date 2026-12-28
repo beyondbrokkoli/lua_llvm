@@ -811,6 +811,51 @@ fn emit_instr(
             }
             code.push_str(")\n");
         }
+        Instr::FnPtr { target, symbol } => {
+            // Card F6b Stage 1: the fat closure's fn word — the code
+            // pointer of this module's own internal define,
+            // materialized through the opaque-pointer convention (a
+            // same-type bitcast over the global's address), never a
+            // bare `%v = ptr @sym` assignment. No runtime declare
+            // rides this: the callee is defined in this module.
+            code.push_str(&format!(
+                "  %v{} = bitcast ptr @{sym} to ptr\n",
+                target.id,
+                sym = symbol
+            ));
+        }
+        Instr::CallIndirect {
+            target,
+            fnp,
+            env,
+            args,
+        } => {
+            // Card F6b Stage 1: the fat-closure indirect dispatch —
+            // the callee pointer is the fat value's fn word (the
+            // register stands alone in the callee position under
+            // opaque pointers, no `ptr` token), env is the callee's
+            // parameter 0, the typed params follow. No runtime
+            // declare rides this: the callee is defined in this
+            // module.
+            match target {
+                Some(t) => code.push_str(&format!(
+                    "  %v{t} = call {ret} %v{f}(ptr %v{e}",
+                    t = t.id(),
+                    ret = reg_kind_llvm(t.kind()),
+                    f = fnp.id,
+                    e = env.id
+                )),
+                None => code.push_str(&format!(
+                    "  call void %v{f}(ptr %v{e}",
+                    f = fnp.id,
+                    e = env.id
+                )),
+            }
+            for a in args {
+                code.push_str(&format!(", {} %v{}", reg_kind_llvm(a.kind()), a.id()));
+            }
+            code.push_str(")\n");
+        }
         Instr::Print {
             operands,
             float_mode,
@@ -847,7 +892,7 @@ fn emit_instr(
                             "the module surfaces cannot be printed",
                         )]);
                     }
-                    Ty::Closure(_) => {
+                    Ty::Closure(_) | Ty::ClosureSet(_) => {
                         return Err(vec![Diagnostic::ty("closures cannot be printed")]);
                     }
                     Ty::Unknown(_) => code.push_str("  call void @alm_print_int(i64 0)\n"),
@@ -1060,4 +1105,125 @@ pub fn spell_double(val: f64) -> String {
         s.insert_str(at, ".0");
     }
     s
+}
+
+/// Card F6b Stage 1: the two fat-closure instructions' exact text —
+/// the rendered IR dump and the emitted LLVM IR. Dormant instructions:
+/// no lowerer path emits them under the Stage-1 guards, so these pins
+/// are the only live producers and the Stage-2 emitters' oracle.
+#[cfg(test)]
+mod f6b_fat_closure_pins {
+    use super::*;
+    use crate::ir::bridges as ir_bridges;
+    use crate::ir::{AnyReg, BasicBlock, Ptr, Reg};
+    use std::path::PathBuf;
+
+    fn seam_plan_empty() -> SeamPlan {
+        plan_seams(&IrProgram {
+            blocks: Vec::new(),
+            fns: Vec::new(),
+            boundary_elem: None,
+            entry: EntryKind::Lib,
+            source_file: PathBuf::new(),
+        })
+    }
+
+    fn emit_one(instr: &Instr) -> String {
+        let mut code = String::new();
+        let mut allocas = String::new();
+        let mut ks = 0usize;
+        let mut needs_hdr_md = false;
+        let mut decls = Used::default();
+        let labels = |b: crate::ir::BlockId| format!("b{b}");
+        emit_instr(
+            instr,
+            0,
+            0,
+            &mut code,
+            &mut allocas,
+            &mut ks,
+            &seam_plan_empty(),
+            &HashMap::new(),
+            0,
+            &labels,
+            &mut needs_hdr_md,
+            &mut decls,
+        )
+        .expect("the Stage-1 fat-closure instructions emit cleanly");
+        code
+    }
+
+    #[test]
+    fn fn_ptr_spells_the_internal_define_as_an_opaque_pointer() {
+        let instr = ir_bridges::fn_ptr(Reg::<Ptr>::new(7), "alm_fn_7".to_string());
+        assert_eq!(
+            emit_one(instr.view()),
+            "  %v7 = bitcast ptr @alm_fn_7 to ptr\n"
+        );
+    }
+
+    #[test]
+    fn call_indirect_non_void_null_env_typed_args() {
+        // The env word is the register a `load_null` mints (the
+        // capture-free fast path); the typed args follow it — a table
+        // row and an int, each spelled in its own register kind.
+        let mut code = emit_one(&ir_bridges::load_null(Reg::<Ptr>::new(6)).view());
+        let call = ir_bridges::call_indirect(
+            Some(AnyReg::Int(Reg::new(9))),
+            Reg::<Ptr>::new(5),
+            Reg::<Ptr>::new(6),
+            vec![AnyReg::Ptr(Reg::new(8)), AnyReg::Int(Reg::new(10))],
+        );
+        code.push_str(&emit_one(call.view()));
+        assert_eq!(
+            code,
+            "  %v6 = inttoptr i64 0 to ptr\n  %v9 = call i64 %v5(ptr %v6, ptr %v8, i64 %v10)\n"
+        );
+    }
+
+    #[test]
+    fn call_indirect_void_discards_the_result() {
+        let call =
+            ir_bridges::call_indirect(None, Reg::<Ptr>::new(5), Reg::<Ptr>::new(6), Vec::new());
+        assert_eq!(emit_one(call.view()), "  call void %v5(ptr %v6)\n");
+    }
+
+    #[test]
+    fn the_rendered_ir_dump_spells_both_instructions() {
+        let mut block = BasicBlock::new(0);
+        block.instrs.push(ir_bridges::fn_ptr(
+            Reg::<Ptr>::new(1),
+            "alm_fn_3".to_string(),
+        ));
+        block.instrs.push(ir_bridges::load_null(Reg::<Ptr>::new(2)));
+        block.instrs.push(ir_bridges::call_indirect(
+            Some(AnyReg::Ptr(Reg::new(4))),
+            Reg::<Ptr>::new(1),
+            Reg::<Ptr>::new(2),
+            vec![AnyReg::Int(Reg::new(5))],
+        ));
+        block.instrs.push(ir_bridges::call_indirect(
+            None,
+            Reg::<Ptr>::new(1),
+            Reg::<Ptr>::new(2),
+            Vec::new(),
+        ));
+        let program = IrProgram {
+            blocks: vec![block],
+            fns: Vec::new(),
+            boundary_elem: None,
+            entry: EntryKind::Lib,
+            source_file: PathBuf::new(),
+        };
+        assert_eq!(
+            program.render(),
+            "program: entry lib\n\
+             block b0\n\
+             \x20 %v1 = fn-ptr @alm_fn_3\n\
+             \x20 %v2 = load-null\n\
+             \x20 %v4 = call-indirect %v1 env %v2 (%v5)\n\
+             \x20 call-indirect void %v1 env %v2\n\
+             \x20 ret null\n"
+        );
+    }
 }

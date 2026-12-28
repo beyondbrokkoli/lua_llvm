@@ -186,7 +186,7 @@ impl Checker {
     }
 
     pub(super) fn reject_face_extraction(expr: &Expr, ty: &Ty) -> Result<(), Diagnostic> {
-        if matches!(expr, Expr::Field { .. }) && matches!(ty, Ty::Closure(_)) {
+        if matches!(expr, Expr::Field { .. }) && matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
             return Err(Diagnostic::ty(
                 "the face rides the field — a closure field cannot be \
                  extracted into a name; call it through the record",

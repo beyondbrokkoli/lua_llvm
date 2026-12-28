@@ -87,8 +87,18 @@ impl<'a> IrLowerer<'a> {
                 // zero-instance route never mints kids for a compiled
                 // callee and the `kids.is_none()` lanes below would
                 // misfile the call into the ffi/builtin faces.
-                if self.shape.compiled_calls.contains(&call_ptr) {
-                    return self.lower_compiled_call(call_ptr, args, reg);
+                // Card F6b Stage 2a: a compiled dispatch routes first —
+                // and so does a GENUINE divergent dispatch: the site the
+                // checker WITNESSED (expand_divergent_call ran — the
+                // value's type was the set at the call). `call_fns` is
+                // never the witness: it accumulates across inline
+                // instances (one AST node, many instances), so a
+                // per-instance MONO site can carry a multi-entry set and
+                // must keep the instance route below.
+                if self.shape.compiled_calls.contains(&call_ptr)
+                    || self.shape.divergent_calls.contains_key(&call_ptr)
+                {
+                    return self.lower_compiled_call(call_ptr, callee.as_ref(), args, reg);
                 }
                 let owner = self
                     .instance_chain
@@ -117,7 +127,9 @@ impl<'a> IrLowerer<'a> {
                     .expect("a minted instance names its callee (7b)");
                 let call_env: Option<Reg<Ptr>> = match callee.as_ref() {
                     Expr::Identifier { name: n, .. } => match self.read_var(n) {
-                        Ok(local) if matches!(local.ty, Ty::Closure(_)) => Some(ptr_of(local.reg)?),
+                        Ok(local) if matches!(local.ty, Ty::Closure(_) | Ty::ClosureSet(_)) => {
+                            Some(ptr_of(local.reg)?)
+                        }
                         _ => None,
                     },
                     Expr::Field { obj, name, .. }
@@ -424,7 +436,7 @@ impl<'a> IrLowerer<'a> {
                     // (`return { Poll = Poll }`) — so its env's drain
                     // lifts to the program exit, whatever scope minted
                     // it.
-                    if matches!(ty, Ty::Closure(_))
+                    if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_))
                         && let AnyReg::Ptr(val_reg) = r
                     {
                         self.lift_env_drain_scope(val_reg, 0);
@@ -693,11 +705,61 @@ impl<'a> IrLowerer<'a> {
                     .copied()
                     .unwrap_or(InstanceId::ROOT);
                 if let Some(&ptr) = self.shape.instances[&owner].creation_envs.get(&expr.id()) {
+                    // Card F6b Stage 2b (the R3 return ABI): a compiled
+                    // body's `return <capture-free fn>` carries the FN
+                    // WORD — the env box the creation route would mint
+                    // lives in the callee's isolated frame and would
+                    // strand; the caller pairs the fn word with a null
+                    // env instead.
+                    if self.r3_return_word
+                        && self.shape.env_faces.get(&ptr).is_none_or(|f| f.is_empty())
+                    {
+                        let r = self.next_reg();
+                        self.emit(bridges::fn_ptr(
+                            Reg::new(r),
+                            format!("alm_fn_{}", ptr.raw()),
+                        ));
+                        return Ok(TypedReg {
+                            reg: AnyReg::Ptr(Reg::new(r)),
+                            ty: Ty::Closure(ptr),
+                        });
+                    }
                     let reg = self.mint_env(ptr)?;
                     return Ok(TypedReg {
                         reg: AnyReg::Ptr(reg),
                         ty: Ty::Closure(ptr),
                     });
+                }
+                // Card F6b Stage 2b round 2 (the R3 fn-word ABI): the
+                // return of a closure-VALUED local (a compiled fn's own
+                // parameter, `return a` in `Choose(c, a, b)`) carries
+                // the fn word the pair recorded — the local's register
+                // is the NULL env word, and the edge's value must be
+                // the word so the return fold's phi joins fn words.
+                if self.r3_return_word
+                    && let Ok(local) = self.peek_var(name)
+                    && matches!(local.ty, Ty::Closure(_) | Ty::ClosureSet(_))
+                    && let crate::ir::AnyReg::Ptr(env_reg) = local.reg
+                {
+                    if let Some(fnp) = self.fat_fn_of(env_reg) {
+                        return Ok(TypedReg {
+                            reg: AnyReg::Ptr(fnp),
+                            ty: local.ty,
+                        });
+                    }
+                    if let Ty::Closure(node) = &local.ty
+                        && self.shape.env_faces.get(node).is_none_or(|f| f.is_empty())
+                    {
+                        let r = self.next_reg();
+                        self.emit(bridges::fn_ptr(
+                            Reg::new(r),
+                            format!("alm_fn_{}", node.raw()),
+                        ));
+                        return Ok(TypedReg {
+                            reg: AnyReg::Ptr(Reg::new(r)),
+                            ty: local.ty,
+                        });
+                    }
                 }
                 let local = self.read_var(name)?;
                 if target.is_some() && reg != local.reg.id() {

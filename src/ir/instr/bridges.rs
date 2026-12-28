@@ -458,3 +458,31 @@ pub fn call_direct(
         args,
     })
 }
+
+/// Card F6b Stage 1: the fat closure's fn word — the code pointer of
+/// one compiled fn (`alm_fn_<id>`), the companion of the env word the
+/// value already carries. Dormant under the Stage-1 guards: no
+/// lowerer path mints it yet.
+pub fn fn_ptr(target: Reg<Ptr>, symbol: String) -> Instruction {
+    Instruction(Instr::FnPtr { target, symbol })
+}
+
+/// Card F6b Stage 1: the fat-closure indirect dispatch — `fnp` carries
+/// the callee's code pointer (the fat value's fn word), `env` the
+/// callee's parameter 0 (the fat value's env word, possibly null),
+/// `args` the monomorphic typed parameters. A `None` target is the
+/// value-discarding dispatch. Dormant under the Stage-1 guards: no
+/// lowerer path emits it yet.
+pub fn call_indirect(
+    target: Option<AnyReg>,
+    fnp: Reg<Ptr>,
+    env: Reg<Ptr>,
+    args: Vec<AnyReg>,
+) -> Instruction {
+    Instruction(Instr::CallIndirect {
+        target,
+        fnp,
+        env,
+        args,
+    })
+}

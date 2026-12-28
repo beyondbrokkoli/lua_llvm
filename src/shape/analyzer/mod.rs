@@ -524,6 +524,7 @@ struct Analyzer {
     compiled_fns: BTreeSet<NodeId>,
     compiled_calls: BTreeSet<NodeId>,
     compiled_scc: BTreeMap<NodeId, NodeId>,
+    fn_parents: BTreeMap<NodeId, NodeId>,
     fn_param_sites: BTreeSet<usize>,
     fn_rebind_borrowed_sites: BTreeMap<NodeId, BTreeSet<usize>>,
     param_cell_ghosts: BTreeMap<(NodeId, String), usize>,
@@ -736,6 +737,7 @@ pub fn analyze_with_own_plan(
         compiled_fns: BTreeSet::new(),
         compiled_calls: BTreeSet::new(),
         compiled_scc: BTreeMap::new(),
+        fn_parents: BTreeMap::new(),
         fn_param_sites: BTreeSet::new(),
         fn_rebind_borrowed_sites: BTreeMap::new(),
         param_cell_ghosts: BTreeMap::new(),
@@ -802,6 +804,7 @@ pub fn analyze_with_own_plan(
     a.compiled_fns = marks.compiled_fns.clone();
     a.compiled_calls = marks.compiled_calls.clone();
     a.compiled_scc = marks.compiled_scc.clone();
+    a.fn_parents = marks.fn_parents.clone();
 
     // Card F6a (Ruling 5 scope): a COMPILED fn whose return passes a
     // parameter through with a TABLE-typed return refuses — the
@@ -891,6 +894,7 @@ pub fn analyze_with_own_plan(
         compiled_calls: marks.compiled_calls.clone(),
         compiled_scc: marks.compiled_scc.clone(),
         compiled_fns: marks.compiled_fns.clone(),
+        fn_parents: marks.fn_parents.clone(),
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;
@@ -1189,7 +1193,7 @@ impl Analyzer {
         adopt_lines: BTreeMap<String, usize>,
         static_elems: Vec<crate::shape::Ty>,
         elems_diags: Vec<Diagnostic>,
-        chk: checker::CheckFacts,
+        mut chk: checker::CheckFacts,
         fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
         nil_reads: BTreeSet<NodeId>,
         trap_reads: BTreeSet<NodeId>,
@@ -1199,6 +1203,16 @@ impl Analyzer {
         box_exit_reads: BTreeSet<NodeId>,
         two_probe_eqs: BTreeSet<NodeId>,
     ) -> Recorded {
+        // Card F6b Stage 2b (the R3 lift): the checker's route upgrades
+        // (the call-through sites routed compiled) ride the checker's
+        // own set — the facts' compiled_calls is the MARKS' set plus
+        // every upgrade, so the lowerer's route agrees with the
+        // checker's.
+        let compiled_calls = {
+            let mut set = std::mem::take(&mut chk.compiled_calls);
+            set.extend(self.compiled_calls.iter().copied());
+            set
+        };
         Recorded {
             ledger: self.ledger,
             lattice: self.lattice,
@@ -1217,7 +1231,7 @@ impl Analyzer {
             fn_store_params: self.fn_store_params,
             fn_ret_fresh: self.fn_ret_fresh,
             compiled_fns: self.compiled_fns,
-            compiled_calls: self.compiled_calls,
+            compiled_calls,
             compiled_scc: self.compiled_scc,
             nil_reads,
             trap_reads,
@@ -1228,7 +1242,6 @@ impl Analyzer {
             two_probe_eqs,
         }
     }
-
     fn compute_static_elems(&mut self, n: usize) -> (Vec<crate::shape::Ty>, Vec<Diagnostic>) {
         let mut elems: Vec<crate::shape::Ty> = (0..n).map(crate::shape::Ty::Unknown).collect();
 
@@ -1426,6 +1439,10 @@ impl Recorded {
             fn_ret_fresh: self.fn_ret_fresh,
             closure_fields: self.chk.closure_fields,
             call_fns: self.chk.call_fns,
+            divergent_calls: self.chk.divergent_calls,
+            divergent_targets: self.chk.divergent_targets,
+            divergent_home_joins: self.chk.divergent_home_joins,
+            compiled_body_checked: self.chk.compiled_body_checked,
             ffi_verbs: self.chk.ffi_verbs,
             builtin_verbs: self.chk.builtin_verbs,
             ffi_mints: self.chk.ffi_mints,

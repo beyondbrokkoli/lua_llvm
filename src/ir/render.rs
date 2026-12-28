@@ -218,7 +218,7 @@ fn ty_name(ty: &Ty) -> String {
         Ty::FfiLib => "FfiLib".to_string(),
         Ty::Async => "Async".to_string(),
         Ty::Any => "Any".to_string(),
-        Ty::Closure(_) => "Closure".to_string(),
+        Ty::Closure(_) | Ty::ClosureSet(_) => "Closure".to_string(),
         Ty::Unknown(_) => "Unknown".to_string(),
     }
 }
@@ -748,6 +748,41 @@ fn write_instr(
                 symbol,
                 env.id
             );
+            if !args.is_empty() {
+                out.push_str(" (");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "%v{}", a.id());
+                }
+                out.push(')');
+            }
+            out.push('\n');
+        }
+        Instr::FnPtr { target, symbol } => {
+            let _ = writeln!(out, "  %v{} = fn-ptr @{}", target.id, symbol);
+        }
+        Instr::CallIndirect {
+            target,
+            fnp,
+            env,
+            args,
+        } => {
+            match target {
+                Some(t) => {
+                    let _ = write!(
+                        out,
+                        "  %v{} = call-indirect %v{} env %v{}",
+                        t.id(),
+                        fnp.id,
+                        env.id
+                    );
+                }
+                None => {
+                    let _ = write!(out, "  call-indirect void %v{} env %v{}", fnp.id, env.id);
+                }
+            }
             if !args.is_empty() {
                 out.push_str(" (");
                 for (i, a) in args.iter().enumerate() {

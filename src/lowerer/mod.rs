@@ -16,7 +16,7 @@ use crate::shape::own::{AllocId, ArmTag, PointKey};
 use crate::shape::own_facts::{CellClass, KeepShape, KeepVerdict, OwnFacts};
 use crate::shape::{
     ArmFreeEntry, BuiltinVerb, DoExitFree, FfiMint, FfiVerb, InstanceId, Keep, KeyLane,
-    LayoutVerdict, ReservePlan, ShapeFacts, TagSrc, Ty, pinned_scalar,
+    LayoutVerdict, ReservePlan, ShapeFacts, TagSrc, Ty, join_ty, pinned_scalar,
 };
 use crate::surface::Surface;
 use bridges::{
@@ -36,7 +36,9 @@ pub fn boundary_elem_of(elem: Ty) -> crate::abi::AlmElem {
         Ty::Any => crate::abi::AlmElem::Any,
         Ty::Int | Ty::Tbl(_) | Ty::Unknown(_) => crate::abi::AlmElem::Integer,
         Ty::Ffi | Ty::FfiLib | Ty::Async => crate::abi::AlmElem::Integer,
-        Ty::Closure(_) => unreachable!("a closure never rides the boundary elem"),
+        Ty::Closure(_) | Ty::ClosureSet(_) => {
+            unreachable!("a closure never rides the boundary elem")
+        }
         Ty::Pending | Ty::Conflict => unreachable!("flow state never rides the artifact path"),
     }
 }
@@ -44,6 +46,13 @@ pub fn boundary_elem_of(elem: Ty) -> crate::abi::AlmElem {
 fn join_phi_ty(a: &Ty, b: &Ty) -> Ty {
     if a == b {
         return a.clone();
+    }
+    // Card F6b Stage 2a (the W6 lift): divergent closure joins merge
+    // into the set — the fat pair's fn word joins on the same edges.
+    if matches!(a, Ty::Closure(_) | Ty::ClosureSet(_))
+        && matches!(b, Ty::Closure(_) | Ty::ClosureSet(_))
+    {
+        return join_ty(a, b);
     }
     let heap = |t: &Ty| matches!(t, Ty::Tbl(_));
     if heap(a) { a.clone() } else { b.clone() }
@@ -57,7 +66,11 @@ enum ReturnKind {
 struct ReturnCtx {
     kind: ReturnKind,
     exit: Option<BlockId>,
-    args: Vec<(BlockId, AnyReg)>,
+    /// Card F6b Stage 2a: each return edge carries its returned
+    /// value's type — the divergent return fold mints the fat value's
+    /// fn word per edge from it (the edge blocks are closed; the
+    /// append renders before their terminators).
+    args: Vec<(BlockId, AnyReg, Ty)>,
 }
 
 /// The update family's mode: the dbg bind re-stamp and the
@@ -348,6 +361,38 @@ pub struct IrLowerer<'a> {
     /// calls inside the body forward this register; \`None\` in the root
     /// stream.
     current_compiled_fn: Option<(NodeId, Reg<Ptr>)>,
+    /// Card F6b Stage 1: the fat-closure companion side table — the
+    /// env word's register id → the fn word's register id. A fat
+    /// closure is the unboxed parallel SSA pair the oversight ruled:
+    /// today's closure value register IS the env word, and the
+    /// companion fn word names the callee (`@alm_fn_<id>`, materialized
+    /// by `bridges::fn_ptr`). The pair BORROWS its env: the env word
+    /// keeps its `ScopedEnv`/drain ownership, the fn word is a plain
+    /// SSA value with no drop. DORMANT under the Stage-1 guards: the
+    /// Stage-2 mint at the closure's creation is the sole writer, so
+    /// every hook that reads the table (`carry_fat_fn`,
+    /// `fat_join_companion`) is a no-op and the emitted IR is
+    /// byte-identical. Keyed by SSA register only — no NodeId/PointId
+    /// ordering participates (N1–N4) — and no fact ever leaves this
+    /// table (nothing here is dumped).
+    fat_fns: BTreeMap<RegId, RegId>,
+    /// Card F6b Stage 2a polish (Fix B): the env-carrier phis whose
+    /// inputs include a NULL env edge (a capture-free rebind's env
+    /// word joined against a capturing home's env). A box held by
+    /// such a phi cannot die through the phi's runtime lane walk —
+    /// the path where the phi fed null would strand it — so the
+    /// root exit's env drain excepts the phi's held root-declared
+    /// boxes and their deaths ride the static unheld pass instead.
+    /// Keyed by SSA register only (N1–N4); never dumped.
+    maybe_null_env_phis: BTreeSet<RegId>,
+    /// Card F6b Stage 2b (the R3 return ABI): set while a compiled
+    /// body's `return <identifier>` lowers — a capture-free closure
+    /// value read through the creation-env route carries the FN WORD
+    /// (a `fn-ptr` bitcast, zero allocations) instead of minting an
+    /// env box that would escape the isolated frame and strand. The
+    /// flag is live only for the direct identifier value (a nested
+    /// call's own argument reads keep their own routes).
+    r3_return_word: bool,
 }
 
 struct EnvMemo {

@@ -1,6 +1,6 @@
 use super::super::BindingKey;
 use super::super::constraints::UnknownStore;
-use super::{Checker, Frame, WalkSnap, omni};
+use super::{BindingCoord, Checker, Frame, WalkSnap, omni};
 use crate::ast::NodeId;
 use crate::diag::Diagnostic;
 use crate::shape::ty::Ty;
@@ -51,6 +51,42 @@ impl Checker {
         self.frames.pop();
     }
 
+    /// Card F6b Stage 2a polish (Fix C): the binding coordinate a READ
+    /// or REBIND of `name` addresses — the innermost frame holding the
+    /// name, or the root sentinel when no frame holds it (root-stream
+    /// bindings ride `top`). Owned by the fn whose body is being
+    /// checked, so sibling and nested bodies' same-name bindings never
+    /// share an entry. Never calls `resolve_fn_binding` (the N-law).
+    pub(super) fn flow_coord_read(&self, name: &str) -> BindingCoord {
+        (
+            self.checking_compiled.or(self.inline_stack.last().copied()),
+            self.frames
+                .iter()
+                .rposition(|f| f.types.contains_key(name))
+                .unwrap_or(usize::MAX),
+            name.to_string(),
+        )
+    }
+
+    /// Card F6b Stage 2a polish (Fix C): the binding coordinate a
+    /// DECLARATION addresses — the frame the new binding lands in
+    /// (the innermost open frame), or the root sentinel. The read and
+    /// decl coordinates coincide for every binding a read can reach:
+    /// a fresh declaration lands in the innermost frame and stays the
+    /// innermost holder until a deeper frame shadows it (with its own
+    /// coordinate).
+    pub(super) fn flow_coord_decl(&self, name: &str) -> BindingCoord {
+        (
+            self.checking_compiled.or(self.inline_stack.last().copied()),
+            if self.frames.is_empty() {
+                usize::MAX
+            } else {
+                self.frames.len() - 1
+            },
+            name.to_string(),
+        )
+    }
+
     pub(super) fn declare_var(
         &mut self,
         lat: &UnknownStore,
@@ -58,6 +94,19 @@ impl Checker {
         ty: Ty,
         key: Option<BindingKey>,
     ) -> Result<(), Diagnostic> {
+        // Card F6b Stage 2a: a fresh declaration supersedes any
+        // divergent flow the name carried. Card F6b Stage 2a polish
+        // (Fix C): the clear rides the NEW binding's coordinate — a
+        // shadowing declaration never wipes an outer binding's entry,
+        // and a reused slot (a sibling body's same-name local) clears
+        // the stale entry it replaces. Card F6b Stage 2b (the audit
+        // hygiene): the name's FIRST FN HOME is superseded too — a
+        // redeclared slot's stale home cannot witness a later rebind.
+        // The decl-path stamp runs AFTER this clear (LocalDecl stamps
+        // post-declare), so the fresh literal's own home survives.
+        let coord = self.flow_coord_decl(&name);
+        self.divergent_flow_tys.remove(&coord);
+        self.original_homes.remove(&coord);
         if let Some(frame) = self.frames.last_mut() {
             if let Some(victim) = frame.keys.get(&name).cloned()
                 && key.is_some()
@@ -140,6 +189,15 @@ impl Checker {
         lat: &mut UnknownStore,
         name: &str,
     ) -> Result<Ty, Diagnostic> {
+        // Card F6b Stage 2a: the DIVERGENT FLOW override — the arm/loop
+        // rebind lift's join rides this map (it persists across the
+        // interleave's per-statement snapshots, which the frame/top
+        // writes do not). Card F6b Stage 2a polish (Fix C): the read
+        // rides the name's binding coordinate — a shadowed or
+        // sibling-fn `f` never answers for another binding.
+        if let Some(ty) = self.divergent_flow_tys.get(&self.flow_coord_read(name)) {
+            return Ok(ty.clone());
+        }
         if let Some(ty) = self.frames_resolve(name) {
             return Ok(lat.resolve(&ty));
         }
@@ -199,6 +257,11 @@ impl Checker {
     }
 
     pub(super) fn var_type_callable(&mut self, lat: &mut UnknownStore, name: &str) -> Option<Ty> {
+        // Card F6b Stage 2a: the DIVERGENT FLOW override (see var_type;
+        // Fix C keys it by the binding coordinate).
+        if let Some(ty) = self.divergent_flow_tys.get(&self.flow_coord_read(name)) {
+            return Some(ty.clone());
+        }
         if let Some(ty) = self.frames_resolve(name) {
             return Some(lat.resolve(&ty));
         }

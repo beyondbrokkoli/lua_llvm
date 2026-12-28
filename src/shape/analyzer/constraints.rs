@@ -131,9 +131,19 @@ impl UnknownStore {
 
             (Ty::Tbl(e1), Ty::Tbl(e2)) => self.unify(e1, e2),
 
-            (Ty::Closure(a), Ty::Closure(b)) if a != b => Err(Diagnostic::ty(
-                "divergent expansions cannot meet at one call",
-            )),
+            // Card F6b Stage 2a (the W6 lift): two DIFFERENT closure
+            // values meeting at one flow point no longer refuse — the
+            // divergent join's dispatch selects the runtime target.
+            // The caller that owns the flow type (the assignment's and
+            // the return's write-back) merges the JOIN into its stored
+            // type via `join_ty`; every other unify caller never sees
+            // a concrete closure pair (the lattice's Unknown nodes
+            // bind first). The single-target fast path is untouched:
+            // identical closures still take the `a == b` arm above.
+            (Ty::Closure(_), Ty::Closure(_)) => Ok(()),
+            (Ty::ClosureSet(_), Ty::Closure(_))
+            | (Ty::Closure(_), Ty::ClosureSet(_))
+            | (Ty::ClosureSet(_), Ty::ClosureSet(_)) => Ok(()),
 
             _ => Err(Diagnostic::ty(format!(
                 "type conflict — {} vs {}",

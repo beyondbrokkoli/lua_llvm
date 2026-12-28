@@ -58,6 +58,9 @@ impl<'a> IrLowerer<'a> {
             joined_boxes: BTreeMap::new(),
             cur_stmt: None,
             current_compiled_fn: None,
+            fat_fns: BTreeMap::new(),
+            maybe_null_env_phis: BTreeSet::new(),
+            r3_return_word: false,
         }
     }
 
@@ -243,6 +246,20 @@ impl<'a> IrLowerer<'a> {
         if fold.is_empty() {
             return;
         }
+        // Card F6b Stage 2a polish (Fix B): a fold whose inputs include
+        // an entry-less edge (a capture-free rebind's null env word
+        // joined against a capturing home's env) joins a MAYBE-NULL
+        // carrier — the phi's runtime value is null on that path, so
+        // the folded boxes' deaths cannot ride the phi's lane walk
+        // there. The root exit's env drain excepts such a phi's held
+        // root-declared boxes; their deaths ride the static unheld
+        // pass instead.
+        if inputs
+            .iter()
+            .any(|input| self.env_closure_regs(*input).is_empty())
+        {
+            self.maybe_null_env_phis.insert(joined.id);
+        }
         let mut removed: Vec<ScopedEnv> = Vec::new();
         let mut joined_entry: Option<ScopedEnv> = None;
         let mut kept: Vec<ScopedEnv> = Vec::new();
@@ -387,6 +404,18 @@ impl<'a> IrLowerer<'a> {
     /// literal element, a table store) — the drain itself stays a
     /// pure stamp comparison with no frame floor.
     pub(super) fn emit_scoped_env_frees(&mut self, drain_scope: usize, take: bool) {
+        self.emit_scoped_env_frees_root(drain_scope, take, false)
+    }
+
+    /// The scoped drain with the root-exit flag — the root's env
+    /// teardown excepts a maybe-null carrier phi's held root-declared
+    /// boxes (Fix B: their deaths ride the static unheld pass).
+    pub(super) fn emit_scoped_env_frees_root(
+        &mut self,
+        drain_scope: usize,
+        take: bool,
+        root: bool,
+    ) {
         let (dying, surviving): (Vec<ScopedEnv>, Vec<ScopedEnv>) = self
             .env_regs
             .iter()
@@ -395,7 +424,7 @@ impl<'a> IrLowerer<'a> {
         if dying.is_empty() {
             return;
         }
-        self.drain_envs(dying, &surviving, drain_scope, take);
+        self.drain_envs(dying, &surviving, drain_scope, take, root);
     }
 
     /// Card F4: the pre-overwrite reclaim — the displaced env of a
@@ -445,7 +474,7 @@ impl<'a> IrLowerer<'a> {
             }
         }
         let drain_scope = self.scopes.len().saturating_sub(1);
-        self.drain_envs(dying, &surviving, drain_scope, take);
+        self.drain_envs(dying, &surviving, drain_scope, take, false);
     }
 
     /// Card F4: the bare-decl loop carrier's per-trip sweep — the
@@ -637,6 +666,7 @@ impl<'a> IrLowerer<'a> {
         surviving: &[ScopedEnv],
         drain_scope: usize,
         take: bool,
+        root: bool,
     ) {
         struct DyingEnvPlan {
             env: ScopedEnv,
@@ -678,7 +708,15 @@ impl<'a> IrLowerer<'a> {
                 });
                 let owned_by_live_outer_scope = self.scope_cells[..drain_scope]
                     .iter()
-                    .any(|set| set.contains(&cell_id));
+                    .any(|set| set.contains(&cell_id))
+                    // Card F6b Stage 2a polish (Fix B): a maybe-null
+                    // carrier phi's held root-declared box dies through
+                    // the root's own unheld pass (static, every path) —
+                    // the phi's runtime lane walk would strand it on the
+                    // path where the phi fed null.
+                    || (root
+                        && self.scope_cells[drain_scope].contains(&cell_id)
+                        && self.maybe_null_env_phis.contains(&env.reg.id));
                 // Card F2+F3 (the pin-8 guard): a box whose deferred
                 // borrower-box plan is dedup-capable AND waits for an
                 // outer drain (the escape-face deferrals stamp the
@@ -1585,7 +1623,7 @@ impl<'a> IrLowerer<'a> {
         let Ok(carrier) = self.peek_var(&f.carrier) else {
             return false;
         };
-        if matches!(carrier.ty, Ty::Closure(_)) {
+        if matches!(carrier.ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
             // emit_frees panics on this face; the verdict is moot.
             return false;
         }
@@ -2171,7 +2209,7 @@ impl<'a> IrLowerer<'a> {
                 continue;
             }
             let carrier = self.peek_var(&f.carrier)?;
-            if matches!(carrier.ty, Ty::Closure(_)) {
+            if matches!(carrier.ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
                 panic!(
                     "a closure value's env has one owner (its mint) — '{}' \
                      carries a face; a face read never feeds a binding \
@@ -2360,7 +2398,7 @@ impl<'a> IrLowerer<'a> {
         // env still live at the root exit drains here (the scope
         // closes already retired their own), the root's unheld pass
         // following exactly as before.
-        self.emit_scoped_env_frees(0, true);
+        self.emit_scoped_env_frees_root(0, true, true);
         let unheld: Vec<Reg<Ptr>> = self
             .binding_cells
             .iter()
@@ -2494,7 +2532,14 @@ impl<'a> IrLowerer<'a> {
         let boxed =
             matches!(
                 ty,
-                Ty::Int | Ty::Flt | Ty::Bool | Ty::Str | Ty::Any | Ty::Closure(_) | Ty::Tbl(_)
+                Ty::Int
+                    | Ty::Flt
+                    | Ty::Bool
+                    | Ty::Str
+                    | Ty::Any
+                    | Ty::Closure(_)
+                    | Ty::ClosureSet(_)
+                    | Ty::Tbl(_)
             ) && self
                 .captured
                 .contains(&(self.current_fn_node(), decl_depth, name.clone()));

@@ -159,6 +159,9 @@ pub(super) fn fmt_ty(t: &Ty) -> String {
         Ty::Conflict => "conflict".to_string(),
         Ty::Tbl(e) => format!("tbl({})", fmt_ty(e)),
         Ty::Closure(p) => format!("fn#{}", p.raw()),
+        // Card F6b Stage 2a: the divergent join renders its ARITY only —
+        // no NodeId ordering rides the serialized census (N1–N4).
+        Ty::ClosureSet(nodes) => format!("fn#set{}", nodes.len()),
         Ty::Unknown(id) => format!("u#{id}"),
     }
 }

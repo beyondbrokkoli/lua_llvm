@@ -4,6 +4,7 @@ use super::{Checker, ReturnCtx, omni};
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::facts::InstanceId;
+use crate::shape::join_ty;
 use crate::shape::ty::Ty;
 
 impl Checker {
@@ -23,7 +24,9 @@ impl Checker {
                 let mut expr_types = Vec::with_capacity(exprs.len());
                 for (name, expr) in names.iter().zip(exprs.iter()) {
                     if let Expr::Function { .. } = expr {
-                        expr_types.push(self.bind_function(lat, name, expr, false));
+                        let ty = self.bind_function(lat, name, expr, false);
+                        self.refuse_shared_compiled_captures(expr.id())?;
+                        expr_types.push(ty);
                     } else {
                         self.declare_fn_binding(name, None);
                         let ty = self.check_expr(lat, expr)?;
@@ -34,9 +37,17 @@ impl Checker {
                 for name in &names[exprs.len()..] {
                     self.declare_fn_binding(name, None);
                 }
-                for (name, ty) in names.iter().zip(expr_types.iter()) {
+                for (i, (name, ty)) in names.iter().zip(expr_types.iter()).enumerate() {
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), ty.clone(), key)?;
+                    // Card F6b Stage 2b (the audit hygiene): the DECL
+                    // binding's fn home stamps AFTER the declaration's
+                    // own supersede-clear — the fresh literal is its
+                    // binding's first home, and a stale home from a
+                    // redeclared slot died with the clear above.
+                    if let Some(Expr::Function { .. }) = exprs.get(i) {
+                        self.stamp_original_home(name, exprs[i].id());
+                    }
                 }
                 for ((name, expr), ty) in names.iter().zip(exprs.iter()).zip(expr_types.iter()) {
                     self.track_mint_binding(name, expr);
@@ -84,7 +95,90 @@ impl Checker {
                     // arm/loop faces keep the silent drop above: the
                     // oversight ruling defers divergent fn joins to
                     // F5/F6.
+                    // Card F6b Stage 2a (the W6 lift): an ARM/LOOP
+                    // fn-literal rebind over a name whose value is a
+                    // closure — a VALUE (a `Closure`/`ClosureSet` flow)
+                    // or an FN HOME (the literal's Unknown value node;
+                    // the name's FIRST fn home names the fn the old
+                    // value resolves to) — takes the fat-closure env
+                    // route: the join dispatches indirectly and the
+                    // runtime phi selects the taken arm's fn. This is
+                    // what keeps the live-branch rebind honest
+                    // (`f = fn2` answers 2) AND the dead-arm semantics
+                    // exact (the dispatch selects fn1 — the sealed
+                    // `fn_lexical_*` pins stay 1/0). The straight-line
+                    // rebind (cond_depth == 0) keeps its own route
+                    // byte-for-byte, and a name with no prior closure
+                    // value or home (the bare-decl nil-path shape) keeps
+                    // the silent drop.
+                    let prev = self.var_type(lat, name).ok();
                     let ty = self.bind_function(lat, name, expr, true);
+                    self.refuse_shared_compiled_captures(expr.id())?;
+                    let prev_value = match &prev {
+                        Some(t @ (Ty::Closure(_) | Ty::ClosureSet(_))) => Some(t.clone()),
+                        _ => {
+                            // The fn-HOME flow: the pre-construct fn is
+                            // the name's FIRST fn home (the decl-time
+                            // binding — immutable across the checker's
+                            // passes; the current home is the walk's
+                            // pre-registered rebind). A name whose FIRST
+                            // fn binding IS this literal (the bare-decl
+                            // nil-path shape) is not a rebind — the
+                            // silent drop stays. Card F6b Stage 2a
+                            // polish (Fix C): the home rides the
+                            // binding's coordinate.
+                            self.original_homes
+                                .get(&self.flow_coord_read(name))
+                                .filter(|old| **old != expr.id())
+                                .map(|old| Ty::Closure(*old))
+                        }
+                    };
+                    if self.cond_depth > 0
+                        && let Some(prev_c) = prev_value
+                    {
+                        let joined = join_ty(&prev_c, &Ty::Closure(expr.id()));
+                        // The DIVERGENT FLOW override: the join's type
+                        // rides the checker's own pass-stable map — the
+                        // dispatch routing (and every read of the name)
+                        // sees the set here, ahead of the frames the
+                        // interleave's snapshots restore. Card F6b
+                        // Stage 2a polish (Fix C): the write rides the
+                        // binding's coordinate.
+                        self.divergent_flow_tys
+                            .insert(self.flow_coord_read(name), joined.clone());
+                        // The fn-HOME flow's witness: the join construct
+                        // and the pre-construct fn (the lowerer's join
+                        // mints the old fn's fn word on the pre edge).
+                        if !matches!(
+                            prev.as_ref(),
+                            Some(Ty::Closure(_)) | Some(Ty::ClosureSet(_))
+                        ) && let Ty::Closure(old) = &prev_c
+                            && let Some(&construct) = self.cond_constructs.last()
+                        {
+                            self.divergent_home_joins
+                                .entry((construct, name.to_string()))
+                                .or_insert(*old);
+                        }
+                        self.assign_fn_binding(name, Some(expr.id()));
+                        self.env_route_rebinds.insert(stmt.id(), expr.id());
+                        // The face rides the rebind: the eager mint and
+                        // every call through the name read it from here
+                        // on.
+                        self.stamp_rebind_env_face(lat, expr.id())?;
+                        if let Some(frame) = self
+                            .frames
+                            .iter_mut()
+                            .rev()
+                            .find(|f| f.types.contains_key(name))
+                        {
+                            frame.types.insert(name.clone(), joined);
+                        } else if !self.frames.is_empty() {
+                            self.top.insert(name.clone(), joined);
+                        } else {
+                            self.top.remove(name);
+                        }
+                        return Ok(());
+                    }
                     if self.cond_depth == 0
                         && self
                             .ctx
@@ -156,7 +250,7 @@ impl Checker {
                 // boxing proxy (any fn capturing the name); every
                 // shape it refuses was already refused at baseline, so
                 // the lift is drift-free by construction.
-                if matches!(lat.resolve(&actual), Ty::Closure(_))
+                if matches!(lat.resolve(&actual), Ty::Closure(_) | Ty::ClosureSet(_))
                     && let Some(&floor) = self.cond_floors.last()
                     && self.name_is_boxed_capture(name)
                 {
@@ -181,9 +275,40 @@ impl Checker {
                 Self::reject_face_extraction(expr, &actual)?;
                 self.track_mint_binding(name, expr);
                 if expected != actual {
+                    // Card F6b Stage 2a (the W6 lift): two DIFFERENT
+                    // closure values meeting at one name join into the
+                    // divergent set — the value phi at the join carries
+                    // both and the dispatch selects the runtime target
+                    // (the old law refused here). The stored flow type
+                    // is the JOIN (`join_ty`'s ClosureSet arms); every
+                    // other type keeps the lattice's own law verbatim.
+                    // A straight-line overwrite also joins (the fat
+                    // value it would need does not exist, so a later
+                    // dispatch through it refuses at the lowerer — a
+                    // refusal where the old law refused too, never a
+                    // new acceptance).
+                    let exp_resolved = lat.resolve(&expected);
+                    let act_resolved = lat.resolve(&actual);
+                    let divergent = matches!(&exp_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
+                        && matches!(&act_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
+                        && exp_resolved != act_resolved;
                     lat.unify(&expected, &actual)?;
-                    let resolved = lat.resolve(&actual);
-                    self.write_back(name, resolved);
+                    let resolved = if divergent {
+                        join_ty(&exp_resolved, &act_resolved)
+                    } else {
+                        lat.resolve(&actual)
+                    };
+                    self.write_back(name, resolved.clone());
+                    // Card F6b Stage 2a: the flow override tracks the
+                    // straight-line rebind too — the value replaces the
+                    // flow (a later witnessed dispatch then refuses at
+                    // the lowerer's fat-value guard, never
+                    // misdispatches). Card F6b Stage 2a polish (Fix
+                    // C): the update rides the binding's coordinate.
+                    if let Some(flow) = self.divergent_flow_tys.get_mut(&self.flow_coord_read(name))
+                    {
+                        *flow = resolved;
+                    }
                 }
                 if env_hit && let Some(o) = self.env_overrides.last_mut() {
                     o.insert(name.to_string(), lat.resolve(&actual));
@@ -194,7 +319,8 @@ impl Checker {
             } => {
                 // Card F6a hardening (compile-diff S3): the
                 // compiled-call fresh-table store wall (root-stream
-                // class; mode-gated in the check itself).
+                // class; ungated in the check itself — the wall's own
+                // doc below carries the law).
                 self.refuse_compiled_call_result_store(obj, key)?;
                 let (elem, _obj_desc) = self.check_index_base(lat, obj)?;
                 let _key_ty = self.check_index_key(lat, key)?;
@@ -202,7 +328,7 @@ impl Checker {
 
                 let val_ty = self.check_expr(lat, value)?;
 
-                if matches!(lat.resolve(&val_ty), Ty::Closure(_)) {
+                if matches!(lat.resolve(&val_ty), Ty::Closure(_) | Ty::ClosureSet(_)) {
                     return Err(Diagnostic::ty(
                         "a closure value enters only a record's literal \
                          fields — computed cells carry scalars and tables",
@@ -226,7 +352,7 @@ impl Checker {
                                  surface cannot enter a dynamic cell",
                             ));
                         }
-                        Ty::Closure(_) => {
+                        Ty::Closure(_) | Ty::ClosureSet(_) => {
                             return Err(Diagnostic::ty(
                                 "a closure value enters only a record's literal \
                                  fields — computed cells carry scalars and tables",
@@ -260,7 +386,11 @@ impl Checker {
                 self.cond_floors.push(self.frames.len() - 1);
                 self.loop_depth += 1;
                 self.cond_depth += 1;
+                // Card F6b Stage 2a: the open construct's id — the
+                // fn-home flow's divergent-join witness keys it.
+                self.cond_constructs.push(stmt.id());
                 self.check_block(lat, body);
+                self.cond_constructs.pop();
                 self.cond_depth -= 1;
                 self.loop_depth -= 1;
                 self.cond_floors.pop();
@@ -281,6 +411,9 @@ impl Checker {
                 self.begin_scope();
                 self.cond_floors.push(self.frames.len() - 1);
                 self.cond_depth += 1;
+                // Card F6b Stage 2a: the open construct's id spans both
+                // arms (the fn-home flow's witness keys it).
+                self.cond_constructs.push(stmt.id());
                 self.check_block(lat, then_body);
                 self.cond_depth -= 1;
                 self.cond_floors.pop();
@@ -291,6 +424,7 @@ impl Checker {
                 self.check_block(lat, else_body);
                 self.cond_depth -= 1;
                 self.cond_floors.pop();
+                self.cond_constructs.pop();
                 self.end_scope();
             }
             Stmt::Do { body, .. } => {
@@ -306,7 +440,7 @@ impl Checker {
                             "cannot print a table — print its cells instead",
                         ));
                     }
-                    if matches!(ty, Ty::Closure(_)) {
+                    if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
                         return Err(Diagnostic::ty(
                             "cannot print a closure — call it, alias it, or \
                              store it in a record field",
@@ -388,19 +522,24 @@ impl Checker {
                     // a second edge — the fold always covers the
                     // arm-minted faces. A boxed carrier cannot reach
                     // here: its assignment was already refused by the
-                    // assign face's captured residual. The
-                    // `resolves_to_fn` probe stays as pure omni
-                    // TELEMETRY — the sealed census rows pin its event
-                    // stream, and the refusal no longer keys on it.
-                    if matches!(lat.resolve(&actual), Ty::Closure(_))
-                        && let Some(&floor) = self.cond_floors.last()
-                        && floor >= self.fn_base_frames.last().copied().unwrap_or(0)
-                        && let Expr::Identifier { name, .. } = expr
-                    {
-                        let _ = self.resolves_to_fn(name);
-                    }
+                    // assign face's captured residual.
                     lat.unify(&expected, &actual)?;
-                    let resolved = lat.resolve(&actual);
+                    // Card F6b Stage 2a (the W6 lift): two DIFFERENT
+                    // closure values returning from one body join into
+                    // the divergent set — the return edges' phi carries
+                    // both and the dispatch selects (the old law
+                    // refused here). The return context's type is the
+                    // JOIN.
+                    let exp_resolved = lat.resolve(&expected);
+                    let act_resolved = lat.resolve(&actual);
+                    let divergent = matches!(&exp_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
+                        && matches!(&act_resolved, Ty::Closure(_) | Ty::ClosureSet(_))
+                        && exp_resolved != act_resolved;
+                    let resolved = if divergent {
+                        join_ty(&exp_resolved, &act_resolved)
+                    } else {
+                        lat.resolve(&actual)
+                    };
                     if let Some(ReturnCtx::Internal(ty)) = self.return_ctxs.last_mut() {
                         *ty = resolved;
                     }

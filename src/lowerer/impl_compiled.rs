@@ -49,6 +49,12 @@ pub(super) struct FnIsolation {
     reg_len_policies: BTreeMap<u32, LenPolicy>,
     ctrl_depth: u32,
     cur_loc: Option<SourceLoc>,
+    /// Card F6b Stage 1: the fat-closure companion side table is
+    /// fn-scoped like every other register-keyed map — a compiled
+    /// body's fat pairs never leak into the next body's (or the
+    /// root's) lowering. Empty under the Stage-1 guards.
+    fat_fns: BTreeMap<RegId, RegId>,
+    maybe_null_env_phis: BTreeSet<RegId>,
 }
 
 impl<'a> IrLowerer<'a> {
@@ -91,6 +97,8 @@ impl<'a> IrLowerer<'a> {
             reg_len_policies: std::mem::take(&mut self.reg_len_policies),
             ctrl_depth: std::mem::replace(&mut self.ctrl_depth, 0),
             cur_loc: std::mem::take(&mut self.cur_loc),
+            fat_fns: std::mem::take(&mut self.fat_fns),
+            maybe_null_env_phis: std::mem::take(&mut self.maybe_null_env_phis),
         }
     }
 
@@ -128,6 +136,8 @@ impl<'a> IrLowerer<'a> {
         self.reg_len_policies = saved.reg_len_policies;
         self.ctrl_depth = saved.ctrl_depth;
         self.cur_loc = saved.cur_loc;
+        self.fat_fns = saved.fat_fns;
+        self.maybe_null_env_phis = saved.maybe_null_env_phis;
         self.current_compiled_fn = None;
     }
 
@@ -172,6 +182,22 @@ impl<'a> IrLowerer<'a> {
                  a structural desync, not a program error",
             )));
         }
+        // Card F6b Stage 2a (the audit guard): a body the compiled route
+        // never CHECKED cannot lower — its `fn_defs.ret` would be the
+        // unresolved `ensure_fn_ret` node (the inline route reads
+        // per-instance rets and never writes it back), and
+        // `repr_of(unresolved Unknown)` = `ptr` would silently lower a
+        // typed return as a pointer. Every mark (the seal's compiled set
+        // and the divergent targets alike) was through
+        // `expand_compiled_call_typed`'s once-guard body check, which
+        // writes the resolved ret.
+        assert!(
+            self.shape.compiled_body_checked.contains(&fn_node),
+            "a compiled mark lowers an un-checked body — fn {} was never \
+             through the compiled route's once-guard body check (a \
+             structural desync, not a program error)",
+            fn_node.raw()
+        );
         let symbol = format!("alm_fn_{}", fn_node.raw());
         let env_reg = Reg::new(self.next_reg());
         let body_depth = self.shape.fn_body_depths.get(&fn_node).copied().expect(
@@ -211,7 +237,33 @@ impl<'a> IrLowerer<'a> {
             for (p, ty) in def.params.iter().zip(sig) {
                 let r = an.next_reg();
                 let reg = repr_of(&ty).reg(r);
-                an.declare_var(p.clone(), reg, ty.clone(), LayoutVerdict::default(), false)?;
+                // Card F6b Stage 2b round 2 (the R3 fn-word ABI): a
+                // closure-typed parameter arrives carrying the FN WORD
+                // (the caller's argument ABI) — the LLVM parameter
+                // register keeps that word, and the body's binding
+                // takes a fresh NULL env register with the pair
+                // recorded (`fat_fns[null_env] = p_reg`). The fn word
+                // never rides an env phi: the drain machinery only
+                // ever frees the null (the runtime's null-safe free
+                // no-ops it), never the word.
+                let bind_reg = if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
+                    let null_r = an.next_reg();
+                    an.emit(bridges::load_null(Reg::new(null_r)));
+                    let null_env = Reg::<Ptr>::new(null_r);
+                    if let AnyReg::Ptr(p_reg) = reg {
+                        an.note_fat_fn(null_env, p_reg);
+                    }
+                    AnyReg::Ptr(null_env)
+                } else {
+                    reg
+                };
+                an.declare_var(
+                    p.clone(),
+                    bind_reg,
+                    ty.clone(),
+                    LayoutVerdict::default(),
+                    false,
+                )?;
                 params.push(CompiledParam {
                     name: p.clone(),
                     reg,
@@ -263,6 +315,17 @@ impl<'a> IrLowerer<'a> {
         })
     }
 
+    /// Card F6b Stage 1: the union fresh-table-return verdict over a
+    /// dispatch target set — a `$ret#` caller-owned death registers
+    /// when ANY target the dispatch may reach returns a fresh table.
+    /// The verdict reads the shape's own `fn_ret_fresh` (complete
+    /// before any lowering — the SHAPE-driven law audit fix 5 pinned);
+    /// over the Stage-1 singleton target set it is exactly the
+    /// `contains()` it replaces, byte-identically.
+    pub(super) fn union_ret_fresh(&self, targets: &[NodeId]) -> bool {
+        targets.iter().any(|t| self.shape.fn_ret_fresh.contains(t))
+    }
+
     /// Card F6a: one compiled call — args lower in the caller's frame,
     /// the call emits `CallDirect` (env first, then the typed params),
     /// and a fresh-table return registers the target register as a
@@ -276,9 +339,103 @@ impl<'a> IrLowerer<'a> {
     pub(super) fn lower_compiled_call(
         &mut self,
         call_ptr: NodeId,
+        callee: &Expr,
         args: &[Expr],
         reg: RegId,
     ) -> Result<TypedReg, LowerError> {
+        // Card F6b Stage 2a: a WITNESSED divergent call site routes to
+        // the fat-value indirect call; the mono path below is
+        // byte-identical to its sealed shape. The witness is the
+        // checker's `divergent_calls` — `call_fns` accumulates across
+        // inline instances and never witnesses a site. The VALUE'S OWN
+        // flow narrows the witness: the set rides the fat indirect
+        // dispatch; a MONO closure value (a same-block rebind dominated
+        // the site) rides the DIRECT mono dispatch to the value's fn
+        // with the value's own env word — the checker's per-target body
+        // checks covered every witness target, and a mono value outside
+        // the witness set (never body-checked) refuses.
+        if let Some(_witnessed) = self.shape.divergent_calls.get(&call_ptr) {
+            let name = match callee {
+                Expr::Identifier { name, .. } => name.clone(),
+                _ => {
+                    return Err(LowerError(Diagnostic::ty(
+                        "a divergent dispatch dispatches through a name — \
+                         the fat value rides the name's register",
+                    )));
+                }
+            };
+            let local = self.read_var(&name)?;
+            match &local.ty {
+                Ty::ClosureSet(_) => {
+                    return self.lower_divergent_call(call_ptr, callee, args, reg, _witnessed);
+                }
+                Ty::Closure(node) => {
+                    if !self.shape.compiled_body_checked.contains(node) {
+                        return Err(LowerError(Diagnostic::ty(format!(
+                            "the divergent dispatch through '{name}' narrowed to a \
+                             closure whose body the compiled route never checked"
+                        ))));
+                    }
+                    let ret_ty = self
+                        .shape
+                        .fn_defs
+                        .get(node)
+                        .map(|d| d.ret.clone())
+                        .expect("a divergent dispatch's narrowed target carries a body");
+                    let env_reg = match local.reg {
+                        crate::ir::AnyReg::Ptr(p) => p,
+                        _ => {
+                            return Err(LowerError(Diagnostic::ty(
+                                "a divergent dispatch's env word is a pointer register",
+                            )));
+                        }
+                    };
+                    let mut arg_vec: Vec<AnyReg> = Vec::with_capacity(args.len());
+                    for a in args.iter() {
+                        let tr = self.lower_expr(a, None)?;
+                        arg_vec.push(tr.reg);
+                    }
+                    let target = repr_of(&ret_ty).reg(reg);
+                    self.emit(bridges::call_direct(
+                        target,
+                        format!("alm_fn_{}", node.raw()),
+                        env_reg,
+                        arg_vec,
+                    ));
+                    let result_id = target.id();
+                    let caller_scope = self.scopes.len() - 1;
+                    let ret_walk_depth = self.cur_walk_depth();
+                    if matches!(ret_ty, Ty::Tbl(_))
+                        && self.union_ret_fresh(std::slice::from_ref(node))
+                    {
+                        let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
+                        self.keep_deaths.insert(
+                            key.clone(),
+                            PendingDeath {
+                                reg: Reg::new(result_id),
+                                decl_fn: None,
+                                walk_depth: ret_walk_depth,
+                                orphaned: true,
+                                displaced_allocs: BTreeSet::new(),
+                            },
+                        );
+                        self.pending_return_deaths
+                            .push((key, result_id, true, BTreeSet::new()));
+                    }
+                    return Ok(TypedReg {
+                        reg: target,
+                        ty: ret_ty,
+                    });
+                }
+                _ => {
+                    return Err(LowerError(Diagnostic::ty(format!(
+                        "the divergent dispatch through '{name}' has no fat value — \
+                         the join that produced the target set must carry the fn word \
+                         (a straight-line overwrite of a divergent local refuses here)"
+                    ))));
+                }
+            }
+        }
         let fn_node = *self
             .shape
             .call_fns
@@ -320,6 +477,20 @@ impl<'a> IrLowerer<'a> {
             let cur_rep = self.shape.compiled_scc.get(&cur_node).copied();
             if cur_rep.is_some() && cur_rep == self.shape.compiled_scc.get(&fn_node).copied() {
                 cur_env
+            } else if let Expr::Identifier { name, .. } = callee
+                && let Ok(local) = self.peek_var(name)
+                && local.ty == Ty::Closure(fn_node)
+                && matches!(local.reg, crate::ir::AnyReg::Ptr(_))
+            {
+                // Card F6b Stage 2b (the Ruling 4 lift): the callee's
+                // OWN local carries its creation env — an inner closure
+                // the body just bound (the creation-site mint) or a
+                // witnessed home / env-route rebind value. The env box
+                // exists in this frame; the call passes it by value.
+                match local.reg {
+                    crate::ir::AnyReg::Ptr(p) => p,
+                    _ => unreachable!("the Ptr guard matched above"),
+                }
             } else {
                 return Err(LowerError(Diagnostic::ty(
                     "a compiled call inside a compiled body targets a \
@@ -343,12 +514,100 @@ impl<'a> IrLowerer<'a> {
         let mut arg_vec: Vec<AnyReg> = Vec::with_capacity(args.len());
         for a in args.iter() {
             let tr = self.lower_expr(a, None)?;
-            arg_vec.push(tr.reg);
+            // Card F6b Stage 2b (the R3 arg ABI): a closure-typed
+            // argument crosses the compiled frame as its FN WORD — the
+            // fat value's env word cannot cross (one ptr per
+            // parameter), and a capture-free closure needs no env at
+            // all. The callee's closure-typed parameters self-pair
+            // their fn words at their own declarations.
+            let arg_reg = match &tr.ty {
+                Ty::Closure(node) => {
+                    if self
+                        .shape
+                        .env_faces
+                        .get(node)
+                        .is_some_and(|f| !f.is_empty())
+                    {
+                        return Err(LowerError(Diagnostic::ty(
+                            "a compiled call's closure argument captures \
+                             state — the fat value's env word cannot cross \
+                             the compiled frame (F7's interprocedural \
+                             ownership summaries)",
+                        )));
+                    }
+                    let r = self.next_reg();
+                    self.emit(bridges::fn_ptr(
+                        Reg::new(r),
+                        format!("alm_fn_{}", node.raw()),
+                    ));
+                    AnyReg::Ptr(Reg::new(r))
+                }
+                Ty::ClosureSet(targets) => {
+                    // Card F6b Stage 2b round 2 (the arg-ABI hardening):
+                    // a set whose ANY target captures refuses with the
+                    // same F7 diagnostic as a mono capturing argument —
+                    // the dispatch inside the callee would hand the
+                    // capturing target a NULL env word.
+                    if targets
+                        .iter()
+                        .any(|n| self.shape.env_faces.get(n).is_some_and(|f| !f.is_empty()))
+                    {
+                        return Err(LowerError(Diagnostic::ty(
+                            "a compiled call's closure argument captures \
+                             state — the fat value's env word cannot cross \
+                             the compiled frame (F7's interprocedural \
+                             ownership summaries)",
+                        )));
+                    }
+                    match tr.reg {
+                        crate::ir::AnyReg::Ptr(p) => {
+                            let Some(fnp) = self.fat_fn_of(p) else {
+                                return Err(LowerError(Diagnostic::ty(
+                                    "a compiled call's closure-set argument \
+                                     carries no fn word — the fat pair's env \
+                                     word cannot cross the compiled frame (F7's \
+                                     interprocedural ownership summaries)",
+                                )));
+                            };
+                            AnyReg::Ptr(fnp)
+                        }
+                        _ => {
+                            return Err(LowerError(Diagnostic::ty(
+                                "a compiled call's closure-set argument rides a \
+                                 non-pointer register (a structural desync, not \
+                                 a program error)",
+                            )));
+                        }
+                    }
+                }
+                _ => tr.reg,
+            };
+            arg_vec.push(arg_reg);
         }
 
         let target = repr_of(&ret_ty).reg(reg);
         let symbol = format!("alm_fn_{}", fn_node.raw());
         self.emit(bridges::call_direct(target, symbol, env, arg_vec));
+        // Card F6b Stage 2b round 2 (the R3 fn-word ABI): the call's
+        // result register carries the FN WORD (the callee's return
+        // fold's runtime value) — the value the caller binds takes a
+        // fresh NULL env register. For a closure-set return the pair
+        // records the word (`fat_fns[null_env] = target`) so the
+        // dispatch through the value reads it; for a mono return the
+        // dispatch is symbol-based and needs no pair. Either way the
+        // fn word never rides an env phi, so the join/drain machinery
+        // never frees it.
+        let value_reg = if matches!(&ret_ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
+            let null_r = self.next_reg();
+            self.emit(bridges::load_null(Reg::new(null_r)));
+            let null_env = Reg::<Ptr>::new(null_r);
+            if let (AnyReg::Ptr(t), Ty::ClosureSet(_)) = (target, &ret_ty) {
+                self.note_fat_fn(null_env, t);
+            }
+            AnyReg::Ptr(null_env)
+        } else {
+            target
+        };
 
         // Audit fix 5: the caller-owned death for a FRESH table return
         // (`fn_ret_fresh` — a table return reaching no parameter). The
@@ -360,7 +619,99 @@ impl<'a> IrLowerer<'a> {
         let result_id = target.id();
         let caller_scope = self.scopes.len() - 1;
         let ret_walk_depth = self.cur_walk_depth();
-        if matches!(ret_ty, Ty::Tbl(_)) && self.shape.fn_ret_fresh.contains(&fn_node) {
+        if matches!(ret_ty, Ty::Tbl(_)) && self.union_ret_fresh(std::slice::from_ref(&fn_node)) {
+            let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
+            self.keep_deaths.insert(
+                key.clone(),
+                PendingDeath {
+                    reg: Reg::new(result_id),
+                    // $ret# synthetic keys are never in `captured`.
+                    decl_fn: None,
+                    walk_depth: ret_walk_depth,
+                    orphaned: true,
+                    displaced_allocs: BTreeSet::new(),
+                },
+            );
+            self.pending_return_deaths
+                .push((key, result_id, true, BTreeSet::new()));
+        }
+        Ok(TypedReg {
+            reg: value_reg,
+            ty: ret_ty,
+        })
+    }
+
+    /// Card F6b Stage 2a: the divergent dispatch — the callee value is
+    /// a fat pair (the env word is the joined register, the fn word the
+    /// companion phi the fat join recorded); the call emits
+    /// `CallIndirect` (`call <ret> %vF(ptr %vE, <typed args...>)`), and
+    /// a fresh-table return registers the caller-owned `$ret#` death
+    /// over the target set (`union_ret_fresh`). The targets' return
+    /// types unified at the checker, so the dispatch binds one `<ret>`.
+    fn lower_divergent_call(
+        &mut self,
+        call_ptr: NodeId,
+        callee: &Expr,
+        args: &[Expr],
+        reg: RegId,
+        targets: &[NodeId],
+    ) -> Result<TypedReg, LowerError> {
+        let _ = call_ptr;
+        let name = match callee {
+            Expr::Identifier { name, .. } => name.clone(),
+            _ => {
+                return Err(LowerError(Diagnostic::ty(
+                    "a divergent dispatch dispatches through a name — \
+                     the fat value rides the name's register",
+                )));
+            }
+        };
+        let local = self.read_var(&name)?;
+        // Card F6b Stage 2a (the audit guard): the dispatch's value must
+        // BE the divergent set — a straight-line overwrite of a
+        // divergent local leaves a mono value whose register carries no
+        // fn word (the join's pair died with the overwrite).
+        if !matches!(local.ty, Ty::ClosureSet(_)) {
+            return Err(LowerError(Diagnostic::ty(format!(
+                "the divergent dispatch through '{name}' has no fat value — \
+                 the join that produced the target set must carry the fn word \
+                 (a straight-line overwrite of a divergent local refuses here)"
+            ))));
+        }
+        let env_reg = match local.reg {
+            crate::ir::AnyReg::Ptr(p) => p,
+            _ => {
+                return Err(LowerError(Diagnostic::ty(
+                    "a divergent dispatch's env word is a pointer register",
+                )));
+            }
+        };
+        let Some(fnp) = self.fat_fn_of(env_reg) else {
+            return Err(LowerError(Diagnostic::ty(format!(
+                "the divergent dispatch through '{name}' has no fat value — \
+                 the join that produced the target set must carry the fn word \
+                 (a straight-line overwrite of a divergent local refuses here)"
+            ))));
+        };
+        let ret_ty = self
+            .shape
+            .fn_defs
+            .get(&targets[0])
+            .map(|d| d.ret.clone())
+            .expect("a divergent dispatch's targets carry recorded bodies");
+        let mut arg_vec: Vec<AnyReg> = Vec::with_capacity(args.len());
+        for a in args.iter() {
+            let tr = self.lower_expr(a, None)?;
+            arg_vec.push(tr.reg);
+        }
+        let target = repr_of(&ret_ty).reg(reg);
+        self.emit(bridges::call_indirect(Some(target), fnp, env_reg, arg_vec));
+        // The caller-owned death for a FRESH table return, unioned over
+        // the target set — the same contract the mono dispatch spells.
+        let result_id = target.id();
+        let caller_scope = self.scopes.len() - 1;
+        let ret_walk_depth = self.cur_walk_depth();
+        if matches!(ret_ty, Ty::Tbl(_)) && self.union_ret_fresh(targets) {
             let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
             self.keep_deaths.insert(
                 key.clone(),

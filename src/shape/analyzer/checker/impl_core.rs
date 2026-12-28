@@ -44,6 +44,12 @@ impl Checker {
             loop_depth: 0,
             fn_defs: BTreeMap::new(),
             call_fns: BTreeMap::new(),
+            divergent_calls: BTreeMap::new(),
+            divergent_targets: BTreeSet::new(),
+            divergent_home_joins: BTreeMap::new(),
+            divergent_flow_tys: BTreeMap::new(),
+            original_homes: BTreeMap::new(),
+            cond_constructs: Vec::new(),
             env_faces: BTreeMap::new(),
             env_face_depths: BTreeMap::new(),
             env_face_gens: BTreeMap::new(),
@@ -249,6 +255,17 @@ impl Checker {
         self.resolve_fn_binding(name).flatten().is_some()
     }
 
+    /// Card F6b Stage 2b (the audit hygiene): the DECL binding's fn
+    /// home — stamped at LocalDecl AFTER the declaration's own
+    /// supersede-clear, so the fresh literal is its binding's first
+    /// home and a redeclared slot's stale home died with the clear.
+    /// The coordinate convention is the Fix C one (see
+    /// `flow_coord_read`); read and decl coordinates coincide at the
+    /// post-declare point.
+    pub(super) fn stamp_original_home(&mut self, name: &str, home: NodeId) {
+        self.original_homes.insert(self.flow_coord_read(name), home);
+    }
+
     pub(super) fn bind_function(
         &mut self,
         lat: &mut UnknownStore,
@@ -256,6 +273,24 @@ impl Checker {
         expr: &Expr,
         rebind: bool,
     ) -> Ty {
+        // Card F6b Stage 2a: the name's FIRST fn home — the fn-home
+        // flow's pre-construct fn (the walk pre-registers an arm's
+        // rebind home before the checker's assignment runs, so the
+        // current home cannot witness it; the first binding is
+        // immutable across the checker's passes). Card F6b Stage 2a
+        // polish (Fix C): the home rides the binding's COORDINATE — a
+        // shadowed `local f` or a sibling/nested fn's own `f` never
+        // shares an entry. Card F6b Stage 2b (the audit hygiene): the
+        // ASSIGNMENT binding keeps the first home the pass-stable law
+        // recorded; the DECL binding's stamp moved to LocalDecl's
+        // post-declare site (`stamp_original_home`) so a fresh
+        // declaration's `original_homes` clear cannot wipe the fresh
+        // literal's own home.
+        if rebind {
+            self.original_homes
+                .entry(self.flow_coord_read(name))
+                .or_insert(expr.id());
+        }
         let Expr::Function { params, body, .. } = expr else {
             unreachable!("bind_function on a non-function");
         };
@@ -316,6 +351,77 @@ impl Checker {
             self.declare_fn_binding(name, Some(expr.id()));
         }
         Ty::Unknown(lat.ensure_fn_value(expr.id()))
+    }
+
+    /// Card F6b Stage 2b (the capture wall's bind-time reach): a
+    /// capture created INSIDE a compiled body mints its env in the
+    /// compiled frame. The sharing hazard the S3 capture walls arm
+    /// fires HERE, at the bind, where the marking collector's static
+    /// parent map sees every captor — a field-called inner closure
+    /// (`s.Step()`) never resolves in the static call graph, so the
+    /// expansion-time wall alone would miss the pair and the shape
+    /// would compile into the cross-frame box death the wall exists
+    /// for. Fn-valued captures stay exempt (the SCC's shared env is
+    /// the design). Called right after every `bind_function` (both
+    /// call sites are fallible).
+    pub(super) fn refuse_shared_compiled_captures(
+        &mut self,
+        fn_ptr: NodeId,
+    ) -> Result<(), Diagnostic> {
+        if self.checking_compiled.is_none() {
+            return Ok(());
+        }
+        let caps = self
+            .ctx
+            .fn_captures
+            .get(&fn_ptr)
+            .cloned()
+            .unwrap_or_default();
+        if caps.is_empty() {
+            return Ok(());
+        }
+        let tys = self.capture_tys.get(&fn_ptr).cloned().unwrap_or_default();
+        for cap in &caps {
+            if let Some(ty) = tys.get(cap)
+                && matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_))
+            {
+                continue;
+            }
+            let mut sharers = 0;
+            for (f, fcaps) in &self.ctx.fn_captures {
+                if !fcaps.contains(cap) {
+                    continue;
+                }
+                // Card F6b Stage 2b round 2 (the hardening): the climb
+                // walks the WHOLE ancestor chain — an inner-inner
+                // closure's env mints in the compiled frame through any
+                // compiled ancestor, not just the immediate parent.
+                let mut mints_compiled = self.ctx.compiled_fns.contains(f);
+                if !mints_compiled {
+                    let mut cursor = self.ctx.fn_parents.get(f).copied();
+                    while let Some(ancestor) = cursor {
+                        if self.ctx.compiled_fns.contains(&ancestor) {
+                            mints_compiled = true;
+                            break;
+                        }
+                        cursor = self.ctx.fn_parents.get(&ancestor).copied();
+                    }
+                }
+                if mints_compiled {
+                    sharers += 1;
+                }
+            }
+            if sharers >= 2 {
+                return Err(Diagnostic::ty(format!(
+                    "the capture '{cap}' is shared by {sharers} \
+                     compiled fns — each compiled env mints its own \
+                     box for the binding, and the box's death law is \
+                     per-inline-instance (F7's interprocedural \
+                     ownership summaries)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn collect_nested_fn_defs(&mut self, lat: &mut UnknownStore, body: &[Stmt]) {
@@ -400,6 +506,10 @@ impl Checker {
             local_types,
             fn_defs,
             call_fns,
+            divergent_calls,
+            divergent_targets,
+            divergent_home_joins,
+            body_checked: compiled_body_checked,
             env_faces,
             env_face_depths,
             env_face_gens,
@@ -420,6 +530,11 @@ impl Checker {
             local_types,
             fn_defs,
             call_fns,
+            compiled_calls: ctx.compiled_calls,
+            divergent_calls,
+            divergent_targets,
+            divergent_home_joins,
+            compiled_body_checked,
             env_faces,
             env_face_depths,
             env_face_gens,

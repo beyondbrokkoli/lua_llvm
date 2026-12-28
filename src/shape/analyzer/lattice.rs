@@ -63,7 +63,9 @@ impl Analyzer {
             Ffi => Ffi,
             FfiLib => FfiLib,
             Async => Async,
-            Ty::Closure(_) => unreachable!("a closure face never rides a site elem"),
+            Ty::Closure(_) | Ty::ClosureSet(_) => {
+                unreachable!("a closure face never rides a site elem")
+            }
             Ty::Unknown(_) => unreachable!(
                 "site_elem holds no nominal unknowns — the walk mints none; unknowns live in \
                  the constraint store"
@@ -87,7 +89,9 @@ impl Analyzer {
             Ffi => Ffi,
             FfiLib => FfiLib,
             Async => Async,
-            Ty::Closure(_) => unreachable!("a closure face never rides a site elem"),
+            Ty::Closure(_) | Ty::ClosureSet(_) => {
+                unreachable!("a closure face never rides a site elem")
+            }
             Tbl(inner) => Ty::Tbl(Box::new(self.materialize_elem(inner, site))),
             Ty::Unknown(_) => unreachable!(
                 "site_elem holds no nominal unknowns — the walk mints none; unknowns live in \

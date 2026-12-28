@@ -373,6 +373,30 @@ pub struct ShapeFacts {
     pub env_face_gens: BTreeMap<NodeId, BTreeMap<String, u64>>,
     pub closure_fields: BTreeMap<(usize, String), NodeId>,
     pub call_fns: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    /// Card F6b Stage 2a: the DIVERGENT dispatch witness — the call
+    /// sites that took the multi-target compiled route, with their
+    /// merge-ordered target sets, and every target so dispatched.
+    /// `call_fns` accumulates across inline instances (a site keyed by
+    /// its AST node is shared), so it can name a multi-entry set for a
+    /// per-instance MONO site; these two are populated ONLY where the
+    /// value's type was the set at the call. Dump-excluded internal
+    /// facts (N1–N4: the targets ride in merge order — source order —
+    /// never NodeId order; the verdicts over them are
+    /// order-independent).
+    pub divergent_calls: BTreeMap<NodeId, Vec<NodeId>>,
+    pub divergent_targets: BTreeSet<NodeId>,
+    /// Card F6b Stage 2a: the fn-HOME flow's divergent join witness —
+    /// an arm/loop fn-literal rebind over a name whose value was an fn
+    /// home (the literal's Unknown value node) records the join
+    /// construct's stmt and the PRE-CONSTRUCT fn the home named, so the
+    /// lowerer's join mints the old fn's fn word on the pre edge (the
+    /// runtime dispatch then selects the taken arm's fn — the dead-arm
+    /// semantics stay exact). Dump-excluded.
+    pub divergent_home_joins: BTreeMap<(NodeId, String), NodeId>,
+    /// Card F6b Stage 2a: the fns whose bodies the compiled route
+    /// checked (the once-guard set, published for
+    /// `lower_compiled_fn`'s guard). Dump-excluded.
+    pub compiled_body_checked: BTreeSet<NodeId>,
     pub ffi_verbs: BTreeMap<NodeId, FfiVerb>,
     pub builtin_verbs: BTreeMap<NodeId, BuiltinVerb>,
     pub ffi_mints: BTreeMap<NodeId, FfiMint>,

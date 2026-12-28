@@ -54,7 +54,11 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::load_bool(Reg::new(reg_id), false));
                             AnyReg::Bool(Reg::new(reg_id))
                         }
-                        Ty::Tbl(_) | Ty::Unknown(_) | Ty::Str | Ty::Closure(_) => {
+                        Ty::Tbl(_)
+                        | Ty::Unknown(_)
+                        | Ty::Str
+                        | Ty::Closure(_)
+                        | Ty::ClosureSet(_) => {
                             self.emit(bridges::load_null(Reg::new(reg_id)));
                             AnyReg::Ptr(Reg::new(reg_id))
                         }
@@ -134,7 +138,7 @@ impl<'a> IrLowerer<'a> {
                         // the guards, so the solver's move analysis for
                         // it was never exercised; the skip is drift-free
                         // by the same argument.
-                        if matches!(displaced.ty, Ty::Closure(_)) {
+                        if matches!(displaced.ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
                             continue;
                         }
                         let table = ptr_of(displaced.reg)?;
@@ -146,6 +150,45 @@ impl<'a> IrLowerer<'a> {
                             self.emit(bridges::table_free(table));
                         } else {
                             self.emit(bridges::table_free_except(table, keep_regs));
+                        }
+                    }
+                }
+                // Card F6b Stage 2a polish (Fix B): the CAPTURING fn
+                // home binds the env itself — when the name's flow
+                // carries a home-join witness naming THIS literal and
+                // the literal's env face is non-empty, the bind mints
+                // the home's env (a real pre-edge env word): the
+                // rebind-edge reclaim and the joined drain each free it
+                // exactly once per path, and a null pre word would
+                // strand the captured boxes on the path that never
+                // dispatches the home. A capture-free home keeps the
+                // null fast path.
+                for (i, (name, binding)) in names.iter().zip(bindings.iter_mut()).enumerate() {
+                    if let Some(Expr::Function { .. }) = exprs.get(i) {
+                        let fn_node = exprs[i].id();
+                        let witnessed = self
+                            .shape
+                            .divergent_home_joins
+                            .iter()
+                            .any(|((_, n), old)| n == name && *old == fn_node);
+                        // Card F6b Stage 2b (the Ruling 4 lift): inside
+                        // a compiled body the inner closure's CREATION
+                        // mints its env regardless of any join witness
+                        // — the env box is the value the body's calls
+                        // pass (the creation-site env face, RC-1).
+                        let creation_site = self.current_compiled_fn.is_some();
+                        let face_empty = self
+                            .shape
+                            .env_faces
+                            .get(&fn_node)
+                            .is_none_or(|f| f.is_empty());
+                        if (witnessed || creation_site)
+                            && !face_empty
+                            && matches!(binding.0, AnyReg::Ptr(_))
+                        {
+                            let env = self.mint_env_fresh(fn_node)?;
+                            binding.0 = AnyReg::Ptr(env);
+                            binding.1 = Ty::Closure(fn_node);
                         }
                     }
                 }
@@ -180,12 +223,48 @@ impl<'a> IrLowerer<'a> {
                     && let Some(&fn_ptr) = self.shape.env_route_rebinds.get(&stmt.id())
                     && self.has_var(name)
                 {
-                    let env = self.mint_env(fn_ptr)?;
+                    // Card F6b Stage 2a: a CAPTURE-FREE fat-route rebind
+                    // carries the null env word (the capture-free
+                    // callee's own fast path) instead of minting an
+                    // empty table — the fn word is what the dispatch
+                    // reads. The capture-bearing rebinds keep the eager
+                    // mint (the env is the value).
+                    let face_empty = self
+                        .shape
+                        .env_faces
+                        .get(&fn_ptr)
+                        .is_none_or(|f| f.is_empty());
+                    let env = if face_empty {
+                        let r = self.next_reg();
+                        self.emit(bridges::load_null(Reg::new(r)));
+                        Reg::new(r)
+                    } else {
+                        self.mint_env(fn_ptr)?
+                    };
                     let layout = self.lookup_layout_for(expr)?;
                     if let Ok(target) = self.peek_var(name)
                         && let AnyReg::Ptr(old_reg) = target.reg
                     {
-                        self.emit_env_reclaim(old_reg, true);
+                        // Card F6b Stage 2a polish (Fix B): a JOIN-CARRIED
+                        // rebind whose own env word is NULL takes FALSE —
+                        // the displaced env's free emits on this (the
+                        // displacing) path, and its entry SURVIVES to the
+                        // join's collapse, which re-keys it onto the merge
+                        // phi: the other arm's path frees the env through
+                        // the joined drain (with a null rebind word no
+                        // entry of the rebind's own would fold, and the
+                        // displaced env would strand on the other path).
+                        // A capturing rebind keeps take=true — its own
+                        // mint's entry folds onto the phi and covers both
+                        // paths — and a straight-line rebind keeps
+                        // take=true too (with no join to fold the entry,
+                        // a survivor would double-free at the scope
+                        // close).
+                        let join_carried = self
+                            .join_names
+                            .last()
+                            .is_some_and(|names| names.iter().any(|n| n == name));
+                        self.emit_env_reclaim(old_reg, !join_carried || !face_empty);
                         self.lift_env_drain_scope(env, target.scope_idx);
                     }
                     self.update_var(name, AnyReg::Ptr(env), Ty::Closure(fn_ptr), layout)?;
@@ -302,7 +381,7 @@ impl<'a> IrLowerer<'a> {
                 // (the p1b face: `do g = function() ... end end`,
                 // `g()` after the close) so the env drains exactly
                 // where `g` dies, never inside the assigning scope.
-                if matches!(ty, Ty::Closure(_))
+                if matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_))
                     && let crate::ir::AnyReg::Ptr(val_reg) = actual_reg
                     && let Ok(local) = self.peek_var(name)
                 {
@@ -460,7 +539,7 @@ impl<'a> IrLowerer<'a> {
                         // Card F4: a CLOSURE-typed displaced value is the
                         // minted env — one owner, its mint's ScopedEnv
                         // machinery; no rebind grant frees it.
-                        if matches!(displaced.ty, Ty::Closure(_)) {
+                        if matches!(displaced.ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
                             continue;
                         }
                         let table = ptr_of(displaced.reg)?;
@@ -672,7 +751,16 @@ impl<'a> IrLowerer<'a> {
                 let mut phi_order: Vec<(String, Local)> = mutated_vars
                     .iter()
                     .filter(|name| {
-                        self.holds_value(name)
+                        // Card F6b Stage 2a: a DIVERGENT-HOME-JOIN name
+                        // joins even though its fn-home register types
+                        // Unknown — the witness spells its pre-loop fn
+                        // word (the dispatch selects the taken arm's
+                        // fn, so the dead-loop semantics stay exact).
+                        (self.holds_value(name)
+                            || self
+                                .shape
+                                .divergent_home_joins
+                                .contains_key(&(stmt.id(), (*name).clone())))
                             && self.peek_var(name).is_ok_and(|l| l.cell.is_none())
                     })
                     .map(|name| {
@@ -806,7 +894,7 @@ impl<'a> IrLowerer<'a> {
                     self.emit_cond_temp_frees(stmt);
                 }
 
-                let mut phis: Vec<(String, RegId, LayoutVerdict)> = Vec::new();
+                let mut phis: Vec<(String, RegId, Ty, LayoutVerdict)> = Vec::new();
                 let mut pre_entries: Vec<(AnyReg, Ty, LayoutVerdict)> = Vec::new();
 
                 self.terminate(Terminator::Jump(header_block));
@@ -850,7 +938,12 @@ impl<'a> IrLowerer<'a> {
                         .last_mut()
                         .expect("the loop's carrier map was pushed with its join names")
                         .insert(var.clone(), Reg::new(phi_reg));
-                    phis.push((var, phi_reg, pre_loop_local.layout));
+                    phis.push((
+                        var,
+                        phi_reg,
+                        pre_loop_local.ty.clone(),
+                        pre_loop_local.layout,
+                    ));
                 }
 
                 let cond_reg = if let (Some((_, plan)), Some(b_reg)) = (&plan, conv_bound_reg) {
@@ -898,7 +991,7 @@ impl<'a> IrLowerer<'a> {
 
                 self.break_ctxs.push(BreakCtx {
                     exit_block,
-                    phi_vars: phis.iter().map(|(v, _, _)| v.clone()).collect(),
+                    phi_vars: phis.iter().map(|(v, ..)| v.clone()).collect(),
                     breaks: Vec::new(),
                     scope_base: self.scope_cells.len(),
                 });
@@ -989,7 +1082,7 @@ impl<'a> IrLowerer<'a> {
 
                 let end_of_body = self.current_block;
                 let mut body_finals: Vec<(AnyReg, Ty, LayoutVerdict)> = Vec::new();
-                for (var, _, _) in &phis {
+                for (var, ..) in &phis {
                     let back_edge_local = self.read_var(var)?;
                     body_finals.push((
                         back_edge_local.reg,
@@ -1012,8 +1105,8 @@ impl<'a> IrLowerer<'a> {
                     });
                     let i_phi = phis
                         .iter()
-                        .find(|(v, _, _)| v == guard)
-                        .map(|(_, r, _)| *r)
+                        .find(|(v, ..)| v == guard)
+                        .map(|(_, r, ..)| *r)
                         .expect(
                             "the guard variable is mutated by the desugar's step — \
                              it rides the header phis",
@@ -1065,7 +1158,7 @@ impl<'a> IrLowerer<'a> {
                     (fork_step_n, fork_step_w_go, step_adds)
                 {
                     let guard_name = fork.as_ref().map(|(g, _, _)| g.as_str());
-                    for (var, phi_reg, _) in &phis {
+                    for (var, phi_reg, ..) in &phis {
                         let back_edge_local = self.read_var(var)?;
                         let (val_n, val_w) = if Some(var.as_str()) == guard_name {
                             (AnyReg::Int(Reg::new(inc_n)), AnyReg::Int(Reg::new(inc_w)))
@@ -1084,12 +1177,68 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 } else {
-                    for (var, phi_reg, _) in &phis {
+                    for (i, (var, phi_reg, pre_ty, _)) in phis.iter().enumerate() {
                         let back_edge_local = self.read_var(var)?;
                         for instr in &mut self.blocks[header_block].instrs {
                             if bridges::phi_push(instr, *phi_reg, end_of_body, back_edge_local.reg)
                             {
                                 break;
+                            }
+                        }
+                        // Card F6b Stage 2a: the carrier's divergent
+                        // join — the back edge's closure value joins the
+                        // pre-loop value's; when the joined type is the
+                        // set, the fat words mint per edge (the
+                        // pre-header tail and the latch tail) and the
+                        // carrier records the pair, so a post-loop
+                        // dispatch selects the runtime target. The
+                        // carrier's type joins too (the post-loop reads
+                        // see the set). A reserve-fork loop keeps its
+                        // own latch shape above — a divergent carrier
+                        // there refuses at the dispatch (no fat pair).
+                        // The fn-HOME flow's witness spells the
+                        // pre-loop edge's fn word (the pre-loop register
+                        // types Unknown; the home named the old fn).
+                        let home_old = self
+                            .shape
+                            .divergent_home_joins
+                            .get(&(stmt.id(), (*var).clone()));
+                        let pre_ty = match (pre_ty, home_old) {
+                            (ty, Some(old))
+                                if !matches!(ty, Ty::Closure(_) | Ty::ClosureSet(_)) =>
+                            {
+                                Ty::Closure(*old)
+                            }
+                            (ty, _) => ty.clone(),
+                        };
+                        let joined = join_ty(&pre_ty, &back_edge_local.ty);
+                        if matches!(joined, Ty::ClosureSet(_)) {
+                            self.mint_fat_join(
+                                *phi_reg,
+                                &[
+                                    (header_entry, pre_entries[i].0, pre_ty.clone()),
+                                    (end_of_body, back_edge_local.reg, back_edge_local.ty.clone()),
+                                ],
+                                Some((header_block, *phi_reg)),
+                            );
+                            self.update_var(
+                                var,
+                                AnyReg::Ptr(Reg::new(*phi_reg)),
+                                joined,
+                                pre_entries[i].2,
+                            )?;
+                            // Card F6b Stage 2a polish (Fix B): the back
+                            // edge's env word — a capture-free rebind's
+                            // null joined against the pre-loop env marks
+                            // the carrier MAYBE-NULL (the root exit's env
+                            // drain excepts its held root-declared
+                            // boxes; their deaths ride the static
+                            // unheld pass).
+                            if let AnyReg::Ptr(back_ptr) = back_edge_local.reg
+                                && !self.env_closure_regs(Reg::new(*phi_reg)).is_empty()
+                                && self.env_closure_regs(back_ptr).is_empty()
+                            {
+                                self.maybe_null_env_phis.insert(*phi_reg);
                             }
                         }
                     }
@@ -1116,7 +1265,7 @@ impl<'a> IrLowerer<'a> {
                         .map(|e| e.reg)
                         .collect();
                     let mut carrier_consumed: Vec<RegId> = Vec::new();
-                    for (var, _, _) in &phis {
+                    for (var, ..) in &phis {
                         if let Ok(local) = self.read_var(var)
                             && let AnyReg::Ptr(p) = local.reg
                         {
@@ -1130,7 +1279,7 @@ impl<'a> IrLowerer<'a> {
                     // every path past the call); the latch must not carry
                     // it again.
                     for ctx in &self.return_ctxs {
-                        for (_, reg) in &ctx.args {
+                        for (_, reg, _) in &ctx.args {
                             if let AnyReg::Ptr(p) = reg {
                                 for reg in self.env_closure_regs(*p) {
                                     carrier_consumed.push(reg.id);
@@ -1169,7 +1318,7 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
 
-                for (var, phi_reg, pre_layout) in &phis {
+                for (var, phi_reg, _, pre_layout) in &phis {
                     let local = self.read_var(var)?;
                     let layout = pre_layout.join(local.layout);
                     let repr = repr_of(&local.ty);
@@ -1180,7 +1329,7 @@ impl<'a> IrLowerer<'a> {
 
                 if !break_ctx.breaks.is_empty() || fork.is_some() {
                     let normal_pred = fork_header_n.unwrap_or(header_block);
-                    for (i, (var, phi_reg, pre_layout)) in phis.iter().enumerate() {
+                    for (i, (var, phi_reg, _, pre_layout)) in phis.iter().enumerate() {
                         let local = self.read_var(var)?;
                         let repr = repr_of(&local.ty);
                         let mut args = Vec::with_capacity(3 + break_ctx.breaks.len());
@@ -1246,7 +1395,7 @@ impl<'a> IrLowerer<'a> {
                         self.collapse_env_entries(Reg::new(exit_phi), &[*carrier]);
                     }
                 }
-                for (var, phi_reg, _) in &phis {
+                for (var, phi_reg, ..) in &phis {
                     if let Ok(local) = self.peek_var(var)
                         && let AnyReg::Ptr(post_reg) = local.reg
                     {
@@ -1471,7 +1620,16 @@ impl<'a> IrLowerer<'a> {
                 } else {
                     match value {
                         Some(expr) if !matches!(expr, Expr::Nil { .. }) => {
-                            let TypedReg { reg, ty } = self.lower_expr(expr, None)?;
+                            // Card F6b Stage 2b (the R3 return ABI): the
+                            // flag arms the identifier route only for a
+                            // DIRECT closure-typed value read — the
+                            // capture-free fn word crosses, the env box
+                            // never mints.
+                            self.r3_return_word = self.current_compiled_fn.is_some()
+                                && matches!(expr, Expr::Identifier { .. });
+                            let lowered = self.lower_expr(expr, None);
+                            self.r3_return_word = false;
+                            let TypedReg { reg, ty } = lowered?;
                             val_ty = Some(ty);
                             reg
                         }
@@ -1492,17 +1650,18 @@ impl<'a> IrLowerer<'a> {
                         exit
                     }
                 };
-                self.return_ctxs
-                    .last_mut()
-                    .unwrap()
-                    .args
-                    .push((self.current_block, val_reg));
+                self.return_ctxs.last_mut().unwrap().args.push((
+                    self.current_block,
+                    val_reg,
+                    val_ty.clone().unwrap_or(Ty::Unknown(0)),
+                ));
                 // Card P2a: a Closure-typed return escapes its captured
                 // carriers — the frame's DETACHED faces must not fire
                 // on the rows the closure's env still reads. The
                 // keep_deaths drop below is the O3.5 half of this
                 // guard; the flag covers the planned-detached route.
-                let escape_return = matches!(val_ty, Some(Ty::Closure(_)));
+                let escape_return =
+                    matches!(val_ty, Some(Ty::Closure(_)) | Some(Ty::ClosureSet(_)));
                 if escape_return && let Some(frame) = self.fn_frames.last_mut() {
                     frame.return_escape = true;
                 }
@@ -1606,7 +1765,7 @@ impl<'a> IrLowerer<'a> {
                 // coordinate, the one `self.captured` is keyed in — not
                 // the key's scope index (which is now the lowerer's
                 // absolute scope coordinate and means something else).
-                if matches!(val_ty, Some(Ty::Closure(_))) {
+                if matches!(val_ty, Some(Ty::Closure(_)) | Some(Ty::ClosureSet(_))) {
                     let escaped: Vec<(usize, String, u64)> = self
                         .keep_deaths
                         .iter()
@@ -1981,7 +2140,14 @@ impl<'a> IrLowerer<'a> {
                 let mutated: Vec<String> = mutated
                     .into_iter()
                     .filter(|name| {
-                        self.holds_value(name)
+                        // Card F6b Stage 2a: a DIVERGENT-HOME-JOIN name
+                        // joins even though its fn-home register types
+                        // Unknown (see the While side's note).
+                        (self.holds_value(name)
+                            || self
+                                .shape
+                                .divergent_home_joins
+                                .contains_key(&(stmt.id(), (*name).clone())))
                             && self.peek_var(name).is_ok_and(|l| l.cell.is_none())
                     })
                     .collect();
@@ -2112,7 +2278,42 @@ impl<'a> IrLowerer<'a> {
                 }
                 for (i, (name, _)) in phi_order.iter().enumerate() {
                     let phi_reg = self.next_reg();
-                    let ty = join_phi_ty(&then_regs[i].2, &else_regs[i].2);
+                    // Card F6b Stage 2a: the fn-HOME flow's witness —
+                    // the pre-construct value was an fn home (its
+                    // register types Unknown), so the join's old-fn word
+                    // mints from the witness and the joined type is the
+                    // set. A value-flow join (both arms closure-typed)
+                    // needs no witness.
+                    let home_old = self
+                        .shape
+                        .divergent_home_joins
+                        .get(&(stmt.id(), (*name).clone()))
+                        .copied();
+                    // Card F6b Stage 2a polish (Fix A): the witness
+                    // overrides WHICHEVER arm's ty is non-closure — an
+                    // else-only rebind (`if c then else f = fn2 end`)
+                    // leaves the THEN arm's ty the fn home's Unknown, and
+                    // a then-only override there would collapse the join
+                    // to the else arm's fn (the then edge's pre fn is
+                    // lost and the dispatch misselects).
+                    let then_ty = match home_old {
+                        Some(old)
+                            if !matches!(then_regs[i].2, Ty::Closure(_) | Ty::ClosureSet(_)) =>
+                        {
+                            Ty::Closure(old)
+                        }
+                        _ => then_regs[i].2.clone(),
+                    };
+                    let else_ty = match home_old {
+                        Some(old)
+                            if !matches!(else_regs[i].2, Ty::Closure(_) | Ty::ClosureSet(_)) =>
+                        {
+                            Ty::Closure(old)
+                        }
+                        _ => else_regs[i].2.clone(),
+                    };
+                    let ty = join_phi_ty(&then_ty, &else_ty);
+                    let join_is_fat = matches!(&ty, Ty::ClosureSet(_));
                     let joined = repr_of(&ty);
                     let layout = then_regs[i].3.join(else_regs[i].3);
                     self.emit(bridges::phi(
@@ -2138,6 +2339,21 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                     self.collapse_env_entries(Reg::new(phi_reg), &join_inputs);
+                    // Card F6b Stage 2a: the divergent join mints the
+                    // fat value's fn word — one `fn-ptr` per arm tail
+                    // and the companion phi beside the merge phi (the
+                    // join block is still open, so the phi region stays
+                    // contiguous). A mono join mints nothing.
+                    if join_is_fat {
+                        self.mint_fat_join(
+                            phi_reg,
+                            &[
+                                (then_end, then_regs[i].1, then_ty),
+                                (else_end, else_regs[i].1, else_ty),
+                            ],
+                            None,
+                        );
+                    }
                 }
                 // Card F4 (J2): the anonymous mounts — an arm-minted
                 // env that escaped into a record literal rides no
@@ -2163,7 +2379,7 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
                 for ctx in &self.return_ctxs {
-                    for (_, reg) in &ctx.args {
+                    for (_, reg, _) in &ctx.args {
                         if let AnyReg::Ptr(p) = reg {
                             for reg in self.env_closure_regs(*p) {
                                 consumed.push(reg.id);

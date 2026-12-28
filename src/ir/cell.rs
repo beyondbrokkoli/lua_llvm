@@ -12,7 +12,7 @@ pub fn repr_of(ty: &Ty) -> RegKind {
         Ty::Any => RegKind::Any,
         Ty::Str | Ty::Tbl(_) | Ty::Unknown(_) => RegKind::Ptr,
         Ty::Ffi | Ty::FfiLib | Ty::Async => RegKind::Ptr,
-        Ty::Closure(_) => RegKind::Ptr,
+        Ty::Closure(_) | Ty::ClosureSet(_) => RegKind::Ptr,
         Ty::Pending | Ty::Conflict => unreachable!("flow state never rides the artifact path"),
     }
 }
@@ -44,7 +44,7 @@ impl CellTy {
             Ty::Any => CellTy::Any,
             Ty::Str | Ty::Tbl(_) => CellTy::Ptr,
             Ty::Ffi | Ty::FfiLib | Ty::Async | Ty::Unknown(_) => CellTy::Byte,
-            Ty::Closure(_) => CellTy::Ptr,
+            Ty::Closure(_) | Ty::ClosureSet(_) => CellTy::Ptr,
             Ty::Pending | Ty::Conflict => unreachable!("flow state never rides the artifact path"),
         }
     }

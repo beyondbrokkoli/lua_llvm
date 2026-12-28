@@ -3,28 +3,10 @@ use super::type_helpers::body_has_valued_return;
 use super::{Checker, ReturnCtx};
 use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
 use crate::diag::Diagnostic;
+use crate::shape::join_ty;
 use crate::shape::ty::Ty;
 use crate::visit::{Visitor, walk_expr, walk_stmts};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Ruling 4's probe: does this statement subtree create a fn literal?
-struct FnLiteralProbe {
-    found: bool,
-}
-
-impl Visitor for FnLiteralProbe {
-    type Break = std::convert::Infallible;
-
-    fn visit_function(
-        &mut self,
-        _params: &[String],
-        _body: &[Stmt],
-        _id: NodeId,
-    ) -> Result<(), Self::Break> {
-        self.found = true;
-        Ok(())
-    }
-}
 
 impl Checker {
     /// Card F6a Stage 2 (Ruling 2): the zero-instance compiled-call
@@ -59,13 +41,43 @@ impl Checker {
         for a in args {
             arg_tys.push(self.check_expr(lat, a)?);
         }
+        self.expand_compiled_call_typed(lat, expr, name, fn_ptr, args, &arg_tys, stmt_position)
+    }
+
+    /// Card F6b Stage 2a: the argument-checked body of the compiled
+    /// call — the mono route's own machinery, shared verbatim with the
+    /// divergent dispatch (which checks the call's arguments ONCE and
+    /// runs this per target). The wrapper above is byte-identical to
+    /// its old shape.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_compiled_call_typed(
+        &mut self,
+        lat: &mut UnknownStore,
+        expr: &Expr,
+        name: &str,
+        fn_ptr: NodeId,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        stmt_position: bool,
+    ) -> Result<Ty, Diagnostic> {
+        let def = self.fn_defs.get(&fn_ptr).cloned().expect(
+            "'{name}' holds no function body — fn_defs feeds every \
+             resolver; the checker records every accepted fn's literal",
+        );
+        if args.len() != def.params.len() {
+            return Err(Diagnostic::ty(format!(
+                "'{name}' takes {} argument(s), got {}",
+                def.params.len(),
+                args.len()
+            )));
+        }
         match &def.signature {
             None => {
                 if let Some(d) = self.fn_defs.get_mut(&fn_ptr) {
-                    d.signature = Some(arg_tys.clone());
+                    d.signature = Some(arg_tys.to_vec());
                 }
             }
-            Some(fixed) => super::expand_call::enforce_monomorphic(lat, name, fixed, &arg_tys)?,
+            Some(fixed) => super::expand_call::enforce_monomorphic(lat, name, fixed, arg_tys)?,
         }
         let body = def.body();
         if !stmt_position && !body_has_valued_return(body) {
@@ -91,7 +103,7 @@ impl Checker {
         // included — rides the same holes.
         let face = self.env_faces.get(&fn_ptr).cloned().unwrap_or_default();
         for (cap, ty) in &face {
-            if matches!(lat.resolve(ty), Ty::Closure(_)) {
+            if matches!(lat.resolve(ty), Ty::Closure(_) | Ty::ClosureSet(_)) {
                 continue;
             }
             if self.snap.capture_severed.contains(cap) {
@@ -131,7 +143,7 @@ impl Checker {
 
         if !self.body_checked.contains(&fn_ptr) {
             self.body_checked.insert(fn_ptr);
-            self.check_compiled_body(lat, &def, fn_ptr, name, &arg_tys)?;
+            self.check_compiled_body(lat, &def, fn_ptr, name, arg_tys)?;
         }
 
         // The call→fn edge: the lowerer's compiled dispatch reads it.
@@ -145,17 +157,17 @@ impl Checker {
         // interprocedural ownership summaries). A parameter
         // pass-through is exempt: its mint was already flagged (or
         // refused) at the call that introduced it.
-        let stored = self
-            .compiled_stored_params
-            .get(&fn_ptr)
-            .cloned()
-            .unwrap_or_default();
-        if !stored.is_empty() {
+        //
+        // Card F6b Stage 1: the fact reads through the positional union
+        // helper — over the Stage-1 singleton target set it is exactly
+        // the per-position `contains()` it replaces, byte-identically.
+        let stored = self.union_stored_param_positions(std::slice::from_ref(&fn_ptr), args.len());
+        if stored.iter().any(|st| *st) {
             for (i, arg) in args.iter().enumerate() {
                 let Some(p) = def.params.get(i) else {
                     continue;
                 };
-                if !stored.contains(p) {
+                if !stored[i] {
                     continue;
                 }
                 if !matches!(lat.resolve(&arg_tys[i]), Ty::Tbl(_)) {
@@ -210,18 +222,15 @@ impl Checker {
         arg_tys: &[Ty],
     ) -> Result<(), Diagnostic> {
         let body = def.body();
-        // Ruling 4: no fn literals inside a compiled body.
-        for stmt in body {
-            let mut probe = FnLiteralProbe { found: false };
-            let _ = walk_stmts(&mut probe, std::slice::from_ref(stmt));
-            if probe.found {
-                return Err(Diagnostic::ty(format!(
-                    "a fn literal cannot be created inside the compiled \
-                     fn '{name}' — inner closures need the fat-closure \
-                     ABI (F6b lifts this)"
-                )));
-            }
-        }
+        // Card F6b Stage 2b (the Ruling 4 lift): fn literals inside a
+        // compiled body are now FULL MEMBERS — an inner closure's
+        // creation binds through the same LocalDecl face (FnDef,
+        // capture set, the creation-site env face), its calls dispatch
+        // through the compiled route (the once-guard body check
+        // nests), and its fat-closure joins ride the Stage-2a
+        // machinery inside this frame. The S3 walls below (the frame
+        // borrow probe, the capture-channel walls, W1, W7) keep every
+        // ownership hole armed verbatim.
 
         // Card F6a hardening (compile-diff S3): the frame-borrow probe.
         // The compiled body is shared by every call site, and the
@@ -306,12 +315,38 @@ impl Checker {
         self.env_overrides.pop();
         self.expansion_envs.pop();
 
-        // Ruling 3: a closure-typed return leaves compiled fns refused.
-        if matches!(ret, Ty::Closure(_)) {
-            return Err(Diagnostic::ty(format!(
-                "'{name}' returns a closure — a compiled fn's return \
-                 carries flat cells only (F6b's fat closures lift this)"
-            )));
+        // Ruling 3 (Card F6b Stage 2b, the lift): a compiled fn may
+        // return a closure ONLY when every returned target is
+        // CAPTURE-FREE — the env word is null for every target, so the
+        // single ptr return carries the fn word and the caller pairs
+        // it with a null env (zero allocations, the D5 return ABI). A
+        // CAPTURING return keeps the Ruling 3 wall (F7): the callee's
+        // env housing would cross the frame boundary. The accepted
+        // targets join `divergent_targets` — the lowering union's
+        // "fns some dispatch may reach" set — so the `@alm_fn_N`
+        // define the fn word names exists.
+        if matches!(ret, Ty::Closure(_) | Ty::ClosureSet(_)) {
+            let targets: Vec<NodeId> = match &ret {
+                Ty::Closure(n) => vec![*n],
+                Ty::ClosureSet(ts) => ts.clone(),
+                _ => unreachable!("the match above narrowed the closure tys"),
+            };
+            let capturing = targets.iter().any(|t| {
+                // Card F6b Stage 2b round 2 (the hardening): the face
+                // alone can miss a capturing target whose compiled env
+                // face was never ensured (an uncalled target) — the
+                // walk's own capture set is complete before any
+                // checking, so it answers too.
+                self.env_faces.get(t).is_some_and(|f| !f.is_empty())
+                    || self.ctx.fn_captures.get(t).is_some_and(|c| !c.is_empty())
+            });
+            if capturing {
+                return Err(Diagnostic::ty(format!(
+                    "'{name}' returns a closure — a compiled fn's return \
+                     carries flat cells only (F6b's fat closures lift this)"
+                )));
+            }
+            self.divergent_targets.extend(targets.iter().copied());
         }
         // Ruling 5: record the member's return type for the
         // finish-time table-cycle check (resolved then).
@@ -584,6 +619,182 @@ impl Checker {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Card F6b Stage 1: the multi-target (fat-closure) dispatch
+    // helpers — DORMANT under the Stage-1 guards (the mono-callee law
+    // still holds at every call site: `lower_compiled_call` demands
+    // exactly one callee). Stage 2's divergent-target dispatch invokes
+    // these over the call's target set. Every lookup here is
+    // TELEMETRY-FREE: the helpers read the checker's own maps
+    // (`fn_defs`, `compiled_stored_params`) and never touch
+    // `resolve_fn_binding` — no omni event can move (the F4 census
+    // law). The target set is the caller's CALL-SITE-ORDERED slice: no
+    // NodeId/PointId ordering participates in any verdict and no new
+    // fact family is minted (N1–N4); nothing here writes the shape
+    // facts, so the dumps stay byte-identical.
+    // ------------------------------------------------------------------
+
+    /// The multi-target signature law: every target's fixed signature
+    /// must accept the call's argument types, and the targets' return
+    /// types must unify to ONE return type — the `<ret>` the uniform
+    /// indirect dispatch binds. A target with no fixed signature
+    /// refuses (a compiled body needs its parameter types — the same
+    /// law `lower_compiled_fn` enforces). With one target this is the
+    /// mono path's own check, verbatim; the return-unify step rides
+    /// the lattice's own laws (a divergent pair of closure returns
+    /// still refuses until Stage 2 rules their value-level join).
+    #[allow(dead_code)] // Card F6b Stage 2 hookup: the divergent-target dispatch
+    pub(super) fn targets_signature(
+        &mut self,
+        lat: &mut UnknownStore,
+        name: &str,
+        targets: &[NodeId],
+        arg_tys: &[Ty],
+    ) -> Result<Ty, Diagnostic> {
+        let mut ret: Option<Ty> = None;
+        for ptr in targets {
+            let Some(def) = self.fn_defs.get(ptr).cloned() else {
+                return Err(Diagnostic::ty(format!(
+                    "'{name}' targets a fn with no recorded body — \
+                     fn_defs feeds every resolver"
+                )));
+            };
+            let Some(fixed) = def.signature.clone() else {
+                return Err(Diagnostic::ty(format!(
+                    "'{name}' targets a fn with no fixed signature — \
+                     parameters are typed by their first call"
+                )));
+            };
+            if fixed.len() != arg_tys.len() {
+                return Err(Diagnostic::ty(format!(
+                    "'{name}' takes {} argument(s), got {}",
+                    fixed.len(),
+                    arg_tys.len()
+                )));
+            }
+            super::expand_call::enforce_monomorphic(lat, name, &fixed, arg_tys)?;
+            let r = lat.resolve(&def.ret);
+            match &ret {
+                None => ret = Some(r),
+                Some(prev) => lat.unify(prev, &r)?,
+            }
+        }
+        Ok(ret.unwrap_or_else(|| lat.fresh()))
+    }
+
+    /// The union `stored_params` fact over a dispatch target set,
+    /// POSITIONAL: `out[i]` answers "may this dispatch store rows
+    /// through parameter i's binding" — the per-position verdict the
+    /// call-site W1 wall reads, never a NAME-keyed union (two targets'
+    /// parameters may share a spelling while meaning different
+    /// positions, so a name union would refuse a legal position or
+    /// spare an illegal one). For each target the lookups are
+    /// telemetry-free (`compiled_stored_params` + `fn_defs`, never
+    /// `resolve_fn_binding`). The vector is indexed by ARGUMENT
+    /// position and lives at the call site only — it is a verdict, not
+    /// a fact: no bare-`usize` fact family rides the shape, and no
+    /// NodeId/PointId ordering participates (N1–N4). With one target
+    /// this is exactly the per-position `contains()` the mono dispatch
+    /// performs, byte-identically.
+    pub(super) fn union_stored_param_positions(
+        &self,
+        targets: &[NodeId],
+        arity: usize,
+    ) -> Vec<bool> {
+        let mut out = vec![false; arity];
+        for ptr in targets {
+            let Some(stored) = self.compiled_stored_params.get(ptr) else {
+                continue;
+            };
+            if stored.is_empty() {
+                continue;
+            }
+            let Some(def) = self.fn_defs.get(ptr) else {
+                continue;
+            };
+            for (i, param) in def.params.iter().enumerate() {
+                if i < arity && stored.contains(param) {
+                    out[i] = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Card F6b Stage 2a: the DIVERGENT dispatch — a call whose callee
+    /// value holds two or more fn literals (the W6 lift's
+    /// `Ty::ClosureSet`). The call's arguments check ONCE; each target
+    /// then rides the mono compiled-call route verbatim (signature
+    /// fix/enforce, the env face, the capture-channel walls, the
+    /// once-guard body check, the W1 wall, the `call_fns` set), so the
+    /// dispatch is exactly as sound as its targets. The call's type is
+    /// the targets' UNIFIED return (the uniform indirect dispatch
+    /// binds one `<ret>`), and the callee name registers as a
+    /// compiled-fn alias so the W7' root-stream tracker covers the
+    /// dispatch's fresh-table returns. TELEMETRY-FREE: no
+    /// `resolve_fn_binding`, no omni events.
+    pub(super) fn expand_divergent_call(
+        &mut self,
+        lat: &mut UnknownStore,
+        expr: &Expr,
+        name: &str,
+        targets: &[NodeId],
+        args: &[Expr],
+    ) -> Result<Ty, Diagnostic> {
+        let stmt_position = std::mem::take(&mut self.stmt_position_call);
+        let mut arg_tys = Vec::with_capacity(args.len());
+        for a in args {
+            arg_tys.push(self.check_expr(lat, a)?);
+        }
+        // Card F6b Stage 2a (the witness): the dispatch's site and its
+        // merge-ordered targets are the fact the lowerer's mark union
+        // and routing read. `call_fns` accumulates across inline
+        // instances (a site keyed by its AST node is shared), so it can
+        // name a multi-entry set for a per-instance MONO site — these
+        // two are populated ONLY where the value's type was the set.
+        self.divergent_calls.insert(expr.id(), targets.to_vec());
+        self.divergent_targets.extend(targets.iter().copied());
+        let mut ret: Option<Ty> = None;
+        for ptr in targets {
+            let r = self.expand_compiled_call_typed(
+                lat,
+                expr,
+                name,
+                *ptr,
+                args,
+                &arg_tys,
+                stmt_position,
+            )?;
+            match &ret {
+                None => ret = Some(r),
+                Some(prev) => {
+                    if *prev != r {
+                        lat.unify(prev, &r)?;
+                        // Card F6b Stage 2a (the audit fix): the
+                        // unification may MERGE two divergent closures —
+                        // the flow type is the JOIN of the RESOLVED
+                        // pair, never the raw right operand.
+                        let p_res = lat.resolve(prev);
+                        let r_res = lat.resolve(&r);
+                        let divergent = matches!(&p_res, Ty::Closure(_) | Ty::ClosureSet(_))
+                            && matches!(&r_res, Ty::Closure(_) | Ty::ClosureSet(_))
+                            && p_res != r_res;
+                        ret = Some(if divergent {
+                            join_ty(&p_res, &r_res)
+                        } else {
+                            r_res
+                        });
+                    }
+                }
+            }
+        }
+        // The W7' root-stream tracker keys compiled dispatches through
+        // the alias set; a divergent dispatch's targets are all
+        // compiled (their bodies just checked), so the name joins it.
+        self.compiled_fn_aliases.insert(name.to_string());
+        Ok(ret.unwrap_or_else(|| lat.fresh()))
     }
 }
 
