@@ -990,6 +990,158 @@ M.laws = {
   },
 
   -- ================================================================
+  -- Section DRV — the driver (crates/alm-driver)
+  -- The driver's laws are almost entirely INTERFACE laws: the exact
+  -- strings and file faces the battery's oracles key on. Its trigger
+  -- web is the densest of any crate — every compile gate in both
+  -- systems rides these faces.
+  -- ================================================================
+
+  {
+    id = "DRV-banner-contract",
+    kind = "CONTRACT",
+    scope = { "crates/alm-driver/src/main.rs", "conf.lua",
+              "crates/alm-driver/src/host.rs" },
+    statement =
+      "A build ends with exactly 'Success! executable written to <out>' or " ..
+      "'Success! Shared library written to <out>' on stdout — the compile " ..
+      "oracles key on those strings verbatim — and every other driver word " ..
+      "(the host boundary report, host errors, driver errors) rides stderr.",
+    rationale =
+      "conf.lua's compile_succeeded/compile_succeeded_exe find the banners " ..
+      "verbatim, and script_stdout strips exactly the two banner lines from " ..
+      "stdout so EXPECT pins see only the program's own output — the host's " ..
+      "[alm host] boundary report never pollutes a pin. Rewording the banner " ..
+      "or moving the boundary report to stdout breaks every compile gate at " ..
+      "once.",
+    enforced_by = {
+      { pin = { suite = "conf.lua", mentions = "Success! Shared library written" } },
+      { pin = { suite = "conf.lua", mentions = "Success! executable written" } },
+      { pin = { suite = "conf.lua", mentions = "function script_stdout" } },
+    },
+    anchors = {
+      { file = "crates/alm-driver/src/main.rs",
+        needle = 'println!("Success! {link_kind} written to {output}")' },
+      { file = "crates/alm-driver/src/host.rs", needle = "[alm host] boundary" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "DRV-ll-always-written",
+    kind = "CONTRACT",
+    scope = { "crates/alm-driver/src/main.rs", "conf.lua" },
+    statement =
+      "Every build writes the IR side file <out_dir>/<stem>.ll next to the " ..
+      "output — stale .ll and stale output removed first, .ll written before " ..
+      "linking — because the lock observatory and the failure archive read " ..
+      "exactly that file after a successful compile.",
+    rationale =
+      "captured_ir reads libalm_out.ll / alm_out.ll; a build that succeeded " ..
+      "without refreshing its .ll would leave the observatory comparing a " ..
+      "previous program's IR against this run's lock — silent false greens " ..
+      "or false drifts. The removal-first rule keeps a failed rebuild from " ..
+      "leaving a stale IR that reads as fresh.",
+    enforced_by = {
+      { pin = { suite = "conf.lua", mentions = "libalm_out.ll" } },
+    },
+    anchors = {
+      { file = "crates/alm-driver/src/main.rs", needle = '{stem}.ll' },
+      { file = "crates/alm-driver/src/main.rs", needle = "std::fs::remove_file(&ll_name)" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "DRV-clang-wrapper-wording",
+    kind = "LAW",
+    scope = { "crates/alm-driver/src/link.rs", "run.lua" },
+    statement =
+      "A failed clang invocation wraps as exactly 'alm driver error: Clang " ..
+      "failed to assemble and link the <kind>.' — never Clang's own wording, " ..
+      "which tracks the installed toolchain; a program that must fail to " ..
+      "assemble carries this wrapper line and no XFAIL pin.",
+    rationale =
+      "The wrapper is the stable face the negative-lane policy keys on: " ..
+      "toolchain stderr drifts with the installed clang, so the harness " ..
+      "matches the driver's own words only. (No case rides it today — its " ..
+      "only candidates, B4 and B5a-c, were fixed by 33 and I-35 — the law " ..
+      "stands ready for the next one.)",
+    enforced_by = {
+      { pin = { suite = "run.lua", mentions = "Clang failed to assemble" } },
+    },
+    anchors = {
+      { file = "crates/alm-driver/src/link.rs", needle = "Clang failed to assemble" },
+      { file = "crates/alm-driver/src/link.rs", needle = "alm driver error: failed to execute clang" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "DRV-rpath-origin",
+    kind = "CONTRACT",
+    scope = { "crates/alm-driver/src/link.rs" },
+    statement =
+      "Every linked artifact carries rpath to BOTH the runtime dir and " ..
+      "$ORIGIN, links libalm_rt.a statically and libalm_async dynamically " ..
+      "plus pthread/dl/m, and assembles through clang -fuse-ld=lld — so an " ..
+      "exe twin runs from any scratch directory and still finds the " ..
+      "runtime's shared objects.",
+    rationale =
+      "The whole scratch culture depends on this: pin suites and the fast " ..
+      "harness build exes into .alm_fast/tmp and target/<suite>/ and run " ..
+      "them there; without the $ORIGIN rpath every one of those runs would " ..
+      "die at load instead of exercising the code under test. The runtime " ..
+      "dir itself is ALM_RUNTIME_DIR or the target dir — an external " ..
+      "runtime relocates without a rebuild.",
+    enforced_by = {
+      { pin = { suite = "run.lua", mentions = "standalone-twin" } },
+      { pin = { suite = "tests/f7_w1_summary_pins.rs", mentions = "scratch" } },
+    },
+    anchors = {
+      { file = "crates/alm-driver/src/link.rs", needle = "-Wl,-rpath,$ORIGIN" },
+      { file = "crates/alm-driver/src/link.rs", needle = "-fuse-ld=lld" },
+      { file = "crates/alm-driver/src/link.rs", needle = "ALM_RUNTIME_DIR" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "DRV-host-boundary-family",
+    kind = "CONTRACT",
+    scope = { "crates/alm-driver/src/host.rs", "src/backend/decls.rs" },
+    statement =
+      "The lib lane's host resolves exactly the boundary family by dlsym " ..
+      "(alm_exec, alm_tbl_new/set/set_any/get/free, alm_str_intern, " ..
+      "alm_arg_kind, alm_any_from_int — a missing symbol dies \"dlsym: 'X' " ..
+      "not found\"), mints the arg table at the boundary's declared kind " ..
+      "(esize 1 for bool else 8, flags (kind & 0x07) << 1 — the ABI flag " ..
+      "encoding), guards the NaN64 pointer overflow (a string pointer must " ..
+      "fit the 48-bit payload lane), and frees the arg table exactly when " ..
+      "alm_exec did not return it.",
+    rationale =
+      "This is the ABI's host face: the registry declares what the host " ..
+      "loads, the arg-table encoding is AB-tbl-new-congruence's flags byte " ..
+      "minted by hand, and the pointer-overflow guard is AB-cell-tag-space's " ..
+      "48-bit payload law enforced where user strings enter. The boundary " ..
+      "report itself is harness-observable: the .want liberr directive " ..
+      "matches 'alm_exec returned a table (len=0, esize=8' verbatim.",
+    enforced_by = {
+      { want = { name = "async_cross_kind_spawn_refuses", directive = "liberr",
+                 pattern = "/alm_exec returned a table %(len=0, esize=8/" } },
+      { pin = { suite = "tests/rt_abi.rs",
+                mentions = "fn every_reference_is_declared_and_every_conditional_declare_is_used" } },
+    },
+    anchors = {
+      { file = "crates/alm-driver/src/host.rs", needle = 'b"alm_exec' },
+      { file = "crates/alm-driver/src/host.rs", needle = "NaN64 pointer overflow" },
+      { file = "crates/alm-driver/src/host.rs", needle = "boundary args must be" },
+      { file = "crates/alm-driver/src/host.rs", needle = "alm_tbl_free(args)" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
   -- Section R — residual laws (kept on record after the wall lifted)
   -- ================================================================
 
