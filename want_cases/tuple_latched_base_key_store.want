@@ -1,0 +1,13 @@
+# Card N2 · pin 6 — BOTH latches live: the base `a` and the key `i` are
+# both rebound by the same assignment, so the desugar latches tuple$o0
+# and tuple$k0 alongside the three value temps. The store must hit the
+# OLD table at the OLD key: the print reads the NEW a (= b) at [0], so
+# 3 1 — a store through the new base or new key would print otherwise.
+# The OriginMap's provenance records ride on this latch correctness
+# (the temp/origin pairs are H9's exact-target law).
+stable: agree
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^3	1\n$/
+luajit: out /^3	1\n$/

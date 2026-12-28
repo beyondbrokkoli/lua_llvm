@@ -1,0 +1,24 @@
+# Card 7 companion — the sole-store guard's witness on the param route.
+# One callee, two unconditional stores to the same key, one call site.
+# At 9c403a4 both stores planned Keep::Slot (the planner is keyed per
+# store statement), the first call displaced the borrower's row and
+# kept it, the second displaced the first store's value — a row nobody
+# holds — and marked it detached: accept, prints 1, one allocation
+# leaked at exit, rc 0. The guard now plans the keep only when the
+# store is the sole recorded store to its base name and key in the
+# callee's body, counted arm-depth-blind (the arm-gated store of
+# param_displace_cond_panic is invisible to the facts but visible to
+# the guard), and the shape refuses instead — loud, at compile time,
+# per the law that a shape the walk cannot see never stays silent UB.
+# A finer lowering (keep the first store, plain the second) needs
+# execution-order facts in the planner and is deferred to the lead.
+alm: accept
+exe: agree
+lua54: out /1/
+luajit: out /1/
+
+# Card O5 FLIPPED (12-18): the PF-4 pure-proof acceptance — the walk's
+# recorded-displacement refusal predates the solve; the solve's per-store
+# keep spares the borrower, so the refusal has no reason left. The finer
+# lowering: the first store keeps the borrower's row, the later
+# displacement takes the keepless orphan. Healed run: out 1, leak 0.

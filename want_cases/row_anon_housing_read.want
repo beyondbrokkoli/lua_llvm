@@ -1,0 +1,30 @@
+# Card 4 · S9.7a — the anonymous constructor as housing.
+# A read whose obj is an anonymous constructor reads through a
+# compiler-named temporary — the name carries the record's real site id
+# (anon$<site>) — so the read mints a ghost exactly like an Identifier
+# read. Representation-only: the record still dies as a stmt temp at the
+# same point, in the same order; the temp free now carries the keeps of
+# the live borrowers whose rows the record houses (table-free
+# ... keep <reg>), and the row's death moves to the borrower's own
+# scope exit. Before this card the exe died
+#   alm fatal: store through a released row — its housing was already
+#   overwritten
+# on 16 of 34 lanes (the rig's before line); after, all 34 lanes run
+# clean and the exe lane's leak oracle (atexit alm_leak_check) passes.
+# The keep plan is made during the walk, per statement, over the scopes
+# live at that point — borrowers declared later never leak into an
+# earlier statement's keeps (the alias shape local s = r stays accepted,
+# and block-nested and function-body housings keep their rows too).
+#
+# Full arbitration under shift routing: the Luas run the shift-up
+# (({ {1, 2} })[1], then r[1] — the same row, one slot over) and print
+# 1. The old pair-none hole and the base0-rows split are both gone:
+# the anonymous-housing read is Lua-checked on every lane, and exe:
+# agree re-derives the default lane every run.
+# (Pattern pins run in Lua-pattern mode: --freeze escapes the magic
+# bytes; hand pins must too.)
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

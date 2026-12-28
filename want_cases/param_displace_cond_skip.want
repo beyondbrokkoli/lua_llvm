@@ -1,0 +1,20 @@
+# Card 8 · S16 — the skip-side twin of param_displace_cond_panic. The
+# gate is false at run time: the arm skips, no row is displaced, the
+# borrower's row survives and prints its own content. The may-displace
+# claim forms and the slot keep is PLANNED for this shape too (the
+# claim does not know the arm will skip) — the keep is harmless when
+# the arm skips: no keep instruction lowers into the skip path, the
+# row is never displaced, never detached, and the borrower's
+# byte-gated detached release no-ops while the owner's tree frees the
+# row exactly once. Refusing this shape would be the false refusal the
+# may-displace policy exists to prevent: the compile cannot prove
+# which way the arm goes, and this spelling is a correct program —
+# measured clean at HEAD (3bccf7f) and unchanged by the card.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 0; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

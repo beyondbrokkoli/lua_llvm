@@ -1,0 +1,7 @@
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^3%s+1%s+1%s+nil%s*$/
+luajit: out /^3%s+1%s+1%s+nil%s*$/
+exe@len=run: out /^3%s+1%s+1%s+nil%s*$/
+lanes: --len=run

@@ -1,0 +1,12 @@
+# Card 68: the trap's miss set is the get's, on a hole beside a
+# span-resident park. Every lane prints the first line, then dies the
+# Lua-worded nil-arithmetic fatal. The Luas fail the source on the same
+# line, so the pair cannot arbitrate and oracle: lua-fails is declared;
+# their failure wordings are pinned plain.
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+stdout: out /^nil%s+70%s+nil\n$/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value/
+luajit: fails /attempt to perform arithmetic on a nil value/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

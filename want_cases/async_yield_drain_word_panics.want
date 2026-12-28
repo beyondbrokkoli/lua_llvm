@@ -1,0 +1,12 @@
+# The async drain word is a reserved NaN64 cell tag, not i64::MIN. The first
+# yield (canonical NaN's encoding) must not be refused; the second is the drain word
+# and dies with the named fatal. A regression to i64::MIN moves the fatal to
+# the first line, which this pin sees as a pattern mismatch.
+alm: accept
+exe: fatal /alm fatal: async%.yield of 1407374883553280 — the drain word %(0x0005000000000000, a reserved NaN64 cell%) is reserved: a drained lane answers it, and only a drained lane, at async%.resume; stream any other i64/
+# Card 40: the fatal fires before any print — the empty stdout pinned
+# (the pair-none hole's vacuous face, on record)
+stdout: out /^$/
+oracle: lua-fails
+lua54: fails /module 'async' not found:/
+luajit: fails /module 'async' not found:/

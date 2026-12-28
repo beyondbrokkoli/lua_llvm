@@ -1,0 +1,7 @@
+# Card O2 (the pack's P5-mixed): on one path the alias keeps borrowing
+# the captured cell and on another it owns a fresh row — no static
+# decision is sound at the scope exit (suppressing leaks the fresh
+# row, freeing double-frees the cell's row), so the builder refuses
+# loud (measured rc 134 DOUBLE FREE at the cut SHAs; the refusal
+# replaces the runtime fatal).
+alm: refuse /cannot statically decide ownership of 'u' at scope exit — the alias of the captured cell owns a fresh row on one path and borrows the cell on another/

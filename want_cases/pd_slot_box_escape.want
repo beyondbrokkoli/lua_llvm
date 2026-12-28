@@ -1,0 +1,22 @@
+# O3.5 · pd_slot_box_escape (A5, the catalogued O6 residual) — the Slot-shaped pending
+# death's row escapes through a RETURNED CLOSURE. The closure-escape guard drops every
+# captured carrier's pending death at a Closure-typed return, and the env-mounted
+# registration gate silences the view's death — the box's `contains_tables = 0` skips
+# the env teardown's lane walk, so the row had NO free left anywhere (the catalogued
+# A5/O6 leak class, never a UAF).
+# O6 HEAL: the alias-call un-blinding lands the caller's slot evidence, and the
+# derived-only edge lane frees the housing + its displaced content exactly at the
+# return edge (the escaped row was detached-with-keep at the store). The leak matrix's
+# row moved 3 → 1 there.
+# P2D HEAL: the dropped death defers onto the borrower box — `detached_cell_frees`
+# emits `alm_tbl_free_detached` over each escaped borrower box's current occupant
+# (descending RegId) just before the housings and envs free at the program's exit.
+# The runtime's detached contract reclaims the detached row exactly once and
+# silently skips a still-housed one: the residual closes, leak 1 → 0.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1\n1/
+luajit: out /1\n1/
+stdout: out /^1\n1\n$/
+matrix: off

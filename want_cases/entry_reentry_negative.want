@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^7	7\n$/
+luajit: out /^7	7\n$/

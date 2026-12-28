@@ -1,0 +1,22 @@
+# Card 7 companion — the capture-depth precision witness.
+# The closure captures the OUTER a; a shadowing a is declared between
+# the definition and the call. At 9c403a4 the upvalue refusal resolved
+# the name through the caller's innermost binding, found 'q' (which
+# borrows the shadowing record), and refused spuriously: g displaces
+# the captured record's cells, not the shadow's. The refusal and the
+# claim now resolve through fn_capture_depths — the definition-site
+# depth — so neither sees the shadow's borrowers: no claim forms, no
+# keep is needed, and the program compiles. Runtime: g's store
+# displaces the outer record's row, which nobody holds, so the plain
+# store frees it; q's row stays housed in the shadowing record and
+# dies with it; the leak oracle passes.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 3 then 0 — the capture-depth precision is Lua-checked on every
+# lane. exe: agree re-derives the default lane's first line against the
+# consensus every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /3/
+luajit: out /3/

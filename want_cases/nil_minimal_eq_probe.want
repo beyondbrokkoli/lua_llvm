@@ -1,0 +1,16 @@
+# Tier 3b-i: the eq probe — the split-presence row (nil-presence-design
+# §2 row 2). The case comment in the .lua carries the full law: the
+# release-only nil-literal law opens for exactly the presence-fact
+# union — and since the flip the default surface records the probe, so
+# the default lane accepts and agrees with the Luas outright (exe:
+# agree). The base-1 lane
+# rides the shift to the same answer on the same slot (base parity).
+# The Luas arbitrate (the shifted spelling prints true, then false —
+# t[101] absent, t[1] present), so no oracle is needed and no catalog
+# id: the probe needs none.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /true/
+luajit: out /true/
+lanes: --index-base=1

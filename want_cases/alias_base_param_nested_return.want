@@ -1,0 +1,24 @@
+# Card 10 · S16 — the nested closure RETURNS the borrowed row, the
+# alias-base spelling. g escapes nothing but its value: the return
+# `g()[0]` reads the row's cell through the call's inlined body. At
+# HEAD the store lowered keepless (the alias hole) and the read died
+# the released-row fatal, rc 134.
+#
+# After the alias fix the store keeps q's row — and the return path's
+# detached release needed its own correction: the ret-path lane
+# skipped cell'd carriers (trusting the cell's own death lane), but
+# that lane lowers after the return's jump and never runs on a body
+# that ends in a return — the row leaked, one allocation, on every
+# lane. The release now fires through the unboxed row on the return
+# path; the paths are disjoint (a body that does not end in a return
+# rides the scope-exit lane for its fallthrough), and a release of an
+# un-detached row no-ops at the runtime.
+#
+# Full arbitration under shift routing; a regression to the fatal or
+# to the leak reds on the exe pin (the rig reds a leak verdict on its
+# own).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

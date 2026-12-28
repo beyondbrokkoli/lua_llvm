@@ -1,0 +1,4 @@
+alm: refuse /Expected RightParen, got Some%(Float%(0%.5%)%)/
+oracle: lua-fails
+lua54: fails /malformed number near '1%.%.5'/
+luajit: fails /malformed number near '1%.%.5'/

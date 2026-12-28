@@ -1,0 +1,10 @@
+# Card 6 · S9.7b — a closure never called, flipped by model A. Before
+# (Card 5's pin): the double free was exit work only — g captures y and
+# never runs, yet the cell claimed the row the housing's tree frees.
+# Model A: the cell walks nothing; the boxing alone is harmless. accept
+# + agree on all 34 lanes, leak-free.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /2/
+luajit: out /2/

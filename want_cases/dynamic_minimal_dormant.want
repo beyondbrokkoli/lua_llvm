@@ -1,0 +1,12 @@
+# Card 14: the flag skeleton's receipt. Since the flip the default
+# surface already carries --nil=minimal, so the old combined lane is
+# the default and the lanes list keeps the one non-default polarity:
+# --dynamic=minimal — the refusal seam is silent when no adopt-flip
+# exists, and the program compiles, runs, and agrees with the Luas
+# byte for byte.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /9/
+luajit: out /9/
+lanes: --dynamic=minimal

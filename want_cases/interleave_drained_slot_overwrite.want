@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^10\n11\n12\n99\n$/
+luajit: out /^10\n11\n12\n99\n$/

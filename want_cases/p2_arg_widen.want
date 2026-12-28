@@ -1,0 +1,7 @@
+alm: accept
+exe: fatal /alm runtime error: cannot store nil into a typed table/
+pair: agree
+lua54: out /^ok\n$/
+luajit: out /^ok\n$/
+alm@dynamic=minimal: refuse /mixes Float and Integer — pass %-%-dynamic=any/
+lanes: --dynamic=minimal

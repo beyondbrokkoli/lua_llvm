@@ -1,0 +1,10 @@
+# Card 68, D2: the ownership sweep over parked rows. Owned rows park in
+# the map and stay there until the table dies; the agreeing run is the
+# exactly-once receipt (a missed free is the leak verdict, a second free
+# the quarantined fatal).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1489%s+999\n$/
+luajit: out /^1489%s+999\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

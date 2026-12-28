@@ -1,0 +1,12 @@
+# Card O2 (the pack's P5-live; C-1): the rebound alias. The legacy
+# rebind grant freed u's OLD value — the caller's row, whose continued
+# ownership the walk inside the closure cannot see — and the box
+# teardown freed it again (rc 134 at the cut SHAs, printing 9 then 1).
+# C-1 suppresses the rebind release when the pre-overwrite state
+# borrows an upvalue; the rebound row (owned at exit) keeps its own
+# death free. C-5 order law: the read precedes the creation.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^9\n1\n$/
+luajit: out /^9\n1\n$/

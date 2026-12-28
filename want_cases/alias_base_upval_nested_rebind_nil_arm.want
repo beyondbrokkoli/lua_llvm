@@ -1,0 +1,13 @@
+# Card O2.5 (the audit's S4b; F1): the nested-scope rebind of an
+# upvalue alias. The suppression lookup keyed the CURRENT walk depth
+# (the arm's) while the own facts key the declaring depth — the
+# legacy nil-site release fired and the box teardown freed the row
+# again (rc 134 DOUBLE FREE at the cut SHAs, printing 1 first).
+# O2.5's decl_depth stamp keys the lookup at the declaring binding.
+# C-5 order law (sever order): the post-capture read (r = t[0])
+# precedes the creation — a re-freeze cannot reorder into a refusal.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/

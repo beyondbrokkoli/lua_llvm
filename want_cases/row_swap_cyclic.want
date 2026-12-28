@@ -1,0 +1,21 @@
+# Card 3 · S10-e — documented refusal, not a defect.
+# The finiteness law: a row stored into a table that already houses it
+# would make alm's element types recursive; the cyclic-row-store
+# refusal is the compile-time net that makes swap corruption
+# impossible. The locals spelling (r = a[0]; s = a[1]; a[0] = s;
+# a[1] = r) refuses with the same message on this tree — the note in
+# cards.md saying it compiles clean was measured against the old
+# harness tree and does not hold here (re-measured at HEAD).
+# Relaxing needs a temp-swap lowering — a D-level item, not a card.
+#
+# Default-lane message (verbatim):
+#   cyclic row store — the row read would be stored into a table that
+#   already contains it (alm's element types are finite)
+# The message is lane-stable under shift routing: the base-1 lanes run
+# the shift-up, where the swapped keys are literals on both bases and
+# the cyclic-store law fires first everywhere (measured byte-identical
+# first lines on the default lane and --index-base=1; the old
+# not-lane-stable note described feeding the 0-based text to 1-based
+# lanes, which the routing no longer does).
+stable: refuse
+alm: refuse /cyclic row store — the row read would be stored into a table that already contains it %(alm's element types are finite%)/

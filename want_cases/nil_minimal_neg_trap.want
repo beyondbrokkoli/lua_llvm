@@ -1,0 +1,14 @@
+# Tier 3b-iv: the trap's unary face — the case comment in the .lua
+# carries the full law. Since the flip the default surface IS the nil
+# surface: -t[j] dies the Lua-worded nil-arithmetic fatal (the promoted
+# toggle pin). The Luas fail the source outright, so the pair cannot
+# arbitrate and oracle: lua-fails is declared; their failure wordings
+# are pinned plain.
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+# Card 40: the fatal fires before any print — the empty stdout pinned
+stdout: out /^$/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value %(field '%?'%)/
+luajit: fails /attempt to perform arithmetic on a nil value/
+lanes: --nil=minimal

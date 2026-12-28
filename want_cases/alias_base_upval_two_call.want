@@ -1,0 +1,10 @@
+# Card O2 (the pack's P2): the two-call spelling. The first call's
+# alias death free killed the caller's record; the second call died the
+# released-row fatal (rc 134 at the cut SHAs). The discharge suppresses
+# the alias's fn-exit free (its exit state borrows the upvalue); the
+# owner box's teardown frees the tree exactly once.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/

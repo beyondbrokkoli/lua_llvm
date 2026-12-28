@@ -1,0 +1,22 @@
+# O3.5 · pd_return_remap (A3) — the kept row owned ONLY by its pending
+# death is returned. The returned register is the call phi's INPUT, so a
+# register-id remap cannot cross the call boundary: the return edge
+# REMATCHES the death onto the frame's return channel (Fix #2a) and the
+# call site re-keys it onto the caller's receiving binding, whose scope
+# exit fires the single free. The pre-fix face was the death firing on
+# the return edge itself, freeing the row before the phi carried it (the
+# caller's read died the presence-test fatal, rc 134). The IR assertion:
+# no table-free-detached on the return edge for the returned register.
+# O6 HEAL: the alias-call un-blinding lands the caller's slot evidence
+# (the callee's Fresh exit slots inherit the caller's map), so the
+# store's displacement is recorded and the derived-only edge lane frees
+# the housing exactly (the escaped row was detached-with-keep at the
+# store; the pending death still owns its single free at the call). The
+# leak is gone: exe: agree.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/
+stdout: out /^1\n$/
+matrix: off

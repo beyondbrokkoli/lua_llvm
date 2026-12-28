@@ -1,0 +1,10 @@
+alm: accept
+exe: agree
+lua54: out /1/
+luajit: out /1/
+
+# Card O5 FLIPPED (12-18): the PF-4 pure-proof acceptance — the walk's
+# recorded-displacement refusal predates the solve; the solve's per-store
+# keep spares the borrower, so the refusal has no reason left. The finer
+# lowering: the first store keeps the borrower's row, the later
+# displacement takes the keepless orphan. Healed run: out 1, leak 0.

@@ -1,0 +1,33 @@
+# Card 2 · S12 — the net's quarantine, repro 3 of 4 (F1's third
+# family, the natural swap idiom). The callee reads the row into its
+# own local, stores over the slot, and returns the row: the walk reads
+# the function at its definition, where the param carries no aliases,
+# so no ghost exists for `old` and the store plans no keep. One
+# constructor between the free and the use silenced it at the Card 2
+# baseline (dda2c7d): printed 9. The quarantine makes the use die on
+# the poisoned esize. (The keep for this shape is Card 9 / S15 — the
+# shape is valid and common; the fatal is the net until then.)
+#
+# Single-sourced under shift routing: the Luas run the shift-up and
+# print 1 — the arbitrated value that used to live only on the twin.
+# A regression to the silent 9 reds twice: the exe: fatal pin and
+# split:? on every lane.
+#
+# FLIPPED by Card 9 (S15, 12-08): the keep the comment promised landed.
+# The callee's own borrower is now visible to the store's planner (the
+# param's cell ghost — the ret-read fiction's twin — feeds the root
+# keep path), the store plans Keep::Name(old), the row is marked
+# detached, and the escape through `return old` transfers the hold to
+# the caller's r, whose own death releases the row through the
+# detached lane exactly once (the callee's release yields to the
+# escape: the free's carrier register IS the returned row's register,
+# so the keep-free lane skips it). At the Card 8 baseline (353f842):
+# exe fatal /store through a released row/ rc 134, every lane. After:
+# accept, prints 1, leak-free, every lane agrees. A regression to the
+# fatal reds on the exe pin; the named case callee_swap_idiom holds
+# the keep's own law beside this pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

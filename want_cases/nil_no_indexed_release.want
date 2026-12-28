@@ -1,0 +1,6 @@
+# Card 36 hygiene (D3-rulings.md §5.3, Gate 3 hygiene note): the
+# indexed-release refusal names the law — the nil literal dies at the
+# store's own line with the checker nil-literal wording (one law, one
+# wording, two faces), never the generic one-scalar-kind conflict the
+# elem lattice used to report incidentally.
+alm: refuse /'nil' is only valid as the right%-hand side of 't = nil' — it releases a table's memory, it is not a value/

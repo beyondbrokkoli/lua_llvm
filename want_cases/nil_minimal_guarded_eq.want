@@ -1,0 +1,11 @@
+# Tier 3b: the guarded value's eq-scalar face — the case comment in
+# the .lua carries the full law. Since the flip the default surface IS
+# the nil surface: it agrees with the Luas outright (false/true/false/
+# false — exe: agree). The base-1 lane rides the shift (base
+# parity, the eq probe's law).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /false/
+luajit: out /false/
+lanes: --index-base=1

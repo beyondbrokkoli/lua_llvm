@@ -1,0 +1,11 @@
+# Card 68: the fast lane's raw store over a span-resident park. On the
+# default surface the claimed fill's raw stores cover the parked cell
+# and leave its bit stale below `len`; the fresh value answers on the
+# plain get and on the arithmetic face. Every lane answers the Luas
+# outright.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^3%s+1003%s+7%s+nil\n8%s+9%s+100%s+nil\n$/
+luajit: out /^3%s+1003%s+7%s+nil\n8%s+9%s+100%s+nil\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

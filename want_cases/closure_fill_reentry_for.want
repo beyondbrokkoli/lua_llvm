@@ -1,0 +1,7 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^7	1	1\n$/
+luajit: out /^7	1	1\n$/
+exe@len=run+for-limit=inclusive: out /^7	1	1\n$/
+lanes: --len=run --for-limit=inclusive

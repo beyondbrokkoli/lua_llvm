@@ -1,0 +1,13 @@
+# Card 7 · S14 (F2) — the trade's cost, slot 0. The key HITS the
+# borrowed row: at HEAD the None-key slot keep spared exactly the
+# borrower's row, marked it detached, and the borrower's scope exit
+# freed it through the detached lane — accept, prints 1, rc 0,
+# leak-free, correct on every lane (measured at 61eeb16). The callee's
+# key is dynamic, so the planner cannot prove the displaced row is the
+# borrower's, and the refusal now takes the whole family — this
+# correct program included. Pinned to hold the cost side of D6's
+# trade: the lead rules with this line in hand (refuse all three, or
+# the shape returns behind a runtime-conditional keep — an ABI event,
+# declined under the zero-runtime-overhead law).
+alm: refuse /'f' displaces its parameter 't' — the row read into 'r' is housed in the record passed to it and the callee cannot spare it/
+stable: refuse

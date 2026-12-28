@@ -1,0 +1,16 @@
+# Card O2.5 (the audit's S2; the review's O2A-Q2 pin): the temp-arg
+# factory capture. The caller's stmt-temp free released the argument
+# row under the callee's captured env box (rc 134 at the cut SHAs,
+# pre-O2 == post-O2). HEALED at O7 (the temp-row model, the measured
+# coupled pair): the builder-side capture filter drops the captured
+# temp's stmt free, and the captured cell — whose row no parent
+# binding names — renders owns=true, so the env box's teardown frees
+# the row at the closure's death (the row lives exactly as long as
+# the closure that reads it). Leak 2 -> 0, the pair is causal: the
+# filter alone leaks 4 (the box spares its borrower), the flip alone
+# double-frees.
+alm: accept
+exe: agree
+lua54: out /^1\n2\n$/
+luajit: out /^1\n2\n$/
+pair: agree

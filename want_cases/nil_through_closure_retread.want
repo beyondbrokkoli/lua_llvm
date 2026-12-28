@@ -1,0 +1,14 @@
+# Card 4 (S11.2) — the non-owning half of the lane, with a borrower.
+# a's initializer is a call (a ret-read capture), so its cell is minted
+# contains_tables-clear (Card 6's classification): the runtime's store
+# reclaims nothing, and the walk's free fact (`frees: keeps: r`) had no
+# consumer on the cell route — the housing leaked behind the borrower
+# (1 allocation, rc 0, right print). The planned free now fires unboxed
+# through the cell's slot, table_free_except with the keep — the same
+# lane Card 6 built for the rebind. accept + agree on all 34 lanes,
+# leak-free. The keepless twin is nil_through_closure_nokeep.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /5/
+luajit: out /5/

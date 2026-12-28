@@ -1,0 +1,24 @@
+# Card 2 · S12 — the net's quarantine, repro 1 of 4 (F1's first
+# family); HEALED by Card 8's may-displace keep. The arm-gated
+# displacement (param_displace_cond_panic's shape) plus one constructor
+# between the free and the use. At the Card 2 baseline (dda2c7d) this
+# printed 9: free_tbl poisoned the released row's header and then
+# dropped the Box, the chunk returned to malloc, and `local z = {9}`
+# revalidated it as z's own header — the use read z's lane. The
+# quarantine made the use die on the poisoned esize (the silent wrong
+# answer a named fatal again), and the case pinned that fatal. Card 8
+# removes the hazard itself: the gated store records a may-displace
+# key, the call site claims the borrower, the slot keep plans on the
+# gated store, and the arm's firing side spares the borrower's row —
+# r reads its own row, z is untouched, and every lane agrees on 0.
+# The case stays as the fragility class's regression witness: a
+# regression to the fatal (or worse, the silent 9) reds on the exe
+# pin.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 0; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

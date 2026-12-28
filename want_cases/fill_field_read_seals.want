@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^14\nnil\nfalse\n$/
+luajit: out /^14\nnil\nfalse\n$/

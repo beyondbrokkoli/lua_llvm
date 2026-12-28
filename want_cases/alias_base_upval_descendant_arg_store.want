@@ -1,0 +1,16 @@
+# Card O2.5 (the review's A3 descendant-arg): the callee displaces
+# the argument's descendant slot through a local alias; the top-level
+# arg filter drops the record and the store reclaims the row with no
+# keep for the caller's borrower (rc 134, the presence test, at the
+# cut SHAs). Catalogued fatal witness — O3b's derived displace_keeps
+# flips this to exe: agree (the same ruling logic as O2A-Q3 for S3).
+# The O2.5 half is the recording, pinned at the facts level.
+# Card O3b FLIPPED (12-18): the derived displace_keeps plans the keep
+# at the callee's store (the ancestor walk expands the doomed set
+# through the caller's pre-call slot map). s's row detaches and s's
+# pending death free releases it exactly once.
+alm: accept
+exe: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/
+pair: agree

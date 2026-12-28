@@ -1,0 +1,37 @@
+# Card 8 · S16 residual — the arm-gated store with a DYNAMIC key and a
+# live borrower. The callee's store key is the parameter i, so the
+# may-displace fact records the None key: the call-site claim forms,
+# but the slot keep requires a constant key (Card 7's law — a dynamic
+# key cannot be proven to hit the borrower's row, and the keep's
+# imprecision is exactly the leak), and the may-displace policy never
+# refuses (the skip-side spelling of this program is correct: the arm
+# skips, no displacement, the borrower survives). With no keep and no
+# refusal the arm's firing side displaces the borrower's row keepless
+# and the net holds it loud: the released-row fatal, rc 134,
+# deterministic under Card 2's quarantine, on every lane.
+#
+# The borrower and the store ride the SAME dynamic value k so the
+# displacement hits the borrowed row on every lane — a bare-literal
+# key cannot: alm base-adjusts dynamic key values at run time
+# (internal key = value - index_base), so a literal argument lands one
+# slot lower under --index-base=1 and misses the row entirely
+# (measured: fatal 16 · agree 18 on the literal spelling — a
+# shift-fragile artifact, not a law). The D6-consistent refusal for
+# dynamic keys applies to RECORDED displacements (fn_displace_params);
+# a may-displace dynamic key is neither keepable nor refusable, so the
+# fatal stands until a card can see through the arm. The Luas print 0
+# (the replaced row's content — they manage no memory, so their r
+# reads the new row).
+#
+# Card 54: print(r[0]) is a guarded read — table-has, then the load. The
+# presence test did not consult the poison: it read the released header
+# silently, the stale len answered "present", and only the load died. It
+# consults the poison now and dies first, so the default lane's pinned
+# message is the presence test's. The keepless displacement the case exists for is
+# untouched — it runs inside f, before the read. Not a blind re-pin:
+# the IR order (table-has, then table-get, one row) derives it.
+alm: accept
+exe: fatal /alm fatal: presence test on a released row/
+pair: agree
+lua54: out /0/
+luajit: out /0/

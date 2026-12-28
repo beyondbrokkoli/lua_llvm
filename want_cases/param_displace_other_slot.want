@@ -1,0 +1,20 @@
+# Card 5 companion — the refusal's precision guard.
+# The callee displaces slot 0 of the record passed to it; s borrows the
+# row in slot 1. The call-site refusal must not fire — the displaced
+# cell is not the borrowed cell — and it does not: the displaced keys
+# ride the per-literal fact and the borrower scan is key-aware (the
+# same predicate the displacement-keep planner uses). A slot-blind
+# refusal would reject this program; the pin holds the line.
+#
+# Fully arbitrated under shift routing: the Luas run the shift-up
+# (s = a[2], print(s[1]) — the same borrowed row one slot over) and
+# print 2. The old base0-rows and zero-render-absent splits were
+# artifacts of feeding the 0-based text to 1-based lanes (Lua read an
+# absent s[0] and rendered nil); the shifted spelling reads a real
+# slot under both bases. exe: agree re-derives the default lane every
+# run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /2/
+luajit: out /2/

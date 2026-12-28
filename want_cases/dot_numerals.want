@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^0%.5\n0%.25\n0%.05\n0%.001\n%-0%.5\n5%.5\n$/
+luajit: out /^0%.5\n0%.25\n0%.05\n0%.001\n%-0%.5\n5%.5\n$/

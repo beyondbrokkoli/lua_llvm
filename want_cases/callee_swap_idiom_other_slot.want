@@ -1,0 +1,17 @@
+# Card 9 · S15 — the other-slot control beside the swap idiom. The
+# callee reads slot 1's row into its own local and stores over slot 0:
+# the read's borrower ghost carries key 1, the store's key is 0, the
+# key mismatch in ghost_borrows_cell means no borrower of the displaced
+# row, and the store lowers keepless — the runtime reclaims slot 0's
+# old row (nobody holds it) and slot 1's row rides untouched in q.
+# Clean at HEAD (353f842), clean here: the card's cell ghost must not
+# widen the keep past the key it borrowed — a keep sparing a row the
+# store does not displace strands it detached with no releaser (the
+# Card 7 leak law, the reason the slot keep demands a constant key).
+# The letter names this shape: "the other-slot shape beside it stays
+# clean."
+alm: accept
+exe: agree
+pair: agree
+lua54: out /2/
+luajit: out /2/

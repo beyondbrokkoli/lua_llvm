@@ -1,0 +1,14 @@
+-- Card 76 · the malformed-number equivalence — `1..5` is 'malformed
+-- number near '1..5'' in BOTH Luas (the numeral scan eats the whole
+-- number-ish run and dies in conversion). alm's maximal munch now
+-- puts `1..5` at TWO ADJACENT Float literals (Float(1.0), Float(0.5))
+-- and the parser refuses at the second literal — the stated
+-- equivalence: Lua's 'malformed number' face lands in alm's parser
+-- syntax-error class, never a wrong value. Pre-card alm lexed
+-- Integer(1) DotDot Integer(5) and died the concat TYPE error — the
+-- class moves CLOSER to the Luas with the card. `5..5` splits the
+-- same way; `.5..6`/`1...5` land on the concat class instead (the
+-- standing String-only law); `1.e`/`5.e` ride Card 75's dangling-tail
+-- class. The integral-valued run faces (5., 1.e3) stay out on the
+-- ORACLE's integral-float split.
+print(1..5)

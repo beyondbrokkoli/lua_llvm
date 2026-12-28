@@ -1,0 +1,12 @@
+# Card O2 (the pack's P6c; the task's P6 spelling prints a table and
+# refuses — this is the corrected twin). The factory's captured
+# parameter cell holds the CALLER's row (minted at the call site's
+# scope): the provenance rule classifies it BoxedBorrower, so the
+# box's teardown must not sweep the caller's row. Both closure
+# instances' alias exit frees are discharged; each factory's row
+# frees exactly once.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n2\n$/
+luajit: out /^1\n2\n$/

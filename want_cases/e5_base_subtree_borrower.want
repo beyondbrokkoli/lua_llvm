@@ -1,0 +1,14 @@
+# O7-audit pin (E1): the orphan ctor returned through .b deep-frees at
+# the return edge as the derived by_site keep-lane row — its subtree
+# holds the live upvalue `keep`'s row, so the free renders as
+# free_except sparing the surviving borrowers strictly below the base
+# (the binding-keyed lane's keeps rule mirrored). The measured RED was
+# the presence-test fatal: the plain deep free killed `keep` and the
+# first read died. The heal keeps the run clean at leak 0 — every row
+# dies exactly once (the base's subtree rows at the base free, the
+# kept borrower at the root drain, the returned row at the caller).
+alm: accept
+exe: agree
+lua54: out /^11\n22\n33\n$/
+luajit: out /^11\n22\n33\n$/
+stdout: out /^11\n22\n33\n$/

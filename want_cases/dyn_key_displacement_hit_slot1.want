@@ -1,0 +1,11 @@
+# Card 7 · S14 (F2) — the trade's cost, slot 1: the "in either slot"
+# half. Symmetric with dyn_key_displacement_hit: the borrower holds
+# slot 1 and the dynamic key hits it; at HEAD the None-key slot keep
+# spared it and the program was correct and leak-free (measured at
+# 61eeb16: prints 2 under the shifted spelling, rc 0). The refusal now
+# takes it with the same wording. The compile-time refusal refuses
+# before any lane runs, so the pin is the refusal on every lane; the
+# shifted Luas would print 2 (r = a[2], the store at [2]) — the value
+# lives in this block, not in a pin, because no lane executes.
+alm: refuse /'f' displaces its parameter 't' — the row read into 'r' is housed in the record passed to it and the callee cannot spare it/
+stable: refuse

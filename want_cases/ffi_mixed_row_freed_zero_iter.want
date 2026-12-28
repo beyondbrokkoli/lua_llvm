@@ -1,0 +1,8 @@
+# Card O3b FLIPPED (12-18): the derived displace_keeps plans the
+# keep for the mixed-row borrower; the loop runs on the spared row
+# and the keep's pending death releases it exactly once.
+alm: accept
+exe: agree
+pair: agree
+lua54: fails /module 'ffi' not found:/
+luajit: out /^4\n$/

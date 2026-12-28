@@ -1,0 +1,13 @@
+# Card 13d: no truthiness fold — A1's law ("truthiness: none") holds on
+# every surface: `if t[2]` refuses with the condition-must-be-Boolean
+# law whether the read types Integer or Any (the default and the
+# base-1 lane). The Luas accept the program (nil is
+# falsy; the branch is skipped and 9 prints) — the refusal is alm's
+# catalogued stand, and split-presence's `if` tier is what eventually
+# revisits it. The pin carries the shared wording so stable: refuse
+# holds on every lane — the messages differ only in the type name.
+alm: refuse /'if' condition must be a Boolean, got Any/
+stable: refuse
+lua54: out /9/
+luajit: out /9/
+lanes: --index-base=1

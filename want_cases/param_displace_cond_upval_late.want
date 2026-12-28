@@ -1,0 +1,23 @@
+# Card 8 · S16 — the may-displace fact's upvalue route: the arm-gated
+# displacement through an UPVALUE with the borrower declared after the
+# closure. The walk descends into the closure body at its definition,
+# before the borrower exists, so the root path finds no borrower and
+# plans no Name keep; the gated store records a may-displace upval
+# key, the call site claims the borrower at that key, and the slot
+# keep plans on the gated store. At HEAD (3bccf7f) this shape died the
+# released-row fatal on the arm's firing side (rc 134, measured) — no
+# claim formed because fn_displace_upvals recorded unconditional
+# stores only. With the borrower declared BEFORE the closure the shape
+# was already correct (the root path's precise Name keep covers it —
+# the same mechanism dyn_key_displacement_upval_covered pins at
+# dynamic key); this case holds the later-borrower half that needed
+# the may-displace fact. Same envelope as the param route: one call
+# site, root extent, sole store to the key, constant key.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 0; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

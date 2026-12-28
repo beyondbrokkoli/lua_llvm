@@ -1,0 +1,16 @@
+# Card 6 · S9.7b — a captured param set to nil, flipped by model A.
+# Before (Card 5's pin): the capture alone double-freed — the cell's
+# owning walk and x's tree both freed x[0]'s row; alm printed 0 (the
+# read through the nil'd cell answers the zero-render law) and died the
+# exit fatal on all 34 lanes. Model A: the param's cell is
+# contains_tables-clear, x's tree frees the row once, and the nil store
+# through the cell displaces nothing. accept; alm prints 0 and exits
+# clean while the Luas fail at the nil'd upvalue — the oracle is
+# declared lua-fails, each Lua pinning its own failure wording. The
+# zero-render print is the default surface's standing law (D1 ruled
+# keep-the-toggle), not this card's concern.
+alm: accept
+exe: out /^0\n$/
+oracle: lua-fails
+lua54: fails /attempt to index a nil value %(upvalue 'p'%)/
+luajit: fails /attempt to index upvalue 'p' %(a nil value%)/

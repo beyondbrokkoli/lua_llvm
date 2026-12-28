@@ -1,0 +1,26 @@
+# Card 8 · S16 — the arm-gated displacement in a callee, the kept
+# fatal flipped to the keep. The callee's store lives inside an if
+# arm, so Card 5's policy never recorded it as a displacement (only
+# unconditional stores were recorded — the policy that keeps the
+# refusal from becoming a false refusal on gated stores that skip):
+# no call-site borrower fact, no keep plan, no refusal, and the arm's
+# firing side displaced the borrower's row keepless — the released-row
+# fatal, pinned by Card 6 as the shape the mechanism did not handle.
+# Card 8's may-displace fact records the gated store's key without
+# making it a refusal key: the call site claims the borrower at that
+# key, the slot keep plans on the gated store (the envelope is the
+# unconditional keep's — one call site, root extent, sole store to the
+# key, constant key), and the arm's firing side spares the borrower's
+# row (materialized by the store lane, marked detached) for the
+# borrower's byte-gated detached release to free. The keep is harmless
+# when the arm skips — the skip-side twin is param_displace_cond_skip.
+#
+# At HEAD (3bccf7f): exe fatal /store through a released row/ rc 134 on
+# every lane; the Luas print 0 on every lane. After: the store lands,
+# r reads its own spared row, and every lane agrees on 0. A regression
+# to the fatal reds on the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

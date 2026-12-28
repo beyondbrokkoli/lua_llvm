@@ -1,0 +1,13 @@
+# O3.5 · pd_cond_rebind_true (A7b, taken arm) — the conditional keep
+# then a rebind. HEALED by Card P2b: the alias call lands the returned
+# row's site, the store registers the pending death and the rebind
+# `r = {8}` fires it at the rebind site, and the scope-exit free
+# cleans the rest — the leak count is 0 (the untaken arm is
+# pd_cond_rebind_false).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /8\n9/
+luajit: out /8\n9/
+stdout: out /^8\n9\n$/
+matrix: off

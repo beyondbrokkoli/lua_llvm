@@ -1,0 +1,38 @@
+# Card 10 follow-up · the alm_bridge leak class (12-09) — the root
+# rebind of a captured owner to a fresh ctor, with two alias readers of
+# the closure. At HEAD (6ee354d) this leaked exactly 1 allocation at
+# exit on both index bases; the prints were correct, only the free was
+# missed — the leak oracle announces it by count where allocator reuse
+# used to hide it.
+#
+# The mechanism: the closure copies (`h = g`) sever the captured
+# binding — sever_creation_captures poisons it with MOVED_ROOT (the
+# possibly-moved law: after the boxing the outer name's register IS the
+# cell, so reads and stores through it would hit the cell, not the
+# record). The poison erases the shape, so when the rebind `t = {2}`
+# walked it, rebind_death saw no displaced sites and granted nothing —
+# and the old record {1} lost its freer: the cell is a borrower (the
+# rebind demoted it, Card 6's classification), so the env's reclaim
+# stops at the cell and never reaches the content.
+#
+# The fix is two-sided. sever_creation_captures archives the binding's
+# real sites into capture_severed BEFORE the poison erases them;
+# rebind_death consults the archive when the old shape is poison-only
+# and grants the release — whose lowering frees the CELL'S CURRENT
+# CONTENT (the unboxed read-back at the rebind site), exactly the value
+# the poison displaced. A MOVE poison outside the capture sever must
+# never grant (the receiver owns the moved value — `local u = t` moves
+# t's value into u, and freeing it at a later t rebind would
+# double-free), which is why the archive is the capture sever's own,
+# separate from moved_severed.
+#
+# The canonical spelling reads slot 0: the bracket-less ctor's
+# positional entry lands at the default surface's index base on every
+# lane, and the shift moves the read to the Luas' first slot — the
+# arbitation is the same value everywhere. Full arbitration; a
+# regression to the leak reds on the rig's own leak verdict.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /2/
+luajit: out /2/

@@ -1,0 +1,12 @@
+# Card 69: the still-bound law's other faces, pinned in one stdout —
+# (1) 2 1 1, (2) 7 1 1, (3) 7 1 1, the control 7 1 1 nil — against the
+# default lane's 3 1 1 / 8 1 1 / 8 1 1 / 8 1 1 nil, the reserve's
+# stamps (the catalogued len-reserve-base0 law). At ff1fa2e the
+# --len=run lane printed 0 1 1 / 0 1 1 / 5 1 1 / 7 1 1 nil.
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^2%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+nil%s*$/
+luajit: out /^2%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+nil%s*$/
+exe@len=run: out /^2%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+7%s+1%s+1%s+nil%s*$/
+lanes: --len=run

@@ -1,0 +1,49 @@
+# Card 8 · S16 residual — TWO arm-gated stores to the same key. The
+# sole-store guard counts gated stores (fn_key_stores is
+# arm-depth-blind), so the keep plans for neither: a second store
+# would displace the first store's value — a row nobody holds — and
+# the slot keep would spare and detach exactly that orphan (the leak
+# param_displace_double_store's guard exists to prevent). The
+# may-displace policy never refuses (the both-skip spelling of this
+# program is correct and clean), so the firing side stays under the
+# net: the released-row fatal, rc 134, on every lane. The unconditional
+# spelling of the same shape refuses (param_displace_double_store)
+# because its stores are recorded displacements and the hazard is
+# provable; the gated one cannot refuse without false-refusing the
+# skip spelling. A finer lowering (keep the first store, plain the
+# second) needs execution-order facts in the planner — deferred to the
+# lead.
+#
+# AUDITED by Card 28 (D2-rulings.md §4, sub-decision B — not blindly
+# re-pinned): the replacement rows grew to five elements so both gated
+# guards read WRITTEN slots and both stores fire. The pre-split shape
+# rode the amortized tail — the second guard read t[0][3] and t[0][4]
+# of {0, 7} as present-zero, the comparison proceeded to a false skip,
+# and the Luas died comparing nil < nil at the same gate (oracle:
+# lua-fails). Under the split the tail answers ABSENT, so the unaudited
+# guard would trap (`attempt to perform arithmetic on a nil value`)
+# before the comparison — re-deriving the .want to that trap would
+# silently lose the orphan-displace coverage; the enlarged rows keep
+# it instead. The Luas run the enlarged program clean: r still names
+# the original row (they manage no memory), so both print 0. alm's
+# verdict is the exit fatal from the first store's displacement — the
+# released-row fatal graded by the exe pin alone, the
+# param_displace_cond_dyn_key shape (a fatal yields its own verdict;
+# pair: agree holds on the Lua side).
+#
+# Card 54: print(r[0]) is a guarded read — table-has, then the load. The
+# presence test did not consult the poison: it read the released header
+# silently, the stale len answered "present", and only the load died. It
+# consults the poison now and dies first, so the default lane's pinned
+# message is the presence test's. The orphan displacement the case exists for is
+# untouched — it runs inside f, before the read. Not a blind re-pin:
+# the IR order (table-has, then table-get, one row) derives it.
+# Card O3b FLIPPED (12-18): the deferred finer lowering landed — the
+# ownership solve's per-store derivation carries the execution-order
+# facts: the first store's keep spares r's row, the second store
+# displaces the first store's orphan keepless.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

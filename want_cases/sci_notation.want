@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1e%+18\n1e%+14\n0%.0015\n0%.25\n0%.04\n0%.25\n1e%+14\n$/
+luajit: out /^1e%+18\n1e%+14\n0%.0015\n0%.25\n0%.04\n0%.25\n1e%+14\n$/

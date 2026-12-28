@@ -1,0 +1,37 @@
+# Card 30: the border faces under --len=run — the len-mode
+# unification's pin (the case comment in the .lua carries the law).
+# #t is ONE integer read of the header's border field; the len toggle
+# binds the stamping law. The default lane (reserve, base-0) renders
+# the reserved span on faces 1-4 and mid-loop on face 5 — the
+# catalogued len-reserve-base0 law's territory, unchanged by this
+# card (the reserve's stamp dominates the checked high-water, so the
+# fast lane's frozen border is output-identical there). The two
+# --len=run lanes agree with the Luas on every face outright: at
+# base-0 the widened FillProof rides the fast lane (the ctor stamps
+# Reserve law, the reserve stamps the span, and the exit border seal
+# writes the law's own final value — extent - 1, the highest
+# contiguous key); at base-1 the two pre-card defects are gone (the
+# stride fill's FillProof dies at the step-1 contiguity conjunct and
+# the checked lane walks the contiguity frontier to 1; the mid-loop #
+# read kills the FillProof and the checked lane replays the running
+# count 0..7). The bare --index-base=1 lane is graded since Card 31:
+# its faces (8 8 8 4 8x8) are the same reserve-stamp phenomenon at
+# base-1 — the pre-header reserve dominates every face (the amounts
+# shift by the base where the claim mints — u/s/d/m ride the widened
+# bound-1; the t claim dies at admission, its first key lands at
+# physical -1, so its plan reserves the plain bound 8 — and face 2
+# even agrees with the Luas outright, 8 = 8). The entry's closes
+# widened to --len=run alone (the lead's catalog call, granted with
+# Card 31), and the lane rides the per-lane split@ pin anchored by
+# its own exe@ pin — the Anchor Law, because the sibling rule cannot
+# hold here: the base-1 stdout differs from the default lane's.
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^7%s+8%s+1%s+0%s+0%s+1%s+2%s+3%s+4%s+5%s+6%s+7%s*$/
+luajit: out /^7%s+8%s+1%s+0%s+0%s+1%s+2%s+3%s+4%s+5%s+6%s+7%s*$/
+exe@index-base=1: out /^8%s+8%s+8%s+4%s+8%s+8%s+8%s+8%s+8%s+8%s+8%s+8%s*$/
+split@index-base=1: len-reserve-base0
+exe@len=run: out /^7%s+8%s+1%s+0%s+0%s+1%s+2%s+3%s+4%s+5%s+6%s+7%s*$/
+exe@len=run+index-base=1: out /^7%s+8%s+1%s+0%s+0%s+1%s+2%s+3%s+4%s+5%s+6%s+7%s*$/
+lanes: --len=run, --len=run --index-base=1, --index-base=1

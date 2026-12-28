@@ -1,0 +1,14 @@
+# Card 6 · S9.7b — the Index source, FLIPPED by model A (D5 ruled
+# 12-08). The audit's before-state: y borrows x[0]'s row, g captures y,
+# the cell claimed the row its housing also frees — DOUBLE FREE at
+# exit, fatal 34 (the pins live in this file's history and Card 5's
+# receipts). Model A mints the borrower's cell contains_tables-clear,
+# so the cell's walk claims nothing and x's tree frees the row exactly
+# once: accept, agree with both Luas on all 34 lanes, leak-free.
+# The classification story (the five audit shapes, the owning layer)
+# is Card 9's audit record; the model ruling lives in STATUS 5.6.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

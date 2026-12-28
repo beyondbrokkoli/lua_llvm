@@ -1,0 +1,8 @@
+# Card N2 · m1 — the plain single-name decl spelling. `local x = t[100]`
+# parses as a plain LocalDecl (the parser routes only assignment targets
+# through desugar_tuple_assign), and the proven-absent read still feeds
+# an '==' against an Integer: the refusal fires at the eq, not the read.
+# The sibling tuple_absent_eq_tuple pins the multi-name decl spelling —
+# the pair pins that the flow loss is spelling-invariant.
+stable: refuse
+alm: refuse /'==' compares Any with Integer/

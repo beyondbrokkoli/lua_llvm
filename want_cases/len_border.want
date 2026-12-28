@@ -1,0 +1,25 @@
+# The border under --len=reserve with base-0 rows: # renders the
+# reserved span — the stored literal key counts (t[3] = 9 → border 4;
+# measured on every base-0+reserve lane). Lua's border runs the
+# contiguous prefix (3). The old pin (split: base0-rows) named the
+# wrong law — the divergence is the reserve border, not the row base,
+# and it was pardoned on lanes it had nothing to do with.
+#
+# shift: off — the shifted spelling (t[4] = 9) opens a Lua border hole
+# (# is implementation-defined on a holed table), so this case is
+# dialect: the verbatim file on every lane, pinned per surface. The
+# D-shift ruling (pack-shift.md) files this under the out-of-reach
+# law §2 Q3(1): a Frame-S literal spelling on a table whose # is
+# observed (Theorem 1 — the border anchor moves under any slot-exact
+# twin, and the Lua border-picker hazard the t[4] hole already
+# measured); shift: off is this class's lawful home. The
+# len-reserve-base0 law closes on --len=run or --index-base=1 (either
+# present → the lanes agree, measured); it applies to exactly the 8
+# base-0+reserve lanes, and the sibling rule pins their stdout to the
+# default lane's 4 — a wrong answer on one of them still reds.
+shift: off
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /3/
+luajit: out /3/

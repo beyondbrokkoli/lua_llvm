@@ -1,0 +1,5 @@
+alm: accept
+exe: agree
+lua54: out /3/
+luajit: fails /unexpected symbol near '/'/
+pair: agree

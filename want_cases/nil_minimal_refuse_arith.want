@@ -1,0 +1,9 @@
+# Card 13d: the type ripple of an absent read — '+' refuses (the
+# dialect has no Any arithmetic). Since the flip the default surface IS
+# the nil surface: the refusal is the default lane's own graded pin.
+# The '<' line shares the law.
+alm: refuse /'%+' requires numeric operands/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value %(field 'integer index'%)/
+luajit: fails /attempt to perform arithmetic on a nil value/
+lanes: --nil=minimal

@@ -1,0 +1,12 @@
+# Card 68, D4: the far-sparse fallback. A key far beyond the table's
+# extent reads back, its neighbours are absent, and the table's own
+# extent is untouched — on an empty table and on a filled one. Every
+# lane answers the Luas outright. (The housing of a park is not
+# observable from a program's output; this pins the fallback's
+# behaviour, not the envelope's arithmetic.)
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1%s+nil%s+nil\n7%s+2999%s+nil%s+nil\n$/
+luajit: out /^1%s+nil%s+nil\n7%s+2999%s+nil%s+nil\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

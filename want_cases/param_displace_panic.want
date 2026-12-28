@@ -1,0 +1,29 @@
+# Card 6 · S9.1/S9.2 — per-call param alias sets; the refusal yields.
+# The call site records, for every call whose callee displaces a param,
+# which of the callee's displaced keys a live borrower claims at that
+# site. The callee's displacement store plans a slot keep when the
+# callee has exactly one call site, in the root extent, not loop-nested,
+# and that site's scan claims the key: the store materializes the
+# displaced row (table-get) and passes it as the keep, the runtime marks
+# it detached, and the borrower's own scope exit frees it through the
+# detached lane. Without the detached marking the row leaks (measured:
+# 1 allocation leaked at exit before the marking landed) — the marking
+# is what routes the borrower's free through alm_tbl_free_detached.
+# The one-site/root-extent rule is the sound envelope: a callee shared
+# by several sites, or called in a loop, would on its second execution
+# displace the row the first call stored — a row nobody holds — so the
+# keep must not fire there; Card 5's refusal stays for those shapes.
+# Card 5's refusal now yields exactly when the keep is planned and
+# refuses otherwise; the refusal itself is judged in the interleave
+# pass, after the keep planning has converged.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1 — the keep's correctness (the row survives the call and
+# prints its own content) is Lua-checked on every lane, and exe: agree
+# re-derives the default lane every run. The old pair-none hole (the
+# printed value checked by nothing but alm's own frozen pin) is closed.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

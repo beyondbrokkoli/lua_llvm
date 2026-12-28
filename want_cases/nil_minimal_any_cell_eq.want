@@ -1,0 +1,17 @@
+# Card 25 (Q6): the Table<Any> nil-tag probe face — the stored nil is
+# testable. A present cell holding ALM_ANY_NIL (the nil_read consume's
+# store) answers the probe and the mixed reduction exactly as the Luas
+# answer nil == nil's true: the diamond's present path inspects the
+# loaded cell against ALM_ANY_NIL with alm_any_eq (zero new runtime
+# symbols). Since the flip the default surface IS the nil surface, so
+# every lane agrees outright (exe: agree) — the Card 21 residual's
+# false answers are gone. The base-1 lane rides the shift (base
+# parity, the eq probe's
+# law): t[3] and u[3] stay absent, a[1] takes the nil store, every
+# answer is slot-independent.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /true/
+luajit: out /true/
+lanes: --index-base=1

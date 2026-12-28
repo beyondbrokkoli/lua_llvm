@@ -1,0 +1,13 @@
+# O3.5 · pd_shadow_name_dedup (P3_shadow) — the inner borrower's name
+# shadows an outer binding the legacy frees. HEALED by Card P2b: the
+# alias call lands the returned row's site, the do-exit free follows
+# (the exact per-exit-site dedup keeps the inner death and the outer
+# free untouched), and the leak count is 0 — the P3_shadow residual is
+# gone.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1\n1/
+luajit: out /1\n1/
+stdout: out /^1\n1\n$/
+matrix: off

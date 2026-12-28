@@ -1,0 +1,40 @@
+# Card 32: the row-valued fill faces — the exit seals aimed at the
+# fills whose stores carry rows (the case comment in the .lua carries
+# the law). The birth store t[i] = {...} rides the pre_header route
+# (row_reserve false), so Card 29's len seal already fired for the
+# no-read shapes — the card's finding; the gap was the border face:
+# the FillProof's sole_writer conjunct refused every row-valued claim,
+# keeping the whole family on the checked lane under --len=run. Card
+# 32 drops that conjunct (the second-store face it also guarded is
+# other_writes' jurisdiction) and adds the border_kills ledger (the
+# rebind/shadow and conditional-store kills; the cell-read kills stay
+# the len seal's alone). The case rides the materialization under
+# Per-Table Frame Coherence (Cards S1/S2): Frame A — t, u, s, m, w,
+# the five #-observed tables (every dynamic access unmarked; t's
+# bound probe holds base-exact with --@ so the twin probes the exact
+# bound), Frame S — the inner rows r and s[p] (their literal
+# row-origin stores travel, exercising base-1 physical slot 0, and
+# the colliding dynamic reads carry the [(b)] travel mark). Every
+# face reads the same slot on every lane and agrees with the Luas
+# outright.
+# The default lane renders the reserved span on the five # faces — the
+# catalogued len-reserve-base0 law's territory (the Card 31 widening
+# covers both row bases); the value faces agree. The two --len=run
+# lanes agree with the Luas on every face: at base-0 the ctor-entry
+# and body-local fills ride the fast lane with both exit seals (the
+# read-killed shape and the stride stay checked — the honest kills,
+# outputs unchanged); at base-1 the admission refuses the entry-0
+# fills and the key-1 fill rides the fast lane with both seals — the
+# unification face. The outputs are stable across the card (the
+# checked lane was already Lua-correct); the delta is the lane,
+# measured in the IR (5 checked birth stores and 0 border seals
+# before; the promoted ctors, the bare arms and both seals after —
+# the default lane's IR byte-identical).
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^7%s+true%s+3%s+2%s+5%s+2%s+1%s+8%s*$/
+luajit: out /^7%s+true%s+3%s+2%s+5%s+2%s+1%s+8%s*$/
+exe@len=run: out /^7%s+true%s+3%s+2%s+5%s+2%s+1%s+8%s*$/
+exe@len=run+index-base=1: out /^7%s+true%s+3%s+2%s+5%s+2%s+1%s+8%s*$/
+lanes: --len=run, --len=run --index-base=1

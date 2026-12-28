@@ -1,0 +1,23 @@
+# Card 10 · S16 — the nested closure sharing the cell, the alias-base
+# spelling. q is boxed into a capture cell (g reads it), which at HEAD
+# changed nothing about the defect: the store through the alias
+# lowered keepless (no ghost, no claim, no keep) and the read through
+# the cell died the released-row fatal, rc 134, on every lane.
+#
+# After the alias fix the store's root keep path finds q through the
+# alias-copied cell ghost and plans Keep::Name(q); the keep's row
+# register resolves through the cell — the unbox the read path already
+# rides (read_var's load_cell_local) — and the runtime spares the row
+# at the store, marking it detached. q's release rides the detached
+# lane through the param-borrower routing (Card 9's exits lane): the
+# borrower ghost is chained to the param's cell ghost, so the release
+# never fires as a plain free of a row whose housing the callee cannot
+# see.
+#
+# Full arbitration under shift routing; a regression to the
+# released-row fatal reds on the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

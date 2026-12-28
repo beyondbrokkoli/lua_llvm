@@ -1,0 +1,4 @@
+alm: refuse /Expected RightParen, got Some%(Identifier%("x"%)%)/
+oracle: lua-fails
+lua54: fails /malformed number near '0x'/
+luajit: fails /malformed number near '0x'/

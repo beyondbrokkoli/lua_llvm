@@ -1,0 +1,7 @@
+# Card N2 · n1 — the desugar-riding spelling: the assignment's value
+# temps carry t[100]'s value (Any) into the Integer local, and the
+# refusal fires at the ASSIGNMENT line — a different wording and a
+# different line than the decl spellings (the temp path dies at the
+# store, not at a later eq).
+stable: refuse
+alm: refuse /type conflict — Integer vs Any/

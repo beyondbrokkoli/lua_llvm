@@ -1,0 +1,5 @@
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+oracle: lua-fails
+lua54: fails /bad 'for' limit %(number expected, got nil%)/
+luajit: fails /'for' limit must be a number/

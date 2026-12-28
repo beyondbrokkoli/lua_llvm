@@ -1,0 +1,8 @@
+alm: accept
+exe: out /^loaded ok\n$/
+oracle: lua-fails
+lua54: fails /module 'ffi' not found:/
+luajit: fails /cannot open shared object file/
+matrix: minimal
+lib: _nan64_boundary_lib.lua
+liberr: /%(len=5, esize=8/

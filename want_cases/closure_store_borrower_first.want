@@ -1,0 +1,17 @@
+# Card 7 companion — the borrower declared before the closure.
+# The same defect class measured from the other side: the walk reaches
+# the call site with the borrower live, but Card 6's planner only
+# mapped params, so an upvalue store had no claim to consume and the
+# call refused. The upvalue claim recording (capture-depth resolved)
+# covers this shape with no extra mechanism; it is pinned beside the
+# defect case to hold the planner's independence from the borrower's
+# declaration order. Same envelope, same yield predicate as
+# closure_store_later_borrower.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

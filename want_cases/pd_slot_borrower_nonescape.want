@@ -1,0 +1,12 @@
+# O3.5 · pd_slot_borrower_nonescape (A8) — the BoxedBorrower keep whose
+# box teardown covers nothing (PF-O35-SLOT). HEALED by Card P2b: the
+# alias call lands the returned row's site, the Slot-shaped pending
+# death (Fix #4) fires at r's scope exit, and t's own free follows —
+# the A8 residual is gone.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/
+stdout: out /^1\n$/
+matrix: off

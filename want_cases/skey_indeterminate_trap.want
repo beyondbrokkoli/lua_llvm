@@ -1,0 +1,10 @@
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+# Card 40: the pre-fatal stdout pinned — the run's kind is fatal;
+# stdout: grades the lines it printed first. The `2` is the HIT-path
+# honesty pin: the skey trap fires on the string-map miss only, never
+# on a present key.
+stdout: out /^2\n$/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value %(field '%?'%)/
+luajit: fails /attempt to perform arithmetic on a nil value/

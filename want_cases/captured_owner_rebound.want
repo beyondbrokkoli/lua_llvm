@@ -1,0 +1,18 @@
+# Card 6 · S9.7b — a captured owner rebound to another owner's table,
+# flipped by model A. Before (Card 5's pin): y owns {3, 4} and is
+# captured; the rebind y = x[0] stores a row x's housing tree still
+# owns into the owning cell — the cell's walk freed it at exit after
+# x's tree did. Model A: the rebind demotes the binding (any rebound
+# name's cell is non-owning), so the rebind's own planned free
+# (rebind_frees, the grant lane) fires UNBOXED through the cell's slot —
+# the outgoing {3,4} dies at the rebind exactly once — and the incoming
+# borrowed row is never claimed by the cell; x's tree frees it. Two
+# neighbors measured clean at HEAD and recorded in Card 5's receipts:
+# the whole-housing move (y = x) transfers ownership, and a fresh-ctor
+# rebind displaces exactly once. accept + agree on all 34 lanes,
+# leak-free.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

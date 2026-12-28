@@ -1,0 +1,27 @@
+# Card 10 · S16 — the nested closure sharing the cell, the ICE. The
+# store is the DIRECT param store (no alias): at HEAD the COMPILER
+# itself aborted — the return arm's escape-keep gate called ptr_of on
+# the return's value register, a scalar (the read `g()[0]` lowers to
+# an Int register), and ptr_of panics on a repr mismatch instead of
+# returning Err — the letter's own "a scalar return skips it entirely"
+# gate was dead code that panicked on its intended skip path
+# (bridges.rs:80, the repr law). An ice is red on every lane and
+# cannot be pinned, so the shape had to heal, not pin.
+#
+# The gate now reads the variant: a scalar return escapes nothing, so
+# the keep-frees fire with their own planned keeps alone and the
+# detached release rides its own lane; the escape keep (the returned
+# row's register) exists only when the return carries a row. The
+# walk's reach for the return is the CALLEE's (the call's ret reach),
+# which over-approximates the row escape; the escape skip is what
+# makes that harmless — and for a scalar return nothing escapes, so
+# the skip is simply absent. The detached release through the boxed
+# borrower fires on the return path (the ret-path lane, unboxed).
+#
+# Full arbitration under shift routing; a regression to the ice reds
+# every lane.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

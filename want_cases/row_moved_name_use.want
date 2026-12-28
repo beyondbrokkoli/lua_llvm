@@ -1,0 +1,23 @@
+# Card 3 · S10-d family — documented refusal, not a defect.
+# The move law: a row move-store (b[0] = r) hands the header to the
+# destination; the source name goes MOVED. Reads and stores through a
+# possibly-moved name are rejected at compile time rather than racing
+# the handoff at runtime. Sound under one-row-one-owner: the row r
+# named now lives in b, and r's type is Pending, not a second owner.
+# Relaxing needs a multi-owner row story (S10-c) — a D-level item,
+# not a card.
+#
+# Default-lane message (verbatim):
+#   'r' may be moved here — table reads and stores through a
+#   possibly-moved name are rejected at compile time
+# The message is lane-stable under shift routing: the base-1 lanes run
+# the shift-up, where the keys are literals on both bases and the move
+# law fires first everywhere (measured byte-identical first lines on
+# the default lane and --index-base=1; the old not-lane-stable note
+# described feeding the 0-based text to 1-based lanes, which the
+# routing no longer does).
+# (Pattern pins run in Lua-pattern mode: a hyphen in the message is a
+# magic quantifier; only the rig's --freeze escapes it. Recorded here
+# for the next hand-pin.)
+stable: refuse
+alm: refuse /'r' may be moved here — table reads and stores through a possibly%-moved name are rejected at compile time/

@@ -1,0 +1,35 @@
+-- Tier 3b-iv (nil-presence-design §2, the typed-consumer row): the
+-- trap's unary face. -t[j] is arithmetic on the read — the same crash
+-- consumer class the numeric pairs own (Card 16) — so the walk's
+-- UnOp::Neg arm records its direct operand in trap_read_candidates
+-- (--nil=minimal only, Expr::Index gate). Everything downstream rides
+-- unchanged: the evaluation subtracts nil_reads (a proven-absent
+-- operand types Any and refuses at the checker — "unary '-' requires a
+-- numeric operand"), and the lowerer's Index arm consumes trap_reads
+-- regardless of which consumer recorded the node, so the guarded load
+-- (alm_tbl_get_trap) mints here exactly as it does under a numeric
+-- pair. The runtime's NIL_ARITH wording is already Lua-exact for -nil,
+-- so zero IR, runtime, or rt_abi movement. On the default surface the
+-- read still renders 0 and the negation proceeds — the zero-render
+-- law's own jurisdiction, pinned here as the law's output. Under
+-- --nil=minimal the compile accepts and the run dies the Lua-worded
+-- fatal; the Luas fail the source outright (t[j] is nil in their
+-- 1-based reading), so the case declares oracle: lua-fails and the
+-- per-lane pins carry the grading (criterion 6's machinery). The
+-- trap's universe rides verbatim from Card 16 (nil_minimal_oob_trap):
+-- the predicate is the written dense extent (span_len — Card 28's
+-- cap/span_len split: the growth tail and the reserve hole left the
+-- silent class with that card, reads past the written extent trap) —
+-- what stays silent is the INTERIOR dense gap (A1 F2: a never-written
+-- cell and a cell written zero are bit-identical); sparse-mode tables
+-- are exact. Only the negation's
+-- DIRECT operand records: -f(t[j]) is a Call, not an Index — f(nil) is
+-- legal Lua that may return a number without arithmetic on its arg.
+-- Field (-t.k) stays out everywhere (the str lane's key-lane check
+-- eats a dot read). The store face landed beside it
+-- (nil_minimal_store_trap — the IndexAssign arm records the direct
+-- RHS read into the split set trap_store_reads, alm_tbl_get_trap_store
+-- mints with the store-worded fatal).
+local t = {10, 20}
+local j = 100
+print(-t[j])

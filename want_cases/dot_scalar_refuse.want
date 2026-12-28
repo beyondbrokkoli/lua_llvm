@@ -1,0 +1,6 @@
+# Card 1 companion: a dot read on a scalar stays refused on every lane.
+# The refusal is the checker's (Type Error class); the message core is
+# shared with the Index twin's "cannot index" law family. Do not widen:
+# the Index twin refuses this shape too ("cannot index Integer").
+alm: refuse /dot access needs a record or the ffi surface, got Integer/
+stable: refuse

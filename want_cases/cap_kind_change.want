@@ -1,0 +1,13 @@
+# Card 3 (S11.1) — the card's named shape: a kind-changing store to a
+# directly captured binding. The closure body sees the capture at its
+# definition-site type (Card 11's capture_tys, stamped at bind_function
+# from the pre-statement walk snapshot — correct at the root-level
+# creation), so the store unifies Integer vs Boolean and refuses with
+# the root law's wording. At the card's cut (5a142dd) this aborted at
+# src/lowerer/bridges.rs:361; Card 11's stamping already refuses it at
+# the Card 6 baseline — this pin holds that verdict on every lane.
+# The root form rides beside it as the control (cap_kind_change_root);
+# the one-closure-deeper form is the live defect this card fixed
+# (cap_kind_change_deep).
+alm: refuse /type conflict — Integer vs Boolean/
+stable: refuse

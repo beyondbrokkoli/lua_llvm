@@ -1,0 +1,13 @@
+# Tier 3b: the box-on-exit face (the Table<Any> store) — the case
+# comment in the .lua carries the full law, including the routing half
+# of Card 19's destination gate (the Any destination routes to
+# box-on-exit, never a fatal trap). Since the flip the default surface
+# IS the nil surface: it agrees with the Luas outright (nil, then the
+# present copy control's 10 — exe: agree). The base-1 lane rides the
+# shift (base parity, the eq probe's law).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /nil/
+luajit: out /nil/
+lanes: --index-base=1

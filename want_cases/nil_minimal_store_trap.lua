@@ -1,0 +1,42 @@
+-- Tier 3b-iv (nil-presence-design §2, the typed-consumer row): the
+-- trap's store face. A store `t[i] = u[j]` whose RHS read is
+-- Indeterminate is a typed consumer of the read — the same consumer
+-- class the numeric pairs own (Card 16) — but with a worse failure
+-- mode: the zero-fill miss does not stay local, the store LANDS it.
+-- The fake zero poisons the destination cell and corrupts its border
+-- (the Luas store nil, which renders nil forever after); the read's
+-- own silent zero becomes a persistent wrong value. So the walk's
+-- IndexAssign arm records the RHS read before the store lands
+-- (--nil=minimal only, Expr::Index gate), and the lowerer mints the
+-- store trap (alm_tbl_get_trap_store) INSTEAD of the plain get: the
+-- fatal fires on the READ, before any store — the runtime mirror of
+-- nil_minimal_refuse_store's compile-time law (a homogeneous Table<T>
+-- cannot store nil; trapping the Indeterminate RHS is that law's
+-- dynamic-key face, since compile-time refusal would break valid
+-- dynamic-index copy loops). Table<Any> destinations stay OUT (Q10's
+-- amendment): they hold ALM_ANY_NIL, so a nil RHS is expressible alm
+-- routing to Card 20's box-on-exit, never a fatal. On the default
+-- surface the read still zero-fills and the store lands 0 — the
+-- zero-render law's own jurisdiction, the catalogued
+-- zero-render-absent split. The Luas print nil (they store nil), so
+-- the pair agrees and no oracle is needed; the toggle lane is pinned
+-- by its own pins (criterion 6's machinery). The trap's universe
+-- rides verbatim from Card 16 (the design's own len predicate against
+-- the written extent — presence-exact since Card 34's contiguous-write
+-- law; sparse-mode tables are exact). Only the DIRECT RHS records: t[0] = f(t[j]) is a
+-- Call (f(nil) is legal Lua), t[0] = -t[j] rides the unary face's own
+-- record (Card 18 — the arith wording fires, Lua-exact for -nil, and
+-- the store never lands). Field stays out everywhere (the str lane);
+-- a str-key READ downgrades to the plain get (no skey trap symbol —
+-- Q11's gate keys the mint on the READ's own key lane), so `t.k =
+-- u.k` rides the plain get, while `t.k = u[j]` still traps: the READ
+-- rides the int lane and the nil would poison t.k the same way. The
+-- ptr face is wired (measured): Str destinations and row-cell
+-- destinations mint the store trap on the esize-8 lane (the trap core
+-- is face-agnostic); the absent-row spellings refuse at the walk
+-- today (the birth-site law), so the row face rides present copies
+-- only until Trap 3's cleanup card.
+local t = {10, 20}
+local j = 100
+t[0] = t[j]
+print(t[0])

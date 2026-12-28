@@ -1,0 +1,24 @@
+# Card 10 · S16 — the nested closure sharing the cell, the ICE through
+# the upvalue route. Same defect, same gate: the store through the
+# captured binding displaced the row under q, the return `g()[0]`
+# lowered to a scalar register, and the return arm's escape-keep gate
+# panicked the compiler (bridges.rs:80) instead of skipping — the ice
+# verdict, red on every lane, unpinnable.
+#
+# After the gate reads the variant the shape accepts: the store's keep
+# spares q's row (the root keep path finds the borrower through the
+# direct upvalue read's ghost), the release fires through the unboxed
+# row on the return path, and the owner cell's own walk frees the
+# record's tree once at the caller's exit — the upvalue's cell owns
+# the record (its initializer is its own construction, Card 6's
+# classification), which is exactly what made the alias-base spelling
+# of this shape double-free at exit (alias_base_upval_exit_
+# double_free, the pinned fatal).
+#
+# Full arbitration under shift routing; a regression to the ice reds
+# every lane.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

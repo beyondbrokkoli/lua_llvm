@@ -1,0 +1,15 @@
+# Card 80 — the Field-read spelling joins the possibly-moved law.
+# A row store moves its source name; reads through the moved name are
+# refused at compile time. The pinned law (`row_moved_name_use`)
+# carried the Index face only — `check_uses`'s `Expr::Field` arm was
+# empty, so `u.v` compiled and the vacated binding answered 0 where
+# real Lua prints 1 (the audit #2 rider's silent wrong value; the
+# append-path twin, no park and no call boundary needed). The fix
+# wires the Field arm to `check_table_use` exactly as `Expr::Index`;
+# the Index twin `u["v"]` refused all along (the A/B that named the
+# arm). The message is lane-stable: the move law fires before any
+# lane materialization matters.
+# (Pattern pins run in Lua-pattern mode: a hyphen in the message is a
+# magic quantifier; only the rig's --freeze escapes it.)
+stable: refuse
+alm: refuse /'u' may be moved here — table reads and stores through a possibly%-moved name are rejected at compile time/

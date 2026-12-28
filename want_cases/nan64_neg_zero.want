@@ -1,0 +1,14 @@
+# NaN64 (Card 15): IEEE equality says -0.0 == +0.0 (Ruling 2, design
+# §2, §10). The negative zero rides the neg path (fneg — a LoadFloat
+# of the -0.0 literal is asserted away, since fadd 0.0, X answers
+# +0.0), packs through any_pack_float, and compares against the +0.0
+# cell: pre-15's raw i128 compare answered false, NaN64 answers true,
+# and both Luas answer true — the eq line agrees everywhere. The
+# cell's own print is the rendering split, hand-measured per lane:
+# alm "-0", lua5.4 "-0.0", luajit "-0". Before: accept, and the pin is
+# new.
+alm: accept
+pair: split
+exe: out /^true\n%-0\n$/
+lua54: out /true%s+%-0%.0/
+luajit: out /true%s+%-0/

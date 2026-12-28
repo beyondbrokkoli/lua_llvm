@@ -1,0 +1,13 @@
+# Card 2 companion: a second read of a displaced row was refused —
+# the row the slot housed was displaced by the store; the new read is
+# a different row, but the walk cannot prove r dead before s is born,
+# and the single-owner law refused instead. HEALED at O7 (the Step-4
+# deferred adjudication): the walk records the would-be refusal and
+# continues; the builder adjudicates on the solve's own store events —
+# a recorded store displaced the owner's row (displaced-with-keep,
+# the owner still holds it) and the new read names the store's fresh
+# occupant, a disjoint row — so the single-owner violation does not
+# exist and the refusal retracts. The control (skey_same_field: no
+# store, one live row, two readers) still refuses byte-identically.
+alm: accept
+exe: agree

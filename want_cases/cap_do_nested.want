@@ -1,0 +1,8 @@
+# cap_do_nested — the s4 shape, the no-shadow regression guard: the
+# capture resolves through the shadowed map when no raw-index binding
+# matches; green before and after the capture_owner fix.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^10\ndone\n$/
+luajit: out /^10\ndone\n$/

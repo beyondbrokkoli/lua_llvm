@@ -1,0 +1,27 @@
+# Card 6 · S9.2 — the read-out dual: the returned row inherits the
+# callee's borrow context. g's body is `return t[0]` — a read through an
+# alias-free param mints no ghost inside the callee, so the caller's
+# binding carried no borrow context and Card 5's scan could not see it
+# (the exe fatal this case pinned through Card 5). The walk now records,
+# per literal, which params a return reads and with which keys; at the
+# call the result is shaped as the fiction read of the argument's cell:
+# a ghost minted over the argument's record with the read's key, typed
+# by the argument's element (the callee's param is type-blind inside its
+# own body — the fiction supplies the row type the lattice needs).
+# The summary is minted only when every return of the callee is such a
+# read and the body ends in the return: a fall-through or any other
+# return makes the summary impure and no ghost is minted — the call
+# might return something else, and a ghost over a row the binding does
+# not hold is a lie the keep would later leak through.
+# With r carrying the context, f(a)'s displacement scan claims the cell,
+# the slot keep fires (the one-site rule holds here), and the row
+# survives the call.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1 — the fiction-read ghost's correctness is Lua-checked on
+# every lane; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

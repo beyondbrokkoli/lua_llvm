@@ -1,0 +1,12 @@
+# NaN64 (Card 15): the locked cross-tag law — Int == Flt stays false
+# (Ruling 2's per-kind table, design §2, §10). 5 and 5.0 pack into
+# adjacent Any cells with different tags; the bitwise eq answers false
+# and ~= answers true. The Luas cross the int/float line (5 == 5.0 is
+# true there), so the divergence is the catalogued int-flt-cross-tag:
+# the dialect's strict numeric separation, pinned so a future dialect
+# card must consciously move it. Before: accept, and the pin is new.
+alm: accept
+split: int-flt-cross-tag
+pair: agree
+lua54: out /true%s+false/
+luajit: out /true%s+false/

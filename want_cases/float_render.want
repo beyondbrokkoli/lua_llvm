@@ -1,0 +1,5 @@
+alm: accept
+pair: split
+exe: out /^0%.3\nnan\n$/
+lua54: out /0%.3/
+luajit: out /0%.3/

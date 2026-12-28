@@ -1,0 +1,30 @@
+# nan64_coro_any_neg — Card 61's mint per NaN64-design.md §10. The
+# driver loads the resident module (the lib: pre-build), creates the
+# async lane, and resumes it with a row seeded to Any by a boundary
+# read (args[9] = arg[0] — the single store that fixes the row's elem
+# to Any without an adoption conflict) before the mixed payload lands:
+# args[0] = -1, args[1] = 2.5, args[2] = "hi". The callee's entry row
+# is boundary-Any (kind 4) and the caller's row is Any (in_kind 4), so
+# §6.1 arm 1 forwards the cells verbatim: -1 prints -1 — the negative
+# Int through the coroutine boundary, NOT the subnormal Float decode
+# pre-15 died of — and 2.5 / hi keep their Float/Str tags (the same
+# arm's Float/Str faces). The completed lane's resume answers the
+# drain word 0x0005_0000_0000_0000 = 1407374883553280, printed as a
+# plain int (the drain-word law's positive face; the yield-side
+# refusal is async_yield_drain_word_panics). The lib: pre-build's
+# boundary probe runs the body once with an empty args row (its three
+# nil prints are pre-build stderr/stdout, not the case's stdout) and
+# reports the entry row's esize — 8, the NaN64 Any-row width — the
+# liberr pin's subject. The Luas fail the source outside the lane
+# (lua5.4 has no ffi module; luajit's cannot open the .so from the
+# repo root), so the oracle rides along and alm's stdout pins
+# outright — the nan64_boundary_esize pattern. matrix: minimal keeps
+# the two-stage build to the default lane.
+alm: accept
+exe: out /^-1\n2%.5\nhi\n1407374883553280\n$/
+oracle: lua-fails
+lua54: fails /module 'ffi' not found:/
+luajit: fails /module 'async' not found:/
+matrix: minimal
+lib: _nan64_coro_lib.lua
+liberr: /alm_exec returned a table %(len=0, esize=8/

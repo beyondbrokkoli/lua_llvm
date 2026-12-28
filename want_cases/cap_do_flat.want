@@ -1,0 +1,8 @@
+# cap_do_flat — the flat env-construction twin of cap_do_shadow:
+# same caller shadow, factory-top-level closure; red at fd071d4
+# (999 999), identity resolution prints 10 then 999.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^10\n999\n$/
+luajit: out /^10\n999\n$/

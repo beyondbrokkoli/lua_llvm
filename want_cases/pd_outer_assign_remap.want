@@ -1,0 +1,12 @@
+# O3.5 · pd_outer_assign_remap (A6c3) — the kept row escapes its scope
+# by assignment. HEALED by Card P2b: the alias call lands the returned
+# row's site, the assignment remap re-keys the pending death onto y,
+# and the row's single free follows the row — the A6c3 family residual
+# is gone.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/
+stdout: out /^1\n$/
+matrix: off

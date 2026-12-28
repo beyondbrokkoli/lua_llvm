@@ -1,0 +1,10 @@
+# Card 13d, Trap 2: storing a proven-nil into a homogeneous table
+# refuses cleanly at the checker (unify(Integer, Any)) — the walk's
+# element verdict is frozen, so the store can never reach the
+# lowerer's store_value and panic. Since the flip the default surface
+# IS the nil surface: the refusal is the default lane's own graded pin
+# (the same report the combined --dynamic=minimal lane tallies).
+alm: refuse /type conflict — Integer vs Any/
+lua54: out /nil/
+luajit: out /nil/
+lanes: --dynamic=minimal

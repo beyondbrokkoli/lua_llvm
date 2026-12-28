@@ -1,0 +1,16 @@
+# Card 4 (S11.2) — the fatal half this card fixed: the same nil store
+# with a live borrower. The walk's drop_reference plans the release
+# with r as a keep (`frees: keeps: r`), but the lowerer's cell route
+# never consumed the fact — the runtime's row-face store reclaimed the
+# housing keepless and r's row died `store through a released row` (rc
+# 134, the old S9.5's fatal half in its nil-store spelling). The fix:
+# the cell route consumes the free fact — an owning cell's release is
+# the store's own reclaim, so the keeps ride the store (table_set_keep,
+# alm_tbl_set_row_keep); the runtime frees the housing except r's row.
+# accept + agree on all 34 lanes, leak-free. The non-owning halves are
+# nil_through_closure_retread / _nokeep.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /5/
+luajit: out /5/

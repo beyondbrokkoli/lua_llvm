@@ -1,0 +1,29 @@
+# Card 10 · S16 — the param-rebind residual (Card 9's breadcrumb #2,
+# measured byte-identical through Card 9). The callee rebinds its
+# param to another record (`t = b`) and stores through it: at HEAD the
+# body's scope-exit site free fired on b's record — the walk cannot
+# see the caller's ownership — and the caller's own binding death
+# freed it again: prints 1, then the exit DOUBLE FREE, rc 134, on
+# every lane. The type-compatible faces matter: b must match the
+# param's incoming face (a {7} row behind a table), or the rebind
+# refuses earlier under the standing type law.
+#
+# The fix is the breadcrumb's own direction: a param never owns — the
+# rebind's incoming record's real sites (the ones the body did not
+# mint, fn_body_sites) are marked borrowed per fn, and the body's
+# scope-exit free never fires on them; the caller's own binding death
+# frees the record exactly once. The old value's release at the
+# rebind already filtered the param's cell ghost (Card 9's exclusion),
+# so both sides of the rebind now leave the caller's records to the
+# caller. The site-level filter is the law, not a name-level one: any
+# binding in the callee's scopes carrying a borrowed site spares it
+# (the caller owns the tree), which keeps alias-of-borrowed-record
+# spellings leak-free too.
+#
+# Full arbitration under shift routing; a regression to the exit
+# DOUBLE FREE reds on the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

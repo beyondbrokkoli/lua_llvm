@@ -1,0 +1,9 @@
+# Card O2.5 (the audit's S4d; F1): the while-body twin of the
+# nested-rebind miss (rc 134 DOUBLE FREE at the cut SHAs). The
+# declaring-depth lookup keys the C-1 suppression wherever it runs.
+# C-5 order law (sever order): the read precedes the creation.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/

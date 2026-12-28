@@ -1,0 +1,12 @@
+# O3.5 · pd_escape_tbl (A3b) — the pending death's row escapes into a
+# table-housing store. HEALED by Card P2b (the LocalDecl fn_ptr
+# propagation): the alias call `m2()` now lands the returned row's site
+# on `t`, so the do-exit planner sees the row and frees it (with its
+# housed {9}) at the do pop — the A3b family residual is gone.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/
+stdout: out /^1\n$/
+matrix: off

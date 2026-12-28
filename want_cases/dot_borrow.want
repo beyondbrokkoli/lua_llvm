@@ -1,0 +1,12 @@
+# The dot read borrows the record's row; r reads its own content.
+# Fully arbitrated under shift routing: the Luas run the shift-up
+# (print(r[1]) — a real slot on their side) and print 1. The old
+# base0-rows and zero-render-absent splits were artifacts of feeding
+# the verbatim 0-based text to 1-based lanes; the shifted spelling
+# reads a real slot under both bases, so there is no divergence left
+# to excuse. exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

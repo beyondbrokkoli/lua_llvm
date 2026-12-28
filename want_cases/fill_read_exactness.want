@@ -1,0 +1,16 @@
+# Card 33: the mid-loop-read exactness upgrade — the len seal's
+# any-read kill made exact (the case comment in the .lua carries the
+# full law). The default surface agrees with the Luas outright
+# (exe: agree — the whole-run arbiter): the ahead-read fill's probe
+# counts 8 under the sealed shape's stale extent exactly as under the
+# running one, the same-key-read fill's tripwire prints the honest
+# values (the kill stands), and the before-store ahead read rides the
+# post-scan resolve. The base-1 lane is byte-identical (measured): the
+# spare's algebra is base-agnostic (k_s = -1 there, the ahead read's
+# k_r = 1 still clears it), the same-key read still kills.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /8/
+luajit: out /8/
+lanes: --index-base=1

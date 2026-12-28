@@ -1,0 +1,14 @@
+# Card 6 · S9.7b — a store through the captured borrower, flipped by
+# model A. Before (Card 5's pin): y borrows x[0] (itself a housing of
+# rows); g captures y and y[0] = {9} inside the closure displaces {1} —
+# and the cell's owning walk freed x[0]'s row that x's tree frees again.
+# Model A: the cell walks nothing; the store's displacement empties the
+# slot it displaces (the tree never re-frees what it does not hold), and
+# x's tree frees its row once. accept + agree on all 34 lanes,
+# leak-free. The root spelling without the closure was always clean —
+# the cell was the whole defect.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /9/
+luajit: out /9/

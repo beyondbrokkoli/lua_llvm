@@ -1,0 +1,19 @@
+# Card 7 companion — the envelope's boundary, held.
+# Two call sites for the same displacing closure: the second call's
+# store would displace the row the first call's keep spared — a row
+# nobody holds — so the keep must not fire, and Card 5's refusal
+# stands at the hazardous sites. This is Card 6's one-site rule
+# inherited by the upvalue route; the loop-nested call refuses by the
+# same clause (call_site_once) and is measured in the card's commit
+# rather than pinned beside this case. Measured at 9c403a4 and after:
+# the refusal is identical on both sides of the card.
+alm: accept
+exe: agree
+lua54: out /^1\n1\n$/
+luajit: out /^1\n1\n$/
+
+# Card O5 FLIPPED (12-18): the PF-4 pure-proof acceptance — the walk's
+# recorded-displacement refusal predates the solve; the solve's per-store
+# keep spares the borrower, so the refusal has no reason left. The finer
+# lowering: the first store keeps the borrower's row, the later
+# displacement takes the keepless orphan. Healed run: out 1 1, leak 0.

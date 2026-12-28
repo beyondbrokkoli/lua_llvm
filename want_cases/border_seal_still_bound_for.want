@@ -1,0 +1,12 @@
+# Card 69: the still-bound law on the numeric-for spelling, graded on
+# the inclusive-limit surface (the Luas' own for law): the --len=run
+# lane answers 7 1 1 (5 1 1 at ff1fa2e). The default lane runs the
+# exclusive for law — two outer entries, six cells — so its stdout is
+# the catalogued for-limit-exclusive split, anchored by its own pin.
+alm: accept
+split: for-limit-exclusive
+pair: agree
+lua54: out /^7%s+1%s+1%s*$/
+luajit: out /^7%s+1%s+1%s*$/
+exe@len=run+for-limit=inclusive: out /^7%s+1%s+1%s*$/
+lanes: --len=run --for-limit=inclusive

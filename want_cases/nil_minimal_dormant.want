@@ -1,0 +1,11 @@
+# Card 13a: the --nil flag skeleton, dormant. Since the flip the
+# default surface carries --nil=minimal; the explicit --nil=minimal
+# lane keeps the other polarity graded: the flag parses and stays
+# silent on written reads (the program's writes render identically on
+# both spellings, so alm agrees with the Luas on each).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /31/
+luajit: out /31/
+lanes: --nil=minimal

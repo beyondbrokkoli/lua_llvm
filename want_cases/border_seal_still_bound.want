@@ -1,0 +1,14 @@
+# Card 69: the still-bound law — the witness, pinned. The --len=run
+# lane answers the Luas' 7 1 1 (at ff1fa2e it printed 5 1 1: each later
+# exit of the sealed inner loop stamped below the cells the first entry
+# wrote, on a full sequence). The default lane renders the reserve's
+# stamp, 8 — the catalogued len-reserve-base0 law. Frames: the store
+# keys on the dynamic j; the print line's literals are held (--@), so
+# every lane runs this file verbatim.
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^7%s+1%s+1%s*$/
+luajit: out /^7%s+1%s+1%s*$/
+exe@len=run: out /^7%s+1%s+1%s*$/
+lanes: --len=run

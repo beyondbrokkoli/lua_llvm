@@ -1,0 +1,13 @@
+# Card 34 (D3): the trap face on a parked gap — the promoted nil-arith
+# fatal (the case comment in the .lua carries the full law). The Luas
+# die the same death on the same line (their 1-based t[4] is nil), so
+# the case declares oracle: lua-fails and the per-lane pins carry the
+# grading (criterion 6's machinery).
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+# Card 40: the fatal fires before any print — the empty stdout pinned
+stdout: out /^$/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value/
+luajit: fails /attempt to perform arithmetic on a nil value/
+lanes: --nil=minimal

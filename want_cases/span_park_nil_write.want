@@ -1,0 +1,7 @@
+# Card 68, D1: the nil write has no runtime path — `t[k] = nil` refuses
+# at the store for a key beyond the written extent, as for any other key
+# (the dynamic-key spelling of the indexed-release law). The Luas have
+# key deletion and print nil: a dialect refusal, graded by the refusal's
+# own wording.
+alm: refuse /'nil' is only valid as the right%-hand side of 't = nil' — it releases a table's memory, it is not a value/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

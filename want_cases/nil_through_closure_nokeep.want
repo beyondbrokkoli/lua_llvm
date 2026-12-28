@@ -1,0 +1,11 @@
+# Card 4 (S11.2) — the keepless non-owning half. Same capture shape as
+# nil_through_closure_retread with no borrower: the walk plans a
+# keepless free (`frees:` with no keeps — free_keeps is only inserted
+# when non-empty), the non-owning cell reclaims nothing, and the
+# housing plus its row leaked (2 allocations) before the lane fired
+# table_free. accept + agree on all 34 lanes, leak-free.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /released/
+luajit: out /released/

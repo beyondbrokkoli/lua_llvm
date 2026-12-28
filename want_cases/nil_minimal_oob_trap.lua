@@ -1,0 +1,41 @@
+-- Tier 3a (nil-presence-design §2, the typed-consumer row): the
+-- Indeterminate read stops rendering its silent zero when a numeric
+-- pair consumes it. t[j] with a dynamic key is Indeterminate (the walk
+-- can prove neither absent nor present), so on the default surface it
+-- renders 0 and the arithmetic proceeds — the zero-render law's own
+-- jurisdiction, pinned here as the law's output. Under --nil=minimal
+-- the walk records the read in trap_reads and the lowerer mints the
+-- guarded load (alm_tbl_get_trap): the runtime fires EXACTLY where the
+-- plain get would zero-fill — the trap can never fire on a cell the
+-- old read would have loaded, so no present cell ever traps. The
+-- wording is Lua's own, in the runtime's user-death family; the Luas
+-- fail the source outright (t[j] is nil in their 1-based reading), so
+-- the case declares oracle: lua-fails and the per-lane pins carry the
+-- grading (criterion 6's machinery, doing its job on its first new
+-- shape). The control t[0] + 1 rides every lane unchanged — a present
+-- cell never traps. THE TRAP'S UNIVERSE, documented: the predicate is
+-- the written dense extent (span_len — Card 28's cap/span_len split,
+-- D2-rulings.md: `len` is the written extent, `cap` the capacity), so
+-- the amortized growth tail and the reserve hole LEFT the silent class
+-- with that card — a read past the written extent dies HERE exactly
+-- like an out-of-span read. The INTERIOR dense gap left the silent
+-- class with Card 34 (D3-rulings.md, the contiguous-write law): a
+-- jump write parks instead of advancing len, so `[0, len)` is fully
+-- written and the span predicate is presence-exact — the trap's miss
+-- set is the get's miss set, one law two faces; the border stays the
+-- contiguous-prefix law, not a presence bound (a non-contiguous store
+-- never extends it — a border trap would falsely fire on t[5] after
+-- t[0] = 1; t[5] = 2).
+-- Sparse-mode tables
+-- are exact (a map miss IS absence); the dense blind spot is bounded
+-- by the amortized span. Equality stays out of the trap row (the
+-- nil-probe row, split-presence). Tier 3b-iv landed the unary face
+-- (nil_minimal_neg_trap — the UnOp::Neg arm records the negation's
+-- direct operand) and the store face (nil_minimal_store_trap — the
+-- IndexAssign arm records the direct RHS read into the split set
+-- trap_store_reads, alm_tbl_get_trap_store mints, the fatal fires
+-- BEFORE any store lands).
+local t = {10, 20}
+local j = 100
+print(t[0] + 1)
+print(t[j] + 1)

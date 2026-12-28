@@ -1,0 +1,12 @@
+# Card O2.5 (the review's S1d; finding A1): the depth-2 still-housed
+# descendant, no store. The 1-hop coverage test missed the
+# descendant slot and the borrower's root free freed a row the env
+# teardown's sweep frees too (rc 134 DOUBLE FREE at the cut SHAs,
+# printing 1 twice first). O2.5's G_live reachability discharges the
+# free exactly when the borrowed row hangs in the owner's tree.
+# C-5 order law (sever order): the read precedes the creation.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n1\n$/
+luajit: out /^1\n1\n$/

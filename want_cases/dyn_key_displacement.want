@@ -1,0 +1,19 @@
+# Card 7 · S14 (F2) — the dynamic-key displacement of a record with a
+# live borrower, the leaking spelling. The callee's store key is the
+# parameter i, so the walk records the displaced key as None and the
+# call site claims a live borrower at that None key (any borrower of
+# the record counts — ghost_borrows_cell's (None, _) arm). Through the
+# Card 6 state the slot keep planned on the None key and the store
+# materialized whatever row the runtime key displaced, marking it
+# detached: with i = 1 the displaced row is nobody's (the borrower
+# holds slot 0), so nobody freed it — accept, right print, rc 0, `alm
+# leak error: 1 allocation(s) leaked at exit` (measured at 61eeb16,
+# both bases). The slot keep now requires a constant key (the
+# imprecision is the leak: a dynamic key cannot be proven to hit the
+# borrower's row), and the None-key displacement takes the call-site
+# refusal — Card 5-of-last-queue's wording, unchanged. The leak is
+# gone by refusal, not by lowering; D6 rules whether the trade stands
+# or the shape returns behind a runtime-conditional keep (an ABI
+# event, declined under the zero-runtime-overhead law).
+alm: refuse /'f' displaces its parameter 't' — the row read into 'r' is housed in the record passed to it and the callee cannot spare it/
+stable: refuse

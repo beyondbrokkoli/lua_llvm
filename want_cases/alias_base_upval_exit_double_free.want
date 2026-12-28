@@ -1,0 +1,38 @@
+# Card 10 · S16 — the alias-base store through an UPVALUE, the shape
+# that stays. The callee aliases its captured binding (`local u = t`)
+# and stores through the alias: the alias's scope-exit free fires on
+# the caller's record — the walk cannot see the caller's ownership —
+# and when the upvalue's cell OWNS the record (its initializer is its
+# own construction, Card 6's classification) the cell's runtime walk
+# frees the same tree at the caller's exit: prints 1, then the exit
+# DOUBLE FREE, rc 134, on every lane.
+#
+# Why pinned, not healed: the hazard needs the owner-cell
+# classification in the walk to distinguish the two measured spellings
+# — the owner-cell one (this case, the double free) and the
+# borrower-cell one (p3's `local t = a` spelling, clean today, where
+# the alias's death free is the record's ONLY free — suppressing it
+# would leak the record). A refusal without that distinction would
+# false-refuse the clean spelling; a blanket suppression would leak
+# it. The residual is the alias-of-upvalue ownership class: the same
+# mechanism kills the caller's record at the first call's exit in the
+# two-call spelling (the second call dies the released-row fatal) and
+# leaks it in the nested-closure spellings where the captured alias's
+# own death free does not fire. D7/S10.2 territory (the owner-cell
+# face in the walk, the alias-of-upvalue ownership).
+#
+# Single-sourced under shift routing: the Luas run the shift-up and
+# print 1; the fatal verdict short-circuits the split logic. A
+# regression to silent wrong answers cannot pass the quarantine.
+#
+# HEALED by Card O2 (the alias-of-upvalue discharge): the alias's
+# fn-exit free is suppressed (its exit state borrows the upvalue) and
+# the owner box's teardown frees the tree exactly once. The borrower-
+# cell spelling's teardown half is C-2's still-housed pruning; the
+# rebind grant's half is C-1. The exe face flipped fatal -> agree with
+# the discharge landed; the pin's story above records the pre-O2 face.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

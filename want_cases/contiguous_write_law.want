@@ -1,0 +1,13 @@
+# Card 34 (D3): the in-span hole retired — the six nil faces agree with
+# the Luas outright (exe: agree — the whole-run arbiter). The default
+# surface's dynamic answers stopped lying about presence the moment the
+# jump write parked: t[j] renders nil, == nil is true, == 0 is false,
+# the mixed reduction answers nil == nil's true, and the Table<Bool>
+# face renders nil — every line the Luas print. The const-key proof
+# (13d) always answered nil; the dynamic faces join it.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^nil%s+nil%s+true%s+false%s+true%s+nil/
+luajit: out /^nil%s+nil%s+true%s+false%s+true%s+nil/
+lanes: --nil=minimal

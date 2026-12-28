@@ -1,0 +1,11 @@
+# Card 68: a boxed nil and a written zero in span-resident cells. A
+# present cell holding nil answers `== nil` true; a present cell holding
+# integer zero — the same all-zero word an unwritten span cell carries —
+# answers false and renders 0: the bit, not the cell's bytes, makes it
+# present. Every lane answers the Luas outright.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^true\nnil\nfalse%s+0\nx\n$/
+luajit: out /^true\nnil\nfalse%s+0\nx\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

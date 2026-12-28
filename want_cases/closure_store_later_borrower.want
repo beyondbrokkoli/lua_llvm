@@ -1,0 +1,29 @@
+# Card 7 · S9.3 — closure-planned stores see later borrowers.
+# The defect shape: the closure's displacement store is planned at its
+# definition, before the borrower exists, so Card 5's refusal fired at
+# the call site (measured at 9c403a4: refuse on all 34 lanes). The
+# call site now records which of the callee's displaced upvalue keys a
+# live borrower claims — resolved through the closure's capture depth
+# (fn_capture_depths), not the caller's innermost binding of the name,
+# so a shadow between definition and call cannot forge a claim — and
+# the store's planner consumes the converged claim as a fixpoint
+# consumer: the keep plans in the interleave pass from the previous
+# pass's recording, mirroring how decide converges. The envelope is
+# Card 6's, inherited whole: exactly one call site, in the root
+# extent, not loop-nested, and that site's scan claims the key — plus
+# the sole-store guard (the keep plans only when this store is the
+# only recorded store to that base name and key in the callee's body,
+# counted arm-depth-blind: a second store to the same key would
+# displace the first store's value, a row nobody holds, and the
+# detached marking would leak it — measured at 9c403a4 on the param
+# route: accept, prints 1, one allocation leaked at exit).
+# The yield predicate is fn_keeps_displace, exactly as for params.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1 — the upvalue keep's correctness is Lua-checked on every
+# lane; exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

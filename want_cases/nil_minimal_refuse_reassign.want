@@ -1,0 +1,11 @@
+# Card 13d, ruled (B): a proven-nil read flows exactly as Any does —
+# reassignment into a scalar-typed local refuses at unify(Integer, Any)
+# (no nil carve-out; the scalar-to-Any phi widening a boxing join would
+# need is split-presence work). Since the flip the default surface IS
+# the nil surface: the refusal is the default lane's own graded pin
+# (the same report the combined --dynamic=minimal lane tallies). The
+# fresh-decl form prints nil on the default.
+alm: refuse /type conflict — Integer vs Any/
+lua54: out /nil/
+luajit: out /nil/
+lanes: --dynamic=minimal

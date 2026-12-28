@@ -1,0 +1,18 @@
+# Card 7 · S14 (F2) — the no-borrower control: "No borrower →
+# unchanged, plain store." The dynamic-key store displaces a row
+# nobody holds; the call site claims nothing, no keep is planned (the
+# slot keep's constant-key requirement never bites here), and the
+# store lowers plain — the runtime reclaims the displaced row
+# keepless, leak-free, on every lane. The read-back rides the same
+# dynamic key inside the callee: a bare integer argument cannot
+# arbitrate across the shift (alm's internal key 1 is physical slot 1
+# in both bases, while Lua's shifted a[1] is the first slot — measured
+# split:? 16 before the read moved inside), and a row's element read
+# shifts with the base, so every lane prints the stored row's own
+# first element. Full arbitration under shift routing; exe: agree
+# re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /0/
+luajit: out /0/

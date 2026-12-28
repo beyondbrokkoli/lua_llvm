@@ -1,0 +1,14 @@
+# Card O2.5 (the review's B1 rider): the nested early return of an
+# outer upvalue alias. The exit-suppression lookup at Before(return)
+# keyed the current walk depth while the own facts record the
+# suppression at the declaring depth — the planned free fired on the
+# early-return path (rc 134 DOUBLE FREE at the cut SHAs). O2.5's
+# decl_depth stamp keys the lookup at the declaring binding; the
+# valued return carries the face (the bare/nil forms are R15's
+# host boundary). C-5 order law (sever order): the read precedes
+# the creation.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/

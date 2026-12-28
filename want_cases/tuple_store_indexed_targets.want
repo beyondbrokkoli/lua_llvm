@@ -1,0 +1,9 @@
+# Card N2 · n2 — indexed targets through the desugar: the latch/store
+# path agrees with both Luas (10 20). The value temps feed dst's cell
+# stores in reverse order; the agree holds on every lane.
+stable: agree
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^10	20\n$/
+luajit: out /^10	20\n$/

@@ -1,0 +1,8 @@
+# cap_do_shadow — the silent wrong-capture trap: raw-index-first hit
+# the caller's same-name do local (printed 999 999 at fd071d4);
+# identity resolution prints the callee's parameter first.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^10\n999\n$/
+luajit: out /^10\n999\n$/

@@ -1,0 +1,7 @@
+# Card N2 · m2 — the multi-name decl spelling: `local x, y = t[100], 1`
+# is a plain LocalDecl, never a temp spelling (the pack's original m2
+# pin was re-scoped by the review's F4 finding). The SAME refusal as the
+# single-name spelling: the flow loss is spelling-invariant across the
+# decl shapes.
+stable: refuse
+alm: refuse /'==' compares Any with Integer/

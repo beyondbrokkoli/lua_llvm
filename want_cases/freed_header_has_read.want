@@ -1,0 +1,13 @@
+# Card 54 — the presence face on a released row's header. Every lane
+# dies a fatal; the default lane's message is pinned. The Luas keep
+# the row alive through r and print false
+# (r[5] is nil on their shifted spelling), so the pair agrees and no
+# catalog id is owed: a fatal is not a split.
+# Card O3b FLIPPED (12-18): the derived displace_keeps plans the
+# keep for the id-arg displacement; the row survives the store and
+# the header read is honest.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /false/
+luajit: out /false/

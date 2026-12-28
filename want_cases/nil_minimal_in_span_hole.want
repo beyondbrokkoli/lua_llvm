@@ -1,0 +1,21 @@
+# Card 23 (Q4): the in-span hole — RE-DERIVED by Card 28 (D2-rulings.md,
+# the cap/span_len split): `len` is the written dense extent (span_len)
+# and `cap` the allocated capacity, so the growth tail ({7, 11}
+# amortizes cap to 8, span_len stays 2) and the reserve hole answer
+# ABSENT now — the six faces moved to `nil nil false true nil nil` and
+# the default lane AGREES with the Luas outright. RETIRED at Card 34
+# (D3-rulings.md): the contiguous-write law parks every jump write, so
+# the interior dense gap this law named is UNCONSTRUCTIBLE on every
+# surface — the catalog entry retired with it (the rig's polarity guard
+# re-anchored on int-flt-cross-tag), and the law's one corpus exhibit
+# (fill_span_seal's stride face) closed in the same commit. This case's
+# faces are unchanged — its tables never jump-write. The base-1 twin is
+# byte-identical (measured): t[4] shifts to t[5] and maps to the same
+# internal slot, the loop constant never moves, and the absent answer is
+# slot-independent — shift: on is the clean shape.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^nil%s+nil%s+false%s+true%s+nil%s+nil/
+luajit: out /^nil%s+nil%s+false%s+true%s+nil%s+nil/
+lanes: --index-base=1

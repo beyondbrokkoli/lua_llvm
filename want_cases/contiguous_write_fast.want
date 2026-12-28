@@ -1,0 +1,13 @@
+# Card 34 (D3): the Q4 tripwires and the stale-park guard — the case
+# comment in the .lua carries the full law. The default surface agrees
+# with the Luas on every line (exe: agree — the whole-run arbiter): the
+# stale park is beaten by the span-first read cores (t[3] = 3), and the
+# three hole-capable claim shapes (offset, strided, conditional)
+# decline to the checked lane, where the park rule answers the skipped
+# slots ABSENT — nil, exactly the Luas' answer.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^3%s+7%s+nil%s+0%s+4%s+nil%s+6%s+nil%s+5/
+luajit: out /^3%s+7%s+nil%s+0%s+4%s+nil%s+6%s+nil%s+5/
+lanes: --nil=minimal

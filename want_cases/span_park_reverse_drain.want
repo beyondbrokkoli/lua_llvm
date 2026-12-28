@@ -1,0 +1,12 @@
+# Card 68: the catch-up drain over span-resident parks across bitmap
+# word boundaries. The --len=run lane answers the Luas' 129 — Card 49's
+# lift over a healed extent. The default lane renders the parks'
+# high-water stamp, 130: the catalogued len-reserve-base0 law. The two
+# base-1 lanes agree with the Luas outright.
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^129%s+0%s+63%s+64%s+127%s+129\n$/
+luajit: out /^129%s+0%s+63%s+64%s+127%s+129\n$/
+exe@len=run: out /^129%s+0%s+63%s+64%s+127%s+129\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

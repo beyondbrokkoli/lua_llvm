@@ -1,0 +1,25 @@
+# Card 2 · S12 — the net's quarantine, repro 4 of 4 (F1's fourth
+# family, the silent write); HEALED by Card 8's may-displace keep. The
+# arm-gated displacement, but the use is a store through the dangling
+# row: at the Card 2 baseline (dda2c7d) r[0] = 42 landed in the chunk
+# z's header had reused, corrupting a live table, and print(z[0])
+# printed 42; the quarantine made the store die on the poisoned esize
+# before anything was corrupted, and the case pinned that fatal.
+# Card 8 removes the hazard itself: the gated store records a
+# may-displace key, the call site claims the borrower, the slot keep
+# plans on the gated store, and the arm's firing side spares the
+# borrower's row — r[0] = 42 writes r's own live row, z prints its own
+# 9, and every lane agrees. The housing is built by a[0] = {…}, not by
+# a constructor (the landed, measured spelling stays canonical). The
+# case stays as the silent-write class's regression witness: a
+# regression to the fatal (or worse, the silent 42) reds on the exe
+# pin.
+#
+# Full arbitration under shift routing: the Luas run the shift-up
+# (r[1] = 42 writes r's own spared row; z is untouched) and print 9;
+# exe: agree re-derives the default lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /9/
+luajit: out /9/

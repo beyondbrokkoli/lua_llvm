@@ -1,0 +1,36 @@
+# Card 10 · S16 — the alias-base store through a param, the callee's
+# own borrower. The letter's shape: `local u = t` / `u[0] = {0, 7}` in
+# a callee, read before and after the store. At HEAD (e159849) the
+# store recorded NOTHING (record_displaced_base reads Identifier
+# bases that are param or upvalue names; `u` is neither), so the param
+# carried no cell ghost, the alias copied no aliases, and the store
+# lowered keepless: the runtime reclaimed the row under q and the read
+# after the store died the released-row fatal, rc 134, on every lane.
+#
+# Card 9's breadcrumb hypothesized the alias copied G_t for free; the
+# measurement corrected it — the ghost's existence is gated on
+# fn_store_params, which is syntactic (collect_stored_bases reads
+# store BASES) and saw only the param's own name. The fix follows the
+# alias chain in the stored-param fact (a direct `local u = t`
+# declaration chain, transitively) and records the alias-base store
+# under the param's own displacement fact, flow-sensitively (a rebound
+# alias loses the cell ghost and records nothing). The read through
+# the alias then rides param_cell_of — the cell-content type override,
+# the claim gate, the borrower mint — Card 9's mechanism reached
+# through the alias, and the store's root keep path plans
+# Keep::Name(q): precise, per-call sound, no call-site envelope.
+#
+# The one-row-one-owner law gained the cell-ghost exclusion: the param
+# cell ghost is the cell fiction, not a row ownership claim — an alias
+# of the stored param carries it and owns no row through it (the
+# caller owns the record); the borrower ghosts chained through the
+# cell stay subject to the law.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1; exe: agree re-derives the default lane every run. A
+# regression to the released-row fatal reds on the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

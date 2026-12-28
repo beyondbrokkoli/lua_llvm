@@ -1,0 +1,13 @@
+# Card 6 · S9.7b — two closures sharing the borrower, flipped by model
+# A. Before (Card 5's pin): g and h each boxed y into their own cell,
+# the row claimed twice over, freed twice at exit. Model A: borrower
+# cells walk nothing — two cells or twenty, the housing's tree frees
+# the row exactly once. Both closures read the same slot: the shape is
+# the two cells, not the slots (a second-slot read would surface the
+# standing zero-render divergence, not this card's law). accept + agree
+# on all 34 lanes, leak-free.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1	1/
+luajit: out /1	1/

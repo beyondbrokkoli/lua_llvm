@@ -1,0 +1,30 @@
+# Card 10 follow-up · the alm_bridge leak class (12-09) — the
+# call-initialized captured binding under the sever: the module require
+# class in a rig-runnable spelling (the bridge's require_chain needs
+# --module-root, which the rig's lanes cannot drive — the bridge
+# re-verifies that spelling on its own lanes). At HEAD (6ee354d) this
+# leaked exactly 1 allocation at exit.
+#
+# The mechanism: m's cell is a borrower because the INITIALIZER is a
+# call, not its own construction (Card 6's classification — a call
+# capture is created contains_tables-clear); the closure copy severs m
+# (the poison), and the record {1} loses its only freer — the cell's
+# runtime walk is clear, the binding's own death free is suppressed.
+# The env's reclaim stops at the borrower cell.
+#
+# The fix is the same lane as the rebind spellings: the walk names the
+# poison-suppressed captured binding (poisoned_cell_frees), and the
+# env-drain frees the cell's content at the env's death. The gate is
+# deliberately NOT the rebind demotion set — a borrower cell's
+# borrower-ness has two sources (the non-own initializer and the
+# rebind demotion), and the poison is what decides that the walk's own
+# death free will not fire; the module-chain spelling's move poison
+# (the require desugar's alias) needed exactly this widening.
+#
+# Full arbitration under shift routing; a regression to the leak reds
+# on the rig's own leak verdict.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

@@ -1,0 +1,22 @@
+# Card 3 (S11.1) — the defect this card fixed: the same kind-changing
+# store, one closure deeper. At HEAD 71c9f63 this was ice 34 (rc 134,
+# panicked at src/lowerer/bridges.rs:361, store_value): h's capture_tys
+# is stamped at h's creation, which the checker reaches INSIDE g's
+# expansion — and there var_type_at_depth(d0) fell through top to the
+# per-statement walk snapshot, whose binding shape for 'n' the walk had
+# already strained to the stored type while walking line 2 (the walk
+# runs ahead of the checker; the checker and walk interleave per
+# statement, snapshot_pre / walk_stmt / snapshot_post / check_stmt).
+# The stamp pinned the store's own type (Bool), the store unified
+# Bool := Bool, and the lowerer's cell — still the definition-site
+# kind Integer — aborted on the repr disagreement. The fix (checker
+# only): a depth-0 capture stamped inside an expansion reads the
+# expansion frame first — the enclosing closure's stamped face, the
+# definition-site view — and falls through to root unchanged outside
+# an expansion. The store now unifies Integer vs Boolean and refuses
+# exactly as the root store does; the lowerer panic stays as the net.
+# The shadow twin (a same-scope shadow inside the outer body) records
+# its capture at depth 1 and rides the untouched path — measured
+# byte-identical before and after.
+alm: refuse /type conflict — Integer vs Boolean/
+stable: refuse

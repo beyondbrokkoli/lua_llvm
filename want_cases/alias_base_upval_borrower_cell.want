@@ -1,0 +1,11 @@
+# Card O2 (the pack's P7, unpinned at the cut SHAs): the
+# borrower-cell capture. The poisoned_cell_frees teardown freed a's
+# row a second time at root exit (DOUBLE FREE rc 134 at the cut SHAs
+# — the old header's "clean today" never held for this spelling).
+# C-2's still-housed pruning removes the teardown; a's tree sweep
+# frees the row exactly once.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/

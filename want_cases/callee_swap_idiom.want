@@ -1,0 +1,46 @@
+# Card 9 · S15 — the callee's own borrower, the keep. The swap idiom
+# is valid and common; the letter's law is that a refusal is NOT the
+# answer here (D3-b's direction: support the valid shape). At HEAD
+# (353f842) the store lowered keepless and the runtime reclaimed the
+# row under q: the read after the store died the released-row fatal,
+# rc 134, every lane, while the Luas printed 1.
+#
+# The fix is 9a+9b in one lane. 9a sized the param site: the walk reads
+# the callee's body at its definition, where the param binding typed
+# Pending with no aliases, so the read's Tbl gate early-returned (no
+# ghost for q) and the store's obj_sites were empty (nothing for the
+# planner's cell_borrowers to match) — the call-site route could not
+# help either, because its claim only carries CALLER-side borrowers
+# and q is not one. The stored param's walk binding now carries a cell
+# ghost (a lattice ghost whose mint the call sites feed with the
+# argument's aliases — the ret-read fiction's twin) and a table face;
+# the read through the param mints a borrower ghost chained to that
+# base, with the read's type answering the record's elem face (the
+# cell's content is a row, one layer up from ghost_row_elem's row
+# reading). 9b is the keep: the store's obj aliases carry the same
+# base, so the root path's cell_borrowers finds q by name and plans
+# Keep::Name(q) — precise (it spares q's actual row whatever the key
+# hits), per-call sound (no call-site envelope: one site or many, root
+# extent or a loop — each call spares and releases its own row), and
+# the runtime needs nothing: the keep rides table_set_keep, the row is
+# marked detached, and q's release rides the detached lane through a
+# param-borrower routing in compute_scope_frees (a release of an
+# unkept row no-ops at the runtime, so the routing is safe when no
+# store displaced).
+#
+# The claim gate: a read through a stored param mints its borrower
+# ghost ONLY when no call-site claim covers (param, key) — a
+# caller-side borrower owns the row's release then (the slot keep's
+# hits detached it), and a second borrower's release would free the
+# row under it. The combined shape (caller borrower + callee borrower)
+# is byte-identical to HEAD because of this gate: the slot keep's
+# machinery owns it end to end.
+#
+# Full arbitration under shift routing: the Luas run the shift-up and
+# print 1; exe: agree re-derives the default lane every run. A
+# regression to the released-row fatal reds on the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

@@ -1,0 +1,29 @@
+# Card 10 · S16 — the alias-base store through a param, the caller's
+# borrower. The letter's fatal: the callee displaces a row the CALLER
+# still holds, and at HEAD no call-site fact could see it — the
+# alias-base store recorded nothing, so no claim formed, no refusal
+# fired and no keep planned; the store lowered keepless and the print
+# after the call died the released-row fatal, rc 134, on every lane.
+#
+# After the alias recording lands, the call-site claim forms from the
+# param's own displacement fact and the SLOT KEEP plans under the
+# standing envelope (a constant key, the sole store, exactly one site,
+# called once) — the direct-store twin's verdict (displace_keep),
+# reached through the alias: plan_call_kept_displacement resolves the
+# param through the alias's cell ghost and the store lowers with the
+# slot keep; the claim's ghost hits mark the borrower's row detached
+# and the borrower's own death releases it. The envelope's failures
+# (several sites, a loop call, a dynamic key) take the standing
+# call-site refusal, exactly as the direct route does.
+#
+# The letter's menu offered refuse-or-fatal for this shape; the
+# machinery's standing design (Cards 7 and 8) plans the keep first and
+# refuses when the envelope fails — the alias route now rides the same
+# machinery, so the verdict is the direct route's. Full arbitration
+# under shift routing; a regression to the released-row fatal reds on
+# the exe pin.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

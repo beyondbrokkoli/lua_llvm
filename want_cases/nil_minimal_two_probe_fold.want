@@ -1,0 +1,13 @@
+# Tier 3b: the two-probe eq's mixed shape — the case comment in the
+# .lua carries the full law (the fold's read-sibling gate, the tree's
+# reduction, the both-absent control, the dot-sibling refusal). Since
+# the flip the default surface IS the nil surface: it agrees with the
+# Luas outright (true/false/false/true — exe: agree). The base-1 lane
+# rides the shift (base
+# parity, the eq probe's law).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /true/
+luajit: out /true/
+lanes: --index-base=1

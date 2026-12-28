@@ -1,0 +1,14 @@
+# NaN64 (Card 15): the i64 edges survive the pool (design §10). i64::MAX
+# and i64::MIN — via -9223372036854775807 - 1, since the bare literal
+# overflows the integer lexer in every dialect — intern as BigInts in a
+# Table<Any> row and round-trip through a read-and-restore (t[3] = x)
+# with no precision loss and no float fallback. Equality rides pointer
+# identity: true against itself, true against the restored cell, false
+# across values. Lua 5.4 agrees on every line; LuaJIT's doubles spell
+# 9.2233720368548e+18 (formatting split; its eq lines agree).
+# Before: accept, and the pin is new.
+alm: accept
+pair: split
+exe: out /^9223372036854775807\n%-9223372036854775808\n9223372036854775807\ntrue	true	false\n$/
+lua54: out /9223372036854775807%s+%-9223372036854775808%s+9223372036854775807.*true%s+true%s+false/
+luajit: out /9%.2233720368548e%+18%s+%-9%.2233720368548e%+18.*true%s+true%s+false/

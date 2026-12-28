@@ -1,0 +1,4 @@
+alm: refuse /argument 1 of 'f' is String where the first call fixed Integer — calls are monomorphic/
+stable: refuse
+lua54: out /^1/
+luajit: out /^1/

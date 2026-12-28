@@ -1,0 +1,6 @@
+# Card 3 (S11.1) — the control: the same kind-changing store at root.
+# The root store has always refused with this wording (the strict
+# single-type law); the capture forms must refuse identically. This is
+# the law cap_kind_change and cap_kind_change_deep are judged against.
+alm: refuse /type conflict — Integer vs Boolean/
+stable: refuse

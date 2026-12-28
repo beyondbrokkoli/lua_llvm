@@ -1,0 +1,10 @@
+# Card 68: the absent cells inside the allocated span, around a
+# span-resident park — the growth tail, a reserved span, and the
+# presence face (a hole copied into a Table<Any> cell lands as the nil
+# value). Every lane answers the Luas outright.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^true\n60\ntrue\n7\n4%s+nil%s+60%s+nil%s+nil%s+7%s+nil%s+nil\n$/
+luajit: out /^true\n60\ntrue\n7\n4%s+nil%s+60%s+nil%s+nil%s+7%s+nil%s+nil\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

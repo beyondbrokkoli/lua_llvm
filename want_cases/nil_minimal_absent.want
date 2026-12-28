@@ -1,0 +1,16 @@
+# Card 13d: the Absent fact consumed — the case comment in the .lua
+# carries the full law. Since the flip (Card 23) the default surface IS
+# the nil surface: it agrees with the Luas outright (exe: agree — a
+# whole-run arbiter no substring pin can mask). The retired zero-render
+# behavior rides the explicit --nil=zero control lane, pinned by its own
+# start-anchored full-shape pin and pardoned by the re-homed
+# zero-render-absent law (opens on --nil=zero). The base-1 lane rides
+# the shift (t[3] absent on the same slot) and the combined
+# --dynamic=minimal lane keeps the Card 14 composition (a proven-absent
+# read never touches the adopt-witness map).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /nil/
+luajit: out /nil/
+lanes: --index-base=1, --dynamic=minimal

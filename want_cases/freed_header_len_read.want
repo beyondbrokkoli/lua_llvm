@@ -1,0 +1,14 @@
+# Card 54 — the length face on a released row's header. Every lane
+# dies the same fatal, the one that names the release: # rides this one
+# face on every surface (measured on the default, --len=run, and
+# --dynamic=minimal). The Luas keep the row alive through r
+# and print 1, so the pair agrees and no catalog id is owed: a fatal is
+# not a split.
+# Card O3b FLIPPED (12-18): the derived displace_keeps plans the
+# keep for the id-arg displacement; the row survives the store and
+# the length read is honest.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

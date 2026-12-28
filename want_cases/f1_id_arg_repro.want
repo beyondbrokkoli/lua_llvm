@@ -1,0 +1,28 @@
+# Card 2 · S12 — the net's quarantine, repro 2 of 4 (F1's second
+# family). A non-identifier argument: the call-site mapping reads
+# Identifier arguments only, so `f(id(a))` forms no borrower claim and
+# the store's displacement frees the row r holds with no keep. One
+# constructor between the free and the use silenced it at the Card 2
+# baseline (dda2c7d): printed 9 — z's header had reused the chunk. The
+# quarantine makes the use die on the poisoned esize.
+#
+# Single-sourced under shift routing: the Luas run the shift-up
+# (r = a[1], f(id(a)) — the same shape one slot over) and print 1.
+# Full arbitration on every lane, no twin, no padding row. A regression
+# to the silent 9 reds twice: the exe: fatal pin and split:? on every
+# lane.
+#
+# Card 54: the use is a guarded read — table-has, then the load. The
+# presence test did not consult the poison: it read the released header
+# silently, the stale len answered "present", and only the load died. It
+# consults the poison now and dies first, so the default lane's pinned
+# message is the presence test's. Not a blind re-pin: the IR order
+# (table-has, then table-get, one row) derives it.
+# Card O3b FLIPPED (12-18): the derived displace_keeps sees through
+# the non-identifier argument — the call's ret allocs seed the
+# housing (A6) and the ancestor walk keeps r at the callee's store.
+alm: accept
+exe: agree
+lua54: out /1/
+luajit: out /1/
+pair: agree

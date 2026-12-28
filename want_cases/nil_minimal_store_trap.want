@@ -1,0 +1,11 @@
+# Tier 3b-iv: the trap's store face — the case comment in the .lua
+# carries the full law. Since the flip the default surface IS the nil
+# surface: the store dies the store-worded fatal BEFORE any store lands
+# (the promoted toggle pin). The Luas print nil on both their lanes
+# (they store nil), so the pair agrees and no oracle is needed.
+alm: accept
+exe: fatal /alm runtime error: cannot store nil into a typed table/
+pair: agree
+lua54: out /nil/
+luajit: out /nil/
+lanes: --nil=minimal

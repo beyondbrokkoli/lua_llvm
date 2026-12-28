@@ -1,0 +1,10 @@
+# Card 6 · S9.7b — the dot-source borrower, flipped by model A. Before
+# (Card 5's pin): the Field-sourced borrower's cell claimed the row its
+# housing frees — the exit double free, fatal 34. Model A: the cell is
+# contains_tables-clear, the housing's tree frees once, and the program
+# runs to completion agreeing with both Luas on every lane, leak-free.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

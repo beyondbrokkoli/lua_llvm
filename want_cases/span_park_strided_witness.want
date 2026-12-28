@@ -1,0 +1,11 @@
+# Card 68: a strided fill and its witness reads. Every lane answers the
+# Luas outright (exe: agree — a whole-run arbiter, no frozen value): the
+# parked keys read back on both sides of the 1024 floor, the holes
+# between them read nil, and the stride sums complete through the
+# arithmetic face.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^6247500%s+4998%s+1022%s+nil%s+1024%s+nil\n14995000%s+29980%s+nil%s+nil%s+10240\n$/
+luajit: out /^6247500%s+4998%s+1022%s+nil%s+1024%s+nil\n14995000%s+29980%s+nil%s+nil%s+10240\n$/
+lanes: --len=run, --index-base=1, --len=run --index-base=1

@@ -1,0 +1,29 @@
+# Card 8b · S9.4 — the descendant borrower outliving its base's
+# borrower: the fatal flips to a correct lowering.
+# The release of a detached row now carries the descendant keeps: at
+# every release site (the nil-drop, the rebind drop, the scope exits
+# and the root drain) the planner scans the live bindings for ghosts
+# whose mint-base closure reaches the dying ghost — by id or by
+# same_row, so a lend through a different mint over the same cell
+# matches too — and their registers ride the release as keeps. The
+# runtime's new face alm_tbl_free_detached_keep(t, keeps, n) keeps the
+# detached byte's gate (a release only fires when the row was really
+# displaced), marks the kept rows detached (mark_kept_descendants),
+# and frees the rest of the tree; the survivors' own deaths free their
+# rows through the detached lane. emit_frees orders the kept releases
+# before the plain ones — the marking must land before a survivor's
+# free_detached can fire. The one-level lend is the deepest shape the
+# dialect admits: a's cells hold at most Tbl(Tbl(Int)) (the cell-kind
+# law), so the two-level lend is unwritable and the keeps recursion
+# never runs deeper than the measured shape.
+#
+# Full arbitration under shift routing: the Luas run the shift-up
+# (outer = a[1], s = outer[1] — the same lend one slot over) and print
+# 1. The descendant keeps are Lua-checked on every lane; exe: agree
+# re-derives the default lane every run. The old pair-none hole is
+# closed.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

@@ -1,0 +1,21 @@
+# Card 7 · S14 (F2) — the upvalue route's dynamic-key displacement
+# with the borrower declared BEFORE the closure: the shape the letter
+# did not know (it predates the measurement). Inside the closure the
+# captured record's claimed shape carries the borrower's ghost, so
+# plan_displacement_keep's root path finds the borrower by name and
+# plans the PRECISE Name keep — it spares the borrower's actual row
+# whatever key the runtime hits, and any other displaced row is freed
+# keepless (measured at 61eeb16: clean in both slots, no leak). The
+# card's change records that cover in fn_keeps_displace so the
+# call-site refusal yields on it — without it, the slot keep's
+# constant-key requirement would refuse a correct, leak-free program
+# (the naive cut did exactly that; measured before the yield was
+# recorded). This case holds the non-regression: the Name keep, not
+# the slot keep, is what covers the upvalue route's dynamic key. Full
+# arbitration under shift routing; exe: agree re-derives the default
+# lane every run.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1/
+luajit: out /1/

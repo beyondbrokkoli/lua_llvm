@@ -1,0 +1,18 @@
+# O3.5 · pd_cond_return_remap (A7a) — the conditional keep inside a
+# helper whose both arms return the row. The return edge must not free
+# the returned register (the premature free at O3b freed the row before
+# the call phi carried it — the caller's index read died the
+# presence-test fatal, rc 134, on both inlined instances); the death
+# rematches onto the call result and resolves after the caller's last
+# read (the statement's end). Runtime out 1 1 on both instances. Card
+# P2c: the untaken arm's keep-spared row is orphaned at the return edge
+# (the store displaced every row its borrower held and the dying
+# housing's sweep is where the row lived), so the rematched death frees
+# it unconditionally after the caller's last read — leak 0, exe agree.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /1\n1/
+luajit: out /1\n1/
+stdout: out /^1\n1\n$/
+matrix: off

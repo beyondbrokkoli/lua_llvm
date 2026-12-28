@@ -1,0 +1,12 @@
+# O3.5 · pd_cond_rebind_false (A7b, untaken arm) — the conditional-keep
+# shape with the arm not taken. HEALED by Card P2b: the alias call
+# lands the returned row's site, the do-exit free fires (the pending
+# death no-ops at the runtime on the untaken arm), and the leak count
+# is 0.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /8\n1/
+luajit: out /8\n1/
+stdout: out /^8\n1\n$/
+matrix: off

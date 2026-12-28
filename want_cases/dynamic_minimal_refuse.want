@@ -1,0 +1,12 @@
+# Card 14: the adopt-flip refuses under --dynamic=minimal and the
+# default surface keeps working code working — the .lua comment carries
+# the full law and the hand receipts. Since the flip the default
+# surface already carries --nil=minimal, so the old combined lane is
+# the default and the lanes list keeps the one non-default polarity:
+# --dynamic=minimal (its refusal is tally-visible).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /2.5/
+luajit: out /2.5/
+lanes: --dynamic=minimal

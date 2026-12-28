@@ -1,0 +1,9 @@
+# Card O2 (the pack's P3-live-no-keep, promoted by the C-3 ruling):
+# the pure BoxedOwner box-sweep path with zero outer keeps — the
+# displaced row has no borrower and dies at the store. C-5 order law:
+# no post-capture read of the captured name.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^0\n$/
+luajit: out /^0\n$/

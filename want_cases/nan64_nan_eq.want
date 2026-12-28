@@ -1,0 +1,20 @@
+# NaN64 (Card 15): the IEEE equality law in Any cells (Ruling 2, design
+# §2, §10). 0.0 / 0.0 rides the canonicalizing pack — every NaN becomes
+# 0x7FF8_0000_0000_0000 BEFORE the XOR, so the x86 negative-NaN
+# indefinite (0xFFF8_0000_0000_0000, whose XOR-image is tag 0x0000 =
+# Int(0)) can never land in the low-tag collision zone. The pin proves
+# the cell prints NaN, not 0. The eq law: NaN == NaN is false even for
+# two identical canonical cells — pre-15's raw i128 compare answered
+# true for identical payloads; both Luas answer false too, so the eq
+# lines agree everywhere. The print spellings are hand-measured per
+# lane (the Luas disagree on the sign, the reason float_render leaves
+# the 0.0/0.0 line unpinned). Card 56 moved alm's face onto %.14g: the
+# canonical cell is the POSITIVE NaN, so alm now prints "nan" —
+# luajit's spelling, byte for byte; lua5.4 keeps "-nan" (the glibc
+# indefinite's sign bit of its own computed indefinite). Before Card
+# 56 alm printed Rust's "NaN". Before: accept, and the pin is new.
+alm: accept
+pair: split
+exe: out /^nan\nfalse\nfalse\n$/
+lua54: out /%-nan%s+false%s+false/
+luajit: out /nan%s+false%s+false/

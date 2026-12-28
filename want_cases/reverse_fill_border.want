@@ -1,0 +1,17 @@
+# Card 49: the drain-border law — PLAN.md's P9, pinned. The default
+# lane (reserve, base-0) renders the reserve's stamp, 8, where the
+# Luas' border runs the contiguous prefix — the catalogued
+# len-reserve-base0 law, the existing id. The two --len=run lanes
+# agree with the Luas outright: after the catch-up drain heals the
+# reverse fill's parked run, set_core lifts border to the written
+# extent's own border (len - 1 at base-0, len at base-1). Before the
+# lift both printed 1 0 7. The base-1 lane runs the verbatim file (the
+# print line's literals are held, --@).
+alm: accept
+split: len-reserve-base0
+pair: agree
+lua54: out /^7%s+0%s+7%s*$/
+luajit: out /^7%s+0%s+7%s*$/
+exe@len=run: out /^7%s+0%s+7%s*$/
+exe@len=run+index-base=1: out /^7%s+0%s+7%s*$/
+lanes: --len=run, --len=run --index-base=1

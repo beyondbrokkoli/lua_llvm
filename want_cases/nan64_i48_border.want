@@ -1,0 +1,16 @@
+# NaN64 (Card 15): the inline-i48 / BigInt boundary, by value (design
+# §1.2, §10). The string store widens the row to Table<Any>, so the four
+# boundary values ride alm_any_from_int: 2^47-1 and -2^47 are the last
+# inline i48s, 2^47 and -2^47-1 the first BigInts — minted only when
+# ((v << 16) >> 16) != v, interned into the process-wide pool. The pin
+# proves the exact decimal spellings survive the pool (no float
+# fallback, no precision loss) and that the pool's pointer-identity
+# equality answers true/true/false/true. Lua 5.4 prints the integers
+# exactly and agrees with alm on every line; LuaJIT's doubles spell
+# 1.4073748835533e+14 — the pair split is formatting, not value (its
+# eq lines agree). Before: accept, and the pin is new.
+alm: accept
+pair: split
+exe: out /^140737488355327\n%-140737488355328\n140737488355328\n%-140737488355329\ntrue\ntrue\nfalse\ntrue\n$/
+lua54: out /140737488355327%s+%-140737488355328%s+140737488355328%s+%-140737488355329.*true%s+true%s+false%s+true/
+luajit: out /1%.4073748835533e%+14%s+%-1%.4073748835533e%+14.*true%s+true%s+false%s+true/

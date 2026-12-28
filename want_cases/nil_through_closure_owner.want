@@ -1,0 +1,17 @@
+# Card 4 (S11.2) — the card's named case: a nil store to a captured
+# table owner, no borrower. The false-refusal half of the old S9.5
+# (`'nil' releases tables — 'x' is of type Pending`) is gone at the
+# Card 3 baseline: the closure body sees the capture at its
+# definition-site type (Card 11's capture_tys stamp; Card 3's lookup
+# fix), so the Assignment arm's Nil branch sees Tbl, accepts, and
+# hold_entry keeps the binding's type. The lowerer's cell route stores
+# null and the owning cell's runtime reclaim frees the housing
+# keepless — correct with no borrower. accept + agree on all 34 lanes,
+# leak-free. The keep-carrying halves of the lane are pinned by
+# nil_through_closure_borrower / _retread / _nokeep; the card's cited
+# rebind twin by nil_through_closure_rebind.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /released/
+luajit: out /released/

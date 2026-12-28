@@ -1,0 +1,10 @@
+alm: accept
+# HEALED by Card O2: the captured ffi cell's classification (the
+# provenance rule — the mint's row is the minting call's, and the
+# poisoned teardown no longer frees the reserved header out from
+# under the capture). The exe face flipped fatal -> agree; the Luas
+# cannot run the ffi verbs (the oracle lane is unchanged).
+exe: out /^reached\n$/
+oracle: lua-fails
+lua54: fails /module 'ffi' not found:/
+luajit: fails /declaration specifier expected near 'cell'/

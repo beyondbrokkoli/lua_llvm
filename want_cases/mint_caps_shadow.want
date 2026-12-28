@@ -1,0 +1,5 @@
+alm: accept
+exe: out /^reached\n$/
+oracle: lua-fails
+lua54: fails /module 'ffi' not found:/
+luajit: fails /declaration specifier expected near 'cell'/

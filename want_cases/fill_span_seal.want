@@ -1,0 +1,45 @@
+# Card 29: the loop-exit written-extent seal — the honesty faces (the
+# case comment in the .lua carries the full law). The corpus's first
+# fast-store sites: the fill loops here mint the envelope fast stores
+# (the Card 22 census counted 0 in the old corpus), and their (loop,
+# base) claims SEAL — the per-store span_len maintenance leaves the
+# arm (the vectorization killer) and the loop's exit stamps the extent
+# once: extent = guard_final + (k + 1 - step), gated on the
+# loop-ran-at-least-once test, max'd against the standing len. Since
+# Card 34 (D3-rulings.md) the seal mints only under the Q4 predicate
+# (first key at physical zero, unit step, unconditional stores), so
+# the stride and conditional claims here decline to the checked lane.
+# The faces, all on the default lane's prints: t[7] = 14 (the seal's
+# extent is exact — the last written cell answers present), t[8] = nil
+# (the first unwritten index answers absent through the box-on-exit
+# diamond's runtime probe), d[0] = nil (the dead loop — entry 10,
+# bound 5 — `entered` keeps len at 0; a naive exit stamp would have
+# claimed an extent nothing wrote), s[6] = 6 / s[7] = nil (the stride
+# fill's claim declines — conjunct 2 — and the checked lane parks its
+# jumps; s[6] reads back through the overflow map, s[7] answers
+# absent), s[5] = nil (the skipped slot answers ABSENT — the pre-law
+# hole's zeroed cell is retired; the Luas say nil and alm agrees: the
+# in-span-hole law's first corpus exhibit, closed with the law's
+# retirement at Card 34), c[0] = nil / c[5] = nil (the conditional
+# claim declines — conjunct 3 — and the never-taken if writes
+# nothing, extent 0). The last statement is the
+# runtime-len probe: t[j] + 1 with a variable key is Indeterminate,
+# the trap route reaches the runtime's span_len — the trap fires
+# exactly where the plain get would zero-fill (the Card 16 predicate,
+# now fed by the seal's extent), dying the Lua-worded nil-arithmetic
+# fatal. The Luas die the SAME death on the SAME line, having printed
+# every line above identically (t[8], d[0], s[7], s[5], c[0], c[5] are
+# nil in their 1-based reading too) — pair-none, oracle: lua-fails
+# declared, their failure wordings pinned plain. The base-1 twin is
+# byte-identical (measured): the keys shift one slot and land on the
+# same extents, the dead loop and the conditional store stay honest,
+# and the trap dies the same wording — shift: on is the clean shape.
+alm: accept
+exe: fatal /alm runtime error: attempt to perform arithmetic on a nil value/
+# Card 40: the pre-fatal stdout pinned — the pair-none hole closed
+# (the run's kind is fatal; stdout: grades the lines it printed first)
+stdout: out /^14\nnil\nnil\n6\nnil\nnil\nnil\nnil\n$/
+oracle: lua-fails
+lua54: fails /attempt to perform arithmetic on a nil value %(field '%?'%)/
+luajit: fails /attempt to perform arithmetic on a nil value/
+lanes: --index-base=1

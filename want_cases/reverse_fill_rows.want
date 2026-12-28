@@ -1,0 +1,12 @@
+# Card 37 (Q3 closed — the catch-up drain): the reverse fill of ROWS
+# is the drain's ownership face — every parked row re-houses into the
+# span with its lane intact (no reclaim, no drop), the reads answer
+# exactly what the Luas answer, and the exe agrees outright (the
+# checksum pin rides the agree). The mixed face: one early park, then
+# a forward fill walking into it — the drain heals the run the moment
+# len reaches it.
+alm: accept
+exe: agree
+pair: agree
+lua54: out /24995000	3	42	nil	0	9998/
+luajit: out /24995000	3	42	nil	0	9998/

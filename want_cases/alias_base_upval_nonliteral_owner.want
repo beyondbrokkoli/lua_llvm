@@ -1,0 +1,11 @@
+# Card O2 (the pack's P3-live): the non-literal owned capture. The
+# cell's initializer is a call result — the legacy syntactic
+# classification left the box non-owning. Card O2 classifies from the
+# solve (a Fresh return the cell owns) and discharges the alias's
+# exit free. C-5 order law: the post-capture read precedes the
+# creation (a read after it refuses at compile time).
+alm: accept
+exe: agree
+pair: agree
+lua54: out /^1\n$/
+luajit: out /^1\n$/
