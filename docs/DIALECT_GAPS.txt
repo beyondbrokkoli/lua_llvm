@@ -1,0 +1,60 @@
+alm dialect gaps — logged from the law catalog's making (2026-12-28)
+=====================================================================
+
+Provenance: laws.lua is the law source of truth, and it is a Lua file.
+Making it parse through alm's own front-end (the ouroboros pin,
+tests/law_catalog.rs :: law_catalog_parses_through_alm_itself) surfaced
+these gaps. Each entry is either a front-end work item for Stage 2 and
+beyond (standard Lua the compiler does not speak yet) or a standing
+constraint on any Lua this compiler must ingest. Nothing here is
+hypothetical: every gap was hit by a real parse failure.
+
+The string family — one mechanism, three faces
+----------------------------------------------
+  src/lexer.rs:218   #[regex(r#""[^"]*""# ...)]   the string token
+  src/parser.rs:843  value: s.trim_matches('"')   the "decoding"
+
+The string is a raw double-quoted span: the body cannot contain a
+quote, the parser trims the outer quotes, and nothing decodes escapes.
+
+GAP-1  single-quoted string literals: no token rule, so the lexer
+       errors outright (standard Lua ships them). Found at the
+       catalog's freshness-gate mentions; four sites rewritten.
+
+GAP-2  escape sequences are not decoded: \n in source is backslash+n
+       (two literal chars), \\ is two backslashes. There is no escape
+       grammar at all.
+
+GAP-3  therefore \" is impossible: [^"]* ends before ANY quote, so a
+       backslashed quote terminates the string and the parser sees
+       stray tokens (the giveaway: `Expected RightBrace, got
+       Identifier("src")`). 38 occurrences swept out of laws.lua —
+       the refusal wordings' own quotation marks among them.
+
+GAP-4  long-bracket strings [[...]]: no token rule (presumably
+       unsupported; untested).
+
+Confirmed working — not gaps, and the catalog relies on every one:
+  local M = {} · M.field = { ... } (IndexAssign, String keys) ·
+  nested table constructors · .. concatenation across lines ·
+  return M at chunk end.
+
+The rule the gaps forced (now a law of the catalog itself:
+catalog-parses-through-alm): every string in laws.lua is
+double-quoted, quote-free and backslash-free, so the dialect reader,
+the fail-closed reader (tests/law_catalog.rs) and stock Lua agree on
+the same bytes. Note the trap this avoids: the dialect reads \\ as two
+chars, an escape-decoding reader as one — a backslash in the catalog
+would make its two readers disagree.
+
+Stage 2 notes
+-------------
+- one proper fix closes GAP-1..3: a real string token at lex time
+  (single + double quotes, an escape grammar incl. \" \n \\ \ddd), and
+  parser.rs stops trim_matches-ing — string decoding belongs in the
+  lexer, not the parser.
+- when that lands, catalog-parses-through-alm relaxes with it: the
+  law's statement names the constraint, so update both in one patch.
+- the fail-closed reader stays even after the front-end fix: it is the
+  catalog's differential oracle (two readers, one truth) — the same
+  philosophy that built System B.

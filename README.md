@@ -1,6 +1,6 @@
 # alm — Inhaltsverzeichnis
 
-Gesetze: `laws.lua` · Prüfung: `lua law_check.lua` (`--facts` führt die Trigger aus) · schnelle Bahn: `alm_fast.lua`
+Gesetze: `laws.lua` · Prüfung: `lua law_check.lua` (`--facts` führt die Trigger aus) · Rust-Audit: `tests/law_catalog.rs` (in jedem `cargo test`) · schnelle Bahn: `alm_fast.lua`
 Handbuch (Stand vor der Kommentar-Reduktion): `docs/VERIFICATION_MANUAL.txt`
 
 ## Kommentar-Reduktion `b9d52b1` — eine Zeile je Datei

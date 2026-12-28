@@ -716,6 +716,9 @@ for _, law in ipairs(catalog.laws) do
   if type(law.rationale) ~= "string" or law.rationale == "" then
     errs[#errs + 1] = "rationale missing/empty"
   end
+  if law.diag ~= nil and (type(law.diag) ~= "string" or law.diag == "") then
+    errs[#errs + 1] = "diag must be a non-empty string when present"
+  end
   if type(law.scope) ~= "table" or #law.scope == 0 then
     errs[#errs + 1] = "scope missing/empty"
   end
