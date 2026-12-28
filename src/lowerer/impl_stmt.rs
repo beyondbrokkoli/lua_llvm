@@ -434,8 +434,11 @@ impl<'a> IrLowerer<'a> {
                     // compiled-body plan
                     None
                 };
+                let hidden_store = self.current_instance() == InstanceId::ROOT
+                    && self.shape.hidden_keep_stores.contains(&stmt.id());
                 let lane = if compiled_keeps.is_some_and(|k| !k.is_empty())
                     || displace_keeps.is_some_and(|k| !k.is_empty())
+                    || hidden_store
                 {
                     StoreLane::Checked
                 } else {
@@ -532,12 +535,35 @@ impl<'a> IrLowerer<'a> {
                         if let Some(verdicts) = displace_keeps.filter(|k| !k.is_empty()) {
                             merged.extend(verdicts.iter().cloned());
                         }
+                        // the hidden caller-borrower pointers (F7 Stage
+                        // 2b-1): the callee's gated store rides
+                        // keeps=[local_borrowers..., hidden_caller_ptrs...]
+                        // in ONE list — the W1 x W7 same-row wall kept at
+                        // the fold means the local plan and the hidden
+                        // tail never both claim the same row
+                        let hidden = if hidden_store {
+                            self.fn_frames
+                                .last()
+                                .map(|f| f.hidden_keep_regs.clone())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         match (!merged.is_empty()).then_some(merged) {
                             Some(verdicts) => {
-                                let keep_regs = self.resolve_own_keeps(&verdicts)?;
+                                let mut keep_regs = self.resolve_own_keeps(&verdicts)?;
+                                keep_regs.extend(hidden);
+                                keep_regs.sort_unstable_by_key(|r| r.id);
+                                keep_regs.dedup_by_key(|r| r.id);
                                 self.table_set_keep(t_reg, key, v_reg, &store_elem, keep_regs)?;
                             }
-                            None => self.table_set(t_reg, key, v_reg, &store_elem)?,
+                            None => {
+                                if hidden.is_empty() {
+                                    self.table_set(t_reg, key, v_reg, &store_elem)?;
+                                } else {
+                                    self.table_set_keep(t_reg, key, v_reg, &store_elem, hidden)?;
+                                }
+                            }
                         }
                     }
                 }

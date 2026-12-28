@@ -440,6 +440,22 @@ impl Analyzer {
         keys: impl IntoIterator<Item = Option<i64>> + Clone,
         skip: Option<&str>,
     ) -> (Vec<String>, Vec<usize>) {
+        let (borrowers, hits) = self.cell_borrowers_keyed(obj_sites, keys, skip);
+        (borrowers.into_iter().map(|(_, n)| n).collect(), hits)
+    }
+
+    /// cell_borrowers with each borrower's walk-scope depth carried
+    /// alongside its name — the (depth, name) identity the caller-side
+    /// borrower plan keys on (F7 Stage 2b-1). The loop is
+    /// cell_borrowers' own, verbatim; the only delta is the enumerate,
+    /// so the two can never disagree on which live binding borrows
+    /// which key.
+    pub(super) fn cell_borrowers_keyed(
+        &self,
+        obj_sites: &BTreeSet<usize>,
+        keys: impl IntoIterator<Item = Option<i64>> + Clone,
+        skip: Option<&str>,
+    ) -> (BTreeSet<(usize, String)>, Vec<usize>) {
         let targets: Vec<usize> = obj_sites
             .iter()
             .copied()
@@ -447,7 +463,7 @@ impl Analyzer {
             .collect();
         let obj_ghosts: Vec<usize> = obj_sites.iter().copied().filter(is_ghost).collect();
         if targets.is_empty() && obj_ghosts.is_empty() {
-            return (Vec::new(), Vec::new());
+            return (BTreeSet::new(), Vec::new());
         }
         let held: BTreeSet<usize> = self
             .walk
@@ -460,9 +476,9 @@ impl Analyzer {
             .flat_map(|(_, ts)| ts.shape.aliases.iter().copied())
             .filter(is_ghost)
             .collect();
-        let mut borrowers: Vec<String> = Vec::new();
+        let mut borrowers: BTreeSet<(usize, String)> = BTreeSet::new();
         let mut hits: Vec<usize> = Vec::new();
-        for scope in &self.walk.scopes {
+        for (depth, scope) in self.walk.scopes.iter().enumerate() {
             for (n, ts) in scope {
                 if skip.is_some_and(|b| b == n) || value_kind(&ts.shape.ty) {
                     continue;
@@ -478,8 +494,8 @@ impl Analyzer {
                         hits.push(g);
                     }
                 }
-                if hit && !borrowers.contains(n) {
-                    borrowers.push(n.clone());
+                if hit {
+                    borrowers.insert((depth, n.clone()));
                 }
             }
         }

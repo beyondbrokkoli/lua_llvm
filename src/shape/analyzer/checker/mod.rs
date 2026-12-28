@@ -147,6 +147,9 @@ pub(super) struct CheckCtx {
     pub call_site_borrows: super::CallSiteBorrows,
     pub transitive_call_site_borrows: super::CallSiteBorrows,
     pub call_site_borrow_census: super::CallSiteBorrowCensus,
+    pub call_site_key_borrowers: super::CallSiteKeyBorrowers,
+    pub fn_key_stores: BTreeMap<(NodeId, String, Option<i64>), BTreeSet<NodeId>>,
+    pub addr_taken: BTreeSet<NodeId>,
     pub root_returned: BTreeSet<String>,
 }
 
@@ -173,12 +176,33 @@ pub(super) struct CheckFacts {
     pub divergent_home_joins: BTreeMap<(NodeId, String), NodeId>,
     pub compiled_body_checked: BTreeSet<NodeId>,
     pub compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
+    /// the caller-borrower plan per lifted W1 call site: the live
+    /// borrower bindings' walk-scope (depth, name) pairs recorded at
+    /// borrow time (F7 Stage 2b-1)
+    pub compiled_call_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
+    /// per compiled fn: how many hidden read-only borrower-pointer
+    /// parameters its ABI appends (0 = no lift — the pre-2b-1 ABI)
+    pub fn_hidden_arity: BTreeMap<NodeId, usize>,
+    /// the callee's own row stores that must carry the hidden caller
+    /// pointers in their keep list, keyed by the store's NodeId
+    pub hidden_keep_stores: BTreeSet<NodeId>,
     pub site_names: BTreeMap<usize, String>,
     pub eq_folds: BTreeMap<NodeId, bool>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 pub(super) type BindingCoord = (Option<NodeId>, usize, String);
+
+/// a call site whose W1 wall was suppressed pending the fold's
+/// component-wide verdict: the borrower backing, the hitting keys, and
+/// the names the refusal needs if the fold disqualifies the callee
+pub(super) struct W1LiftCandidate {
+    pub callee: NodeId,
+    pub borrower: (usize, String),
+    pub keys: BTreeSet<i64>,
+    pub name: String,
+    pub param: String,
+}
 
 pub(super) struct Checker {
     frames: Vec<Frame>,
@@ -224,6 +248,14 @@ pub(super) struct Checker {
     frame_row_borrows: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
     compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
     compiled_fn_aliases: BTreeSet<String>,
+    /// the W1 wall suppressions awaiting the fold's component-wide
+    /// verdict (F7 Stage 2b-1) — keyed by the call site
+    w1_lift_candidates: BTreeMap<NodeId, W1LiftCandidate>,
+    /// the fold's surviving lifts: the caller-borrower plans, the
+    /// per-callee hidden arities, and the gated stores
+    w1_call_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
+    w1_hidden_arity: BTreeMap<NodeId, usize>,
+    w1_hidden_keep_stores: BTreeSet<NodeId>,
     scc_faces_applied: BTreeSet<NodeId>,
     checking_compiled: Option<NodeId>,
     cycle_call_tys: BTreeMap<NodeId, Vec<Ty>>,

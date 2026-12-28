@@ -283,6 +283,15 @@ pub struct ShapeFacts {
     pub divergent_home_joins: BTreeMap<(NodeId, String), NodeId>,
     pub compiled_body_checked: BTreeSet<NodeId>,
     pub compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
+    /// the caller-borrower plan per lifted W1 call site: walk-scope
+    /// (depth, name) pairs recorded at borrow time (F7 Stage 2b-1)
+    pub compiled_call_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
+    /// per compiled fn: the hidden read-only borrower-pointer parameter
+    /// count its ABI appends (0/absent = the pre-2b-1 ABI)
+    pub fn_hidden_arity: BTreeMap<NodeId, usize>,
+    /// the callee's row stores that must carry the hidden caller
+    /// pointers in their keep list
+    pub hidden_keep_stores: BTreeSet<NodeId>,
     pub ffi_verbs: BTreeMap<NodeId, FfiVerb>,
     pub builtin_verbs: BTreeMap<NodeId, BuiltinVerb>,
     pub ffi_mints: BTreeMap<NodeId, FfiMint>,

@@ -1,6 +1,6 @@
 use super::super::constraints::UnknownStore;
 use super::type_helpers::body_has_valued_return;
-use super::{Checker, FnSummary, ParamFate, ReturnCtx};
+use super::{Checker, FnSummary, ParamFate, ReturnCtx, W1LiftCandidate};
 use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::join_ty;
@@ -184,7 +184,22 @@ impl Checker {
                 }
                 let site = expr.id();
                 if self.w1_claim_hits(site, i, &[(fn_ptr, p.clone())], &keys) {
-                    return Err(w1_refusal(name, p));
+                    // the lift predicate (F7 Stage 2b-1): the claim
+                    // must be backed by concrete keys the callee's OWN
+                    // stores displace, backed by exactly one live
+                    // unshadowed non-returned borrower binding the
+                    // caller probe can name. Anything less stays
+                    // refused here; a candidate that passes every
+                    // local condition still waits for the fold's
+                    // component-wide verdict (Checker::finish), which
+                    // disqualifies addr-taken / divergent callees by
+                    // re-raising this same refusal.
+                    let hits = self.w1_concrete_hits(site, i, fn_ptr, p, &keys);
+                    if hits.is_empty()
+                        || !self.w1_lift_candidate(site, i, fn_ptr, p, &hits, &keys, name)
+                    {
+                        return Err(w1_refusal(name, p));
+                    }
                 }
             }
         }
@@ -779,6 +794,218 @@ impl Checker {
             || (keys.contains(&None) && !census_keys.is_empty())
             || (*census_any && !keys.is_empty())
     }
+
+    /// the concrete Some(k) subset of w1_claim_hits' hit — the keys a
+    /// lift may act on. The None wildcards (the dynamic-key faces,
+    /// :779-780 above) stay refusal-only: they prove the claim overlaps
+    /// but never name the displaced row, and `param_displace_cond_dyn_key`
+    /// stays walled on them.
+    fn w1_concrete_hits(
+        &self,
+        site: NodeId,
+        pos: usize,
+        fn_ptr: NodeId,
+        param: &str,
+        keys: &BTreeSet<Option<i64>>,
+    ) -> BTreeSet<i64> {
+        let mut hits: BTreeSet<i64> = BTreeSet::new();
+        // the direct claim's concrete keys and the census's concrete
+        // keys only — the TRANSITIVE map never feeds a lift (Bug 2): a
+        // transitive claim means some displacement reaches the callee
+        // only through a forwarded call, which the hidden tail does not
+        // cover; w1_lift_candidate walls any transitive overlap
+        if let Some(m) = self.ctx.call_site_borrows.get(&(fn_ptr, site)) {
+            for k in m.get(param).into_iter().flatten() {
+                if let Some(k) = k
+                    && keys.contains(&Some(*k))
+                {
+                    hits.insert(*k);
+                }
+            }
+        }
+        if let Some((census_keys, _)) = self.ctx.call_site_borrow_census.get(&(site, pos)) {
+            for k in census_keys {
+                if let Some(k) = k
+                    && keys.contains(&Some(*k))
+                {
+                    hits.insert(*k);
+                }
+            }
+        }
+        hits
+    }
+
+    /// the local lift predicate for one call site (F7 Stage 2b-1). Every
+    /// condition here is site-local; the component-wide verdict (no
+    /// addr-taken / divergent callee anywhere in the dispatch relation)
+    /// stays with the fold in Checker::finish. Passing this records a
+    /// W1LiftCandidate and suppresses this instance of the wall.
+    #[allow(clippy::too_many_arguments)]
+    fn w1_lift_candidate(
+        &mut self,
+        site: NodeId,
+        pos: usize,
+        fn_ptr: NodeId,
+        param: &str,
+        hits: &BTreeSet<i64>,
+        keys: &BTreeSet<Option<i64>>,
+        name: &str,
+    ) -> bool {
+        // the site's plan is minted from the caller body's own walk:
+        // never inside an inline expansion, never inside a loop
+        if !self.inline_stack.is_empty() || self.loop_depth != 0 {
+            return false;
+        }
+        // the 2b-1 gate lifts root-caller sites only (Bug 4): the
+        // walk-depth alignment to the lowerer's scopes is production-
+        // proven for the root extent (the W7' plans' alignment); a
+        // compiled caller's body-relative alignment is later-arc work
+        if self.checking_compiled.is_some() {
+            return false;
+        }
+        // the callee's store is not loop-nested (the banked loop_nested
+        // fate — fn_loop_store_params)
+        if self
+            .ctx
+            .fn_loop_store_params
+            .contains(&(fn_ptr, param.to_string()))
+        {
+            return false;
+        }
+        // the mixed faces stay walled (Bug 2): a dynamic displaced key
+        // among the param's fate, a None claim, a census wildcard, or
+        // any transitive overlap means some displacement the callee
+        // can perform is not covered by the concrete keys the tail
+        // keeps for — the un-covered displacement lowers keepless
+        if keys.contains(&None) {
+            return false;
+        }
+        if let Some(m) = self.ctx.call_site_borrows.get(&(fn_ptr, site))
+            && let Some(ks) = m.get(param)
+            && ks.contains(&None)
+        {
+            return false;
+        }
+        if let Some((census_keys, census_any)) = self.ctx.call_site_borrow_census.get(&(site, pos))
+            && (census_keys.contains(&None) || *census_any)
+        {
+            return false;
+        }
+        if let Some(m) = self.ctx.transitive_call_site_borrows.get(&(fn_ptr, site))
+            && let Some(ks) = m.get(param)
+            && ks.iter().any(|k| keys.contains(k))
+        {
+            return false;
+        }
+        // the callee's own body checked (the once-guard runs before
+        // this wall, but the fold re-verifies too), and every store
+        // that displaces a hitting key is DIRECT (fn_key_stores — not
+        // the transitive summary merge) with an EMPTY local W7 keep
+        // plan (the W1 x W7 same-row wall: a local co-owner plus the
+        // 1-bit detached flag cannot arbitrate two deaths)
+        if !self.body_checked.contains(&fn_ptr) {
+            return false;
+        }
+        for k in hits {
+            let Some(stores) = self
+                .ctx
+                .fn_key_stores
+                .get(&(fn_ptr, param.to_string(), Some(*k)))
+            else {
+                return false;
+            };
+            if stores.is_empty() {
+                return false;
+            }
+            for stmt in stores {
+                if self
+                    .compiled_store_keeps
+                    .get(stmt)
+                    .is_some_and(|plan| !plan.is_empty())
+                {
+                    return false;
+                }
+            }
+        }
+        // the borrower backing: EVERY hitting key must be backed by a
+        // non-empty borrower entry (Bug 3 — a claimed key with no
+        // borrower identity is a claim the plan cannot name; never
+        // silently skip it), and the union must be EXACTLY ONE live
+        // (depth, name) binding
+        let mut borrowers: BTreeSet<(usize, String)> = BTreeSet::new();
+        for k in hits {
+            let Some(ks) = self.ctx.call_site_key_borrowers.get(&(site, pos, Some(*k))) else {
+                return false;
+            };
+            if ks.is_empty() {
+                return false;
+            }
+            borrowers.extend(ks.iter().cloned());
+        }
+        if borrowers.len() != 1 {
+            return false;
+        }
+        let borrower = match borrowers.iter().next() {
+            Some(b) => b.clone(),
+            None => return false,
+        };
+        let (depth, bname) = &borrower;
+        // the borrower is a plain Name keep: no captured (cell) binding
+        // — a Slot keep routes through the cell box, and 2b-1's hidden
+        // args carry row/cell pointers only for unboxed bindings
+        if self
+            .ctx
+            .fn_capture_depths
+            .iter()
+            .any(|(_, m)| m.get(bname.as_str()) == Some(depth))
+        {
+            return false;
+        }
+        // the borrower is not a call-result binding (a returned row,
+        // `r = g(a)`): the return channel is 2b-2's ret-summary work —
+        // fn_read_panic and its fiction-read twin stay walled this arc
+        // (the sealed 15-cluster split)
+        if self.call_result_locals.contains(&(*depth, bname.clone())) {
+            return false;
+        }
+        // the borrower is not returned from the enclosing body (the
+        // return channel is 2b-2's ret-summary work); the gate lifts
+        // root callers only, so the root-AST-wide set is the returned
+        // set
+        if self.ctx.root_returned.contains(bname) {
+            return false;
+        }
+        // the borrower is not shadowed at the site (the frames-based
+        // check the W7' gate uses): a shadowed borrower is never
+        // exclude-and-lifted — the whole site stays walled
+        if self
+            .frames
+            .iter()
+            .skip(*depth)
+            .any(|f| f.types.contains_key(bname))
+        {
+            return false;
+        }
+        // one plan per site (Bug 1): a second hitting parameter at the
+        // same call site would overwrite the first candidate, and the
+        // overwritten borrower's row would displace keepless — two
+        // borrower-backed parameters stay walled
+        if self.w1_lift_candidates.contains_key(&site) {
+            self.w1_lift_candidates.remove(&site);
+            return false;
+        }
+        self.w1_lift_candidates.insert(
+            site,
+            W1LiftCandidate {
+                callee: fn_ptr,
+                borrower,
+                keys: hits.clone(),
+                name: name.to_string(),
+                param: param.to_string(),
+            },
+        );
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1235,7 +1462,7 @@ impl Visitor for FrameBorrowProbe {
     }
 }
 
-fn w1_refusal(name: &str, p: &str) -> Diagnostic {
+pub(super) fn w1_refusal(name: &str, p: &str) -> Diagnostic {
     Diagnostic::ty(format!(
         "the compiled fn '{name}' stores into its parameter \
          '{p}' — the argument's rows may be borrowed across \

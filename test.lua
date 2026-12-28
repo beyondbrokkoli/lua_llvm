@@ -2268,22 +2268,19 @@ local COMPILE_DIFF_ALLOWED = {
     captured_owner_rebound = "is an env%-borrowed table",
     -- F7 · W1 (expand_compiled_call call-site wall): the callee stores
     -- rows through a table parameter whose argument is not a locally
-    -- constructed table — the displaced rows are the caller's.
-    alias_base_param_caller_borrower = "stores into its parameter",
-    f1_arm_gated_repro = "stores into its parameter",
-    f1_dangling_store_repro = "stores into its parameter",
+    -- constructed table — the displaced rows are the caller's. Stage
+    -- 2b-1 lifted the eight straight-keep faces (the constant-key,
+    -- single-borrower class now rides the hidden read-only caller
+    -- pointer tail); the wall keeps the unprovable-argument faces
+    -- below (the id-arg family, the dynamic-key wildcard, the
+    -- ret-summary family).
     f1_id_arg_repro = "stores into its parameter",
     ffi_mixed_row_freed_fill = "stores into its parameter",
     ffi_mixed_row_freed_zero_iter = "stores into its parameter",
     fn_read_panic = "stores into its parameter",
     freed_header_has_read = "stores into its parameter",
     freed_header_len_read = "stores into its parameter",
-    param_displace_cond_double_store = "stores into its parameter",
     param_displace_cond_dyn_key = "stores into its parameter",
-    param_displace_cond_panic = "stores into its parameter",
-    param_displace_cond_skip = "stores into its parameter",
-    param_displace_double_store = "stores into its parameter",
-    param_displace_panic = "stores into its parameter",
     -- F7 · W2 (FrameBorrowProbe): a fresh row stored into a
     -- caller-owned capture or its alias displaces the occupant the
     -- caller's frame owns.

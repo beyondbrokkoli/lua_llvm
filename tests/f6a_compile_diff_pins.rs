@@ -222,13 +222,15 @@ print(r[0])
 // --- S3 W1: the call-site param-store wall ---
 
 #[test]
-fn s3_w1_param_store_of_housed_record_refuses() {
-    // param_displace_panic's shape: the callee stores a fresh row
-    // through its parameter into a record whose row the caller still
-    // borrows. The argument is not a locally constructed table, so
-    // the call refuses instead of freeing the caller's row.
-    assert_refuses(
-        "s3_w1_param_displace",
+fn s3_w1_param_store_of_housed_record_lifts_s2b1() {
+    // Stage 2a pinned the param_displace_panic shape here as
+    // `s3_w1_param_store_of_housed_record_refuses`; Stage 2b-1 lifts
+    // it: the caller's single live borrower rides the hidden read-only
+    // tail, the runtime's pointer identity spares the displaced row,
+    // and the borrower's binding-keyed death frees it through the
+    // detached lane. Measured before the lift: the W1 refusal.
+    let run = build_and_run_compiled(
+        "s3_w1_param_displace_lifted",
         "\
 local a = { {1}, {2} }
 local r = a[0]
@@ -236,8 +238,9 @@ local f = function(t) t[0] = {0, 7} end
 f(a)
 print(r[0])
 ",
-        "stores into its parameter",
-    );
+    )
+    .expect("the housed-record param store lifts through the hidden tail");
+    assert_clean(&run, "1\n");
 }
 
 #[test]

@@ -183,6 +183,7 @@ impl<'a> IrLowerer<'a> {
             carrier_deaths: Vec::new(),
             return_deaths: Vec::new(),
             return_escape: false,
+            hidden_keep_regs: Vec::new(),
         });
         self.return_ctxs.push(ReturnCtx {
             kind: ReturnKind::Inline { ty: ret_ty.clone() },
@@ -220,6 +221,26 @@ impl<'a> IrLowerer<'a> {
                     reg,
                     ty: ty.clone(),
                 });
+            }
+            // the hidden read-only caller-borrower pointer parameters
+            // (F7 Stage 2b-1): appended after the visible tail in the
+            // ABI, never declared as bindings — the callee only reads
+            // them into its gated stores' keep lists. A zero arity
+            // appends nothing, byte-identical to the pre-2b-1 prologue.
+            let hidden_arity = an.shape.fn_hidden_arity.get(&fn_node).copied().unwrap_or(0);
+            for j in 0..hidden_arity {
+                let r = an.next_reg();
+                let row = Reg::<Ptr>::new(r);
+                params.push(CompiledParam {
+                    name: format!("$keep{j}"),
+                    reg: AnyReg::Ptr(row),
+                    ty: Ty::Tbl(Box::new(Ty::Unknown(0))),
+                });
+                an.fn_frames
+                    .last_mut()
+                    .expect("the compiled fn's frame is on the stack")
+                    .hidden_keep_regs
+                    .push(row);
             }
             if !face_empty {
                 an.enter_env_ctx(env_reg, fn_node)?;
@@ -291,6 +312,7 @@ impl<'a> IrLowerer<'a> {
                              closure whose body the compiled route never checked"
                         ))));
                     }
+                    self.assert_no_hidden_arity(*node, "a divergent dispatch's narrowed target");
                     let ret_ty = self
                         .shape
                         .fn_defs
@@ -422,6 +444,7 @@ impl<'a> IrLowerer<'a> {
                         )));
                     }
                     let r = self.next_reg();
+                    self.assert_no_hidden_arity(*node, "a compiled call's closure argument");
                     self.emit(bridges::fn_ptr(
                         Reg::new(r),
                         format!("alm_fn_{}", node.raw()),
@@ -439,6 +462,9 @@ impl<'a> IrLowerer<'a> {
                              the compiled frame (F7's interprocedural \
                              ownership summaries)",
                         )));
+                    }
+                    for t in targets {
+                        self.assert_no_hidden_arity(*t, "a compiled call's closure-set argument");
                     }
                     match tr.reg {
                         crate::ir::AnyReg::Ptr(p) => {
@@ -468,6 +494,51 @@ impl<'a> IrLowerer<'a> {
 
         let target = repr_of(&ret_ty).reg(reg);
         let symbol = format!("alm_fn_{}", fn_node.raw());
+        // the hidden read-only caller-borrower tail (F7 Stage 2b-1):
+        // every caller of a callee whose ABI gained hidden args passes
+        // exactly fn_hidden_arity pointer args — the lifted sites pass
+        // their resolved borrower rows, every other site (claim-free,
+        // or an inlined copy whose plan cannot resolve) pads null
+        // (null-inert in the runtime's keeps scan). The borrower
+        // resolution registers the binding-keyed deaths through
+        // resolve_own_keeps, exactly the Stage 2a path.
+        let hidden_arity = self
+            .shape
+            .fn_hidden_arity
+            .get(&fn_node)
+            .copied()
+            .unwrap_or(0);
+        let visible_arity = arg_vec.len();
+        let mut keep_regs: Vec<Reg<Ptr>> = Vec::new();
+        if hidden_arity > 0
+            && self.current_instance() == InstanceId::ROOT
+            && let Some(plan) = self.shape.compiled_call_keeps.get(&call_ptr)
+        {
+            let verdicts = self.compiled_call_keep_verdicts(plan);
+            keep_regs = self.resolve_own_keeps(&verdicts)?;
+        }
+        assert!(
+            keep_regs.len() <= hidden_arity,
+            "the hidden-arg ABI: a lifted site resolved {} borrower \
+             registers for a callee whose component arity is {hidden_arity} — \
+             the fold's single-borrower lock caps every site at one",
+            keep_regs.len()
+        );
+        while keep_regs.len() < hidden_arity {
+            let r = self.next_reg();
+            self.emit(bridges::load_null(Reg::new(r)));
+            keep_regs.push(Reg::new(r));
+        }
+        for k in &keep_regs {
+            arg_vec.push(AnyReg::Ptr(*k));
+        }
+        assert_eq!(
+            arg_vec.len(),
+            visible_arity + hidden_arity,
+            "the hidden-arg ABI arity desynced: {visible_arity} visible \
+             args plus {hidden_arity} hidden args must be exactly the \
+             call's arg tail (a structural desync, not a program error)"
+        );
         self.emit(bridges::call_direct(target, symbol, env, arg_vec));
         let value_reg = if matches!(&ret_ty, Ty::Closure(_) | Ty::ClosureSet(_)) {
             let null_r = self.next_reg();
@@ -546,6 +617,9 @@ impl<'a> IrLowerer<'a> {
                  (a straight-line overwrite of a divergent local refuses here)"
             ))));
         };
+        for t in targets {
+            self.assert_no_hidden_arity(*t, "a divergent dispatch's target");
+        }
         let ret_ty = self
             .shape
             .fn_defs

@@ -114,6 +114,7 @@ type CallSiteBorrows = BTreeMap<(NodeId, NodeId), BTreeMap<String, BTreeSet<Opti
 type CallSiteBorrowGhosts = BTreeMap<(NodeId, NodeId), Vec<(String, Option<i64>, usize)>>;
 type CallSiteDisplace = BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>;
 type CallSiteBorrowCensus = BTreeMap<(NodeId, usize), (BTreeSet<Option<i64>>, bool)>;
+type CallSiteKeyBorrowers = BTreeMap<(NodeId, usize, Option<i64>), BTreeSet<(usize, String)>>;
 
 struct WalkState {
     scopes: Vec<Scope>,
@@ -677,6 +678,16 @@ struct Analyzer {
     fn_passthrough_sites: BTreeMap<NodeId, BTreeMap<usize, BTreeSet<String>>>,
     transitive_call_site_borrows: CallSiteBorrows,
     call_site_borrow_census: CallSiteBorrowCensus,
+    /// the live bindings borrowing each claimed key of each call-site
+    /// argument, keyed (site, arg position, claimed key) — the
+    /// borrower identities behind call_site_borrows' key sets (F7
+    /// Stage 2b-1's caller-borrower plan)
+    call_site_key_borrowers: CallSiteKeyBorrowers,
+    /// fns whose value was read in a non-callee position (an argument, a
+    /// local's initializer, a store value, a return, a capture): such a
+    /// fn's symbol escapes as an address, so it can never gain hidden
+    /// borrower arguments (F7 Stage 2b-1)
+    addr_taken: BTreeSet<NodeId>,
     fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
@@ -875,6 +886,8 @@ pub fn analyze_with_own_plan(
         fn_passthrough_sites: BTreeMap::new(),
         transitive_call_site_borrows: BTreeMap::new(),
         call_site_borrow_census: BTreeMap::new(),
+        call_site_key_borrowers: BTreeMap::new(),
+        addr_taken: BTreeSet::new(),
         fn_ret_reads: BTreeMap::new(),
         fn_ret_read_impure: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
@@ -1024,6 +1037,9 @@ pub fn analyze_with_own_plan(
         call_site_borrows: a.call_site_borrows.clone(),
         transitive_call_site_borrows: a.transitive_call_site_borrows.clone(),
         call_site_borrow_census: a.call_site_borrow_census.clone(),
+        call_site_key_borrowers: a.call_site_key_borrowers.clone(),
+        fn_key_stores: a.fn_key_stores.clone(),
+        addr_taken: a.addr_taken.clone(),
         root_returned,
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
@@ -1099,8 +1115,9 @@ pub fn analyze_with_own_plan(
                 }
             }
         }
-        if checker_ran {
-            chk.finish(&mut a.lattice.unknowns);
+        if checker_ran && let Err(msg) = chk.finish(&mut a.lattice.unknowns) {
+            a.ledger.diagnostics.push(msg.with_site(None));
+            checker_ran = false;
         }
         if let Err(err) = a.decide_root_exit(rec) {
             a.ledger.diagnostics.push(err.0);
@@ -1534,6 +1551,9 @@ impl Recorded {
             divergent_home_joins: self.chk.divergent_home_joins,
             compiled_body_checked: self.chk.compiled_body_checked,
             compiled_store_keeps: self.chk.compiled_store_keeps,
+            compiled_call_keeps: self.chk.compiled_call_keeps,
+            fn_hidden_arity: self.chk.fn_hidden_arity,
+            hidden_keep_stores: self.chk.hidden_keep_stores,
             ffi_verbs: self.chk.ffi_verbs,
             builtin_verbs: self.chk.builtin_verbs,
             ffi_mints: self.chk.ffi_mints,

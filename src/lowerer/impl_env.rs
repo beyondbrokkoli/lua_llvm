@@ -45,6 +45,7 @@ impl<'a> IrLowerer<'a> {
         let saved_block = self.current_block;
         for (block, word, node) in mints {
             self.current_block = block;
+            self.assert_no_hidden_arity(node, "an env face's fn word");
             self.emit(bridges::fn_ptr(word, format!("alm_fn_{}", node.raw())));
         }
         for (block, word) in nulls {

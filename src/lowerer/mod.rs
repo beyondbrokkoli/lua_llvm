@@ -114,6 +114,10 @@ struct FnFrame {
     carrier_deaths: Vec<(String, Reg<Ptr>)>,
     return_deaths: Vec<CarriedDeath>,
     return_escape: bool,
+    /// the hidden read-only caller-borrower pointer parameters this
+    /// compiled fn's ABI appends (F7 Stage 2b-1): their registers ride
+    /// every gated store's keep list
+    hidden_keep_regs: Vec<Reg<Ptr>>,
 }
 
 struct FreeHandles {

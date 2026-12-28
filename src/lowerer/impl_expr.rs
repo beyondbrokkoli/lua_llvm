@@ -200,6 +200,11 @@ impl<'a> IrLowerer<'a> {
                     carrier_deaths: Vec::new(),
                     return_deaths: Vec::new(),
                     return_escape: false,
+                    // an inline-expanded body is never a hidden-arg
+                    // compiled fn (the marks separate the lanes), and
+                    // the fold walls every divergent callee — the
+                    // expansion's frame carries no hidden tail
+                    hidden_keep_regs: Vec::new(),
                 });
                 self.in_block(|an| {
                     for (p, (tr, layout)) in def.params.iter().zip(arg_regs) {
@@ -566,6 +571,10 @@ impl<'a> IrLowerer<'a> {
                         && self.shape.env_faces.get(&ptr).is_none_or(|f| f.is_empty())
                     {
                         let r = self.next_reg();
+                        self.assert_no_hidden_arity(
+                            ptr,
+                            "an fn value read of a creation-env binding",
+                        );
                         self.emit(bridges::fn_ptr(
                             Reg::new(r),
                             format!("alm_fn_{}", ptr.raw()),
@@ -596,6 +605,7 @@ impl<'a> IrLowerer<'a> {
                         && self.shape.env_faces.get(node).is_none_or(|f| f.is_empty())
                     {
                         let r = self.next_reg();
+                        self.assert_no_hidden_arity(*node, "an fn value read of a local binding");
                         self.emit(bridges::fn_ptr(
                             Reg::new(r),
                             format!("alm_fn_{}", node.raw()),

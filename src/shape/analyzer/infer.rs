@@ -755,6 +755,18 @@ impl Analyzer {
                     self.holds.ref_keys.insert(*id, key.clone());
                     self.holds.stmt_refs.insert(*id, key);
                 }
+                // a value-position read of a fn binding escapes the fn's
+                // symbol as an address (an argument, an initializer, a
+                // store value, a return, a capture) — the callee
+                // position never reaches this arm (the call arm resolves
+                // its callee by name), so this is exactly the
+                // address-taken face (F7 Stage 2b-1: an addr-taken fn
+                // can never gain hidden borrower arguments)
+                if let Some((_, bind)) = self.walk.binding_at(name)
+                    && let Some(ptr) = bind.fn_ptr
+                {
+                    self.addr_taken.insert(ptr);
+                }
                 if matches!(bind.ty, Conflict) {
                     crate::alm_dbgln!(
                         "[ident] '{name}' resolves to Conflict aliases={:?}",
@@ -1072,6 +1084,18 @@ impl Analyzer {
                                         .is_empty()
                                 })
                                 .collect();
+                            // the borrower identities behind the claim:
+                            // per key, every live binding whose aliases
+                            // borrow that key of the argument's table
+                            // (F7 Stage 2b-1's caller-borrower plan)
+                            for k in &claim_keys {
+                                let (keyed, _) =
+                                    self.cell_borrowers_keyed(&arg_bind.aliases, [*k], Some(n));
+                                self.call_site_key_borrowers
+                                    .entry((expr.id(), i, *k))
+                                    .or_default()
+                                    .extend(keyed);
+                            }
                             self.call_site_borrows
                                 .entry((fn_ptr, expr.id()))
                                 .or_default()
@@ -1115,6 +1139,14 @@ impl Analyzer {
                                         .is_empty()
                                 })
                                 .collect();
+                            for k in &tr_keys {
+                                let (keyed, _) =
+                                    self.cell_borrowers_keyed(&arg_bind.aliases, [*k], Some(n));
+                                self.call_site_key_borrowers
+                                    .entry((expr.id(), i, *k))
+                                    .or_default()
+                                    .extend(keyed);
+                            }
                             self.transitive_call_site_borrows
                                 .entry((fn_ptr, expr.id()))
                                 .or_default()

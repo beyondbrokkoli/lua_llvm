@@ -1088,6 +1088,71 @@ impl<'a> IrLowerer<'a> {
             .collect()
     }
 
+    /// the caller-borrower plan's verdicts (F7 Stage 2b-1): the gate
+    /// mints ROOT-caller sites only (checking_compiled is None at mint
+    /// — Bug 4's alignment lock), and at the root extent the walk depth
+    /// and the lowerer's scope index coincide 0-based at the boundary
+    /// scope — the same alignment the W7' plans already rely on in
+    /// production. A frame here would mean a plan resolved inside a
+    /// compiled body: a structural desync.
+    pub(super) fn compiled_call_keep_verdicts(
+        &self,
+        borrowers: &[(usize, String)],
+    ) -> Vec<KeepVerdict> {
+        assert!(
+            self.fn_frames.is_empty(),
+            "a caller-borrower plan resolved inside a compiled frame — the \
+             gate mints root-caller sites only (a structural desync, not a \
+             program error)"
+        );
+        borrowers
+            .iter()
+            .map(|(depth, n)| {
+                let local = self
+                    .scopes
+                    .get(*depth)
+                    .and_then(|s| s.get(n))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "a caller-borrower plan's binding '{n}' at walk depth \
+                             {depth} is out of scope — the walk's live set and \
+                             the lowerer's scopes must agree at the call site \
+                             (a structural desync, not a program error)"
+                        )
+                    });
+                KeepVerdict {
+                    key: BindingKey {
+                        depth: local.decl_depth,
+                        name: n.clone().into(),
+                        generation: local.binding_gen,
+                    },
+                    shape: if local.cell.is_some() {
+                        KeepShape::Slot
+                    } else {
+                        KeepShape::Name(n.clone())
+                    },
+                    orphaned: false,
+                    displaced_allocs: BTreeSet::new(),
+                }
+            })
+            .collect()
+    }
+
+    /// the addr-taken hardening (F7 Stage 2b-1): a fn whose symbol
+    /// escapes as an address must never have gained hidden borrower
+    /// arguments — an addr_taken miss at the fold would otherwise become
+    /// silent ABI UB (the indirect caller passes no tail)
+    pub(super) fn assert_no_hidden_arity(&self, node: NodeId, face: &str) {
+        assert!(
+            self.shape.fn_hidden_arity.get(&node).copied().unwrap_or(0) == 0,
+            "the hidden-arg ABI: fn {} gained hidden borrower args but its \
+             symbol escapes via {face} — the fold's addr_taken scan missed \
+             it (a structural desync, not a program error)",
+            node.raw()
+        );
+    }
+
     pub(super) fn resolve_own_keeps(
         &mut self,
         verdicts: &[KeepVerdict],

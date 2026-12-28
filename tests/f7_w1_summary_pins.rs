@@ -3,15 +3,20 @@
 //! Every pin drives the real driver (`alm_bin`) in `--compile=compiled`
 //! and pins the observable the narrowed W1 wall owns:
 //!
-//! * the LIFT class (Class A) — the caller holds no live borrower of
-//!   any key the callee's parameter stores may displace — must compile,
-//!   run, match the default lane's output, and leave the atexit leak
-//!   oracle silent;
-//! * the still-walled class — a live borrower claiming a displaced
-//!   key (constant or dynamic, in either direction), a non-identifier
-//!   argument, a capture-channel argument — must refuse naming its
-//!   wall (`"stores into its parameter"` stays in the message so the
-//!   15 remaining allowlist entries in `test.lua` stay valid);
+//! * the LIFT class — a caller borrower backed by exactly one live
+//!   unshadowed non-returned binding whose key the callee's OWN store
+//!   displaces lifts through the hidden read-only tail (Stage 2a's
+//!   no-borrower lifts, plus Stage 2b-1's caller-borrower lifts: the
+//!   same-slot, same-arg-twice, two-sites and callee-alias shapes
+//!   re-pinned here from their Stage 2a refusals);
+//!   every lift compiles, runs, matches the default lane's output, and
+//!   leaves the atexit leak oracle silent;
+//! * the still-walled class — a non-identifier argument, a
+//!   capture-channel argument, a dynamic-key wildcard, the nested
+//!   passthrough with a hitting claim, the divergent join with a
+//!   hitting claim — must refuse naming its wall (`"stores into its
+//!   parameter"` stays in the message so the 7 remaining allowlist entries
+//!   in `test.lua` stay valid);
 //! * the nested / alias / gated / divergent pins prove the transitive
 //!   `FnSummary` propagation: `inner`'s store through a parameter fed
 //!   `outer`'s parameter must wall `outer`'s call site, and a
@@ -22,7 +27,9 @@
 //! nested-pass-through negatives fail because the pass-through
 //! exemption + the empty direct-store summary left the cross-frame
 //! displacement hole open (the compile succeeded; the run died on the
-//! released row).
+//! released row). Stage 2b-1's RED receipt: its four reproducers
+//! (tests/f7_s2b1_lift_pins.rs) refused with the same wall before the
+//! hidden-tail ABI landed.
 
 mod common;
 
@@ -186,9 +193,13 @@ print(a[0][0])
 // --- the still-walled class: a live borrower claims a displaced key ---
 
 #[test]
-fn f7_w1_walled_same_slot_borrower_refuses() {
-    assert_refuses(
-        "f7_w1_walled_same_slot",
+fn f7_w1_lift_same_slot_borrower_s2b1() {
+    // Stage 2a pinned this shape as `f7_w1_walled_same_slot_borrower_refuses`;
+    // Stage 2b-1 lifts it: the caller's single live borrower rides the
+    // hidden read-only tail and the runtime's pointer identity spares
+    // the displaced row. Measured before the lift: the W1 refusal.
+    let run = build_and_run_compiled(
+        "f7_w1_lift_same_slot",
         "\
 local a = { {1}, {2} }
 local r = a[0]
@@ -196,8 +207,9 @@ local f = function(t) t[0] = {9} end
 f(a)
 print(r[0])
 ",
-        W1,
-    );
+    )
+    .expect("the same-slot borrower lifts through the hidden tail");
+    assert_clean(&run, "1\n");
 }
 
 #[test]
@@ -219,11 +231,14 @@ print(r[0])
 }
 
 #[test]
-fn f7_w1_walled_same_arg_twice_refuses() {
-    // f(a, a): the claim is per-argument-binding — the y-position
-    // store displaces the row r holds through the same binding.
-    assert_refuses(
-        "f7_w1_walled_alias_args",
+fn f7_w1_lift_same_arg_twice_s2b1() {
+    // Stage 2a pinned this shape as `f7_w1_walled_same_arg_twice_refuses`;
+    // Stage 2b-1 lifts it: the y-position store's claim is backed by the
+    // single borrower, whose row pointer rides the hidden tail (the
+    // x-position claim is empty and pads nothing). Measured before the
+    // lift: the W1 refusal.
+    let run = build_and_run_compiled(
+        "f7_w1_lift_alias_args_borrower",
         "\
 local a = { {1}, {2} }
 local r = a[0]
@@ -231,8 +246,9 @@ local f = function(x, y) y[0] = {9} end
 f(a, a)
 print(r[0])
 ",
-        W1,
-    );
+    )
+    .expect("the same-arg-twice borrower lifts through the hidden tail");
+    assert_clean(&run, "1\n");
 }
 
 #[test]
@@ -251,11 +267,14 @@ print(a[0][0])
 }
 
 #[test]
-fn f7_w1_walled_two_sites_one_borrower_refuses() {
-    // site 1 (f(a)) has no borrower; site 2 (f(b)) does — the claim
-    // is per-site, so the program refuses at site 2.
-    assert_refuses(
-        "f7_w1_walled_two_sites",
+fn f7_w1_lift_two_sites_one_borrower_s2b1() {
+    // Stage 2a pinned this shape as `f7_w1_walled_two_sites_one_borrower_refuses`;
+    // Stage 2b-1 lifts it: the claim is per-site, so site 1 (f(a), no
+    // borrower) pads its hidden tail with null while site 2 (f(b))
+    // carries r's row pointer and spares the displaced row. Measured
+    // before the lift: the W1 refusal at site 2.
+    let run = build_and_run_compiled(
+        "f7_w1_lift_two_sites",
         "\
 local a = { {1}, {2} }
 local b = { {3}, {4} }
@@ -265,21 +284,23 @@ f(a)
 f(b)
 print(r[0])
 ",
-        W1,
-    );
+    )
+    .expect("the borrowing site of two lifts while the other pads null");
+    assert_clean(&run, "3\n");
 }
 
 #[test]
-fn f7_w1_walled_callee_alias_store_refuses() {
-    // alias_base_param_caller_borrower's shape: the callee stores
-    // through its own alias (u = t; u[0] = ...) — the store must
-    // still record under the parameter's fact, so the summary names
-    // the key and the caller's borrower claim fires. (A caller-side
-    // alias chain is a move in this dialect — 'b = a' moving 'a' —
-    // so the caller-side alias face is a pre-existing lifetime wall,
-    // not this one.)
-    assert_refuses(
-        "f7_w1_walled_callee_alias",
+fn f7_w1_lift_callee_alias_store_s2b1() {
+    // Stage 2a pinned this shape as `f7_w1_walled_callee_alias_store_refuses`;
+    // Stage 2b-1 lifts it: the alias-base store records under the
+    // parameter's own fact (fn_key_stores via the param-ghost owner),
+    // so the gated store is direct and the caller's borrower rides the
+    // hidden tail. (A caller-side alias chain is a move in this dialect
+    // — 'b = a' moving 'a' — so the caller-side alias face stays a
+    // pre-existing lifetime wall.) Measured before the lift: the W1
+    // refusal.
+    let run = build_and_run_compiled(
+        "f7_w1_lift_callee_alias",
         "\
 local a = { {1} }
 local r = a[0]
@@ -290,15 +311,20 @@ end
 f(a)
 print(r[0])
 ",
-        W1,
-    );
+    )
+    .expect("the alias-base param store lifts through the hidden tail");
+    assert_clean(&run, "1\n");
 }
 
 #[test]
 fn f7_w1_walled_fiction_read_borrower_refuses() {
     // the borrower is a compiled call's fiction-read row (r = g(a)
     // where g returns t[0]) — the walk's ret-read ghost claims the
-    // displaced key.
+    // displaced key. Stage 2b-1 keeps this walled: the borrower is a
+    // CALL-RESULT binding, and the return channel is 2b-2's
+    // ret-summary work (the sealed 15-cluster split — fn_read_panic is
+    // this same shape in the corpus). Measured during the 2b-1 work:
+    // the lift WOULD run this shape clean, but the charter walls it.
     assert_refuses(
         "f7_w1_walled_fiction_read",
         "\

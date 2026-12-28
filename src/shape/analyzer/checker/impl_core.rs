@@ -1,5 +1,6 @@
 use super::super::BindingKey;
 use super::super::constraints::UnknownStore;
+use super::compiled_calls::w1_refusal;
 use super::type_helpers::type_name;
 use super::{CheckCtx, CheckFacts, Checker, ReturnCtx, WalkSnap, WalkState, omni, snap_of};
 use crate::ast::{Expr, NodeId, Stmt};
@@ -67,6 +68,10 @@ impl Checker {
             frame_row_borrows: BTreeMap::new(),
             compiled_store_keeps: BTreeMap::new(),
             compiled_fn_aliases: BTreeSet::new(),
+            w1_lift_candidates: BTreeMap::new(),
+            w1_call_keeps: BTreeMap::new(),
+            w1_hidden_arity: BTreeMap::new(),
+            w1_hidden_keep_stores: BTreeSet::new(),
             scc_faces_applied: BTreeSet::new(),
             checking_compiled: None,
             cycle_call_tys: BTreeMap::new(),
@@ -457,12 +462,102 @@ impl Checker {
         InstanceId::mint_next(&mut self.instance_next)
     }
 
-    pub(crate) fn finish(&mut self, lat: &mut UnknownStore) {
+    pub(crate) fn finish(&mut self, lat: &mut UnknownStore) -> Result<(), Diagnostic> {
         self.finalize_boundary_elem(lat);
         self.replay_closure_elem_deferrals(lat);
         self.resolve_recorded_facts(lat);
         self.replay_len_deferrals(lat);
         self.refuse_table_cycles(lat);
+        self.fold_w1_lifts()?;
+        Ok(())
+    }
+
+    /// the W1 lift fold (F7 Stage 2b-1): every suppressed wall waits
+    /// here for the component-wide verdict. A callee that is addr-taken
+    /// (its symbol escaped as an address) or reachable through a
+    /// divergent dispatch can never gain hidden borrower arguments —
+    /// the disqualification re-raises the exact W1 refusal the gate
+    /// suppressed and aborts compilation. NEVER a silent arity-0 on a
+    /// suppressed-wall site: that would compile the store keepless and
+    /// UAF the caller's row. Surviving candidates mint the ABI facts:
+    /// one hidden pointer arg per callee (the single-borrower lock caps
+    /// every site at one), the site's borrower plan, and the callee's
+    /// gated stores.
+    fn fold_w1_lifts(&mut self) -> Result<(), Diagnostic> {
+        let candidates = std::mem::take(&mut self.w1_lift_candidates);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // the component-wide ban set: a fn reachable through a divergent
+        // dispatch, addr-taken (its symbol escaped as an address),
+        // recursive or mutually recursive (Bug 6 — the self-call site
+        // has no caller-borrower plan and would pad the hidden tail
+        // with null), or captured into any closure's env (Bug 5 — its
+        // symbol can be minted into an env face or a fat-join arm
+        // without a value-position read the walk's Identifier arm would
+        // have marked) can never gain hidden borrower arguments
+        let mut banned: BTreeSet<NodeId> = self
+            .divergent_targets
+            .iter()
+            .copied()
+            .chain(self.ctx.addr_taken.iter().copied())
+            .chain(self.ctx.compiled_scc.keys().copied())
+            .collect();
+        for face in self.env_faces.values() {
+            for ty in face.values() {
+                if let Ty::Closure(node) = ty {
+                    banned.insert(*node);
+                }
+            }
+        }
+        for (h, caps) in &self.ctx.fn_captures {
+            if let Some(chain) = self.ctx.fn_def_sites.get(h) {
+                for n in caps {
+                    if let Some(Some(fnode)) = chain.get(n.as_str()) {
+                        banned.insert(*fnode);
+                    }
+                }
+            }
+        }
+        let mut call_keeps: BTreeMap<NodeId, Vec<(usize, String)>> = BTreeMap::new();
+        let mut hidden_arity: BTreeMap<NodeId, usize> = BTreeMap::new();
+        let mut hidden_stores: BTreeSet<NodeId> = BTreeSet::new();
+        for (site, cand) in candidates {
+            if banned.contains(&cand.callee) {
+                return Err(w1_refusal(&cand.name, &cand.param));
+            }
+            // belt-and-braces re-verification at fold time: the gated
+            // stores must still be direct (fn_key_stores) with empty
+            // local W7 keep plans, and the body still once-guarded
+            if !self.body_checked.contains(&cand.callee) {
+                return Err(w1_refusal(&cand.name, &cand.param));
+            }
+            for k in &cand.keys {
+                let Some(stores) =
+                    self.ctx
+                        .fn_key_stores
+                        .get(&(cand.callee, cand.param.clone(), Some(*k)))
+                else {
+                    return Err(w1_refusal(&cand.name, &cand.param));
+                };
+                for stmt in stores {
+                    if self
+                        .compiled_store_keeps
+                        .get(stmt)
+                        .is_some_and(|plan| !plan.is_empty())
+                    {
+                        return Err(w1_refusal(&cand.name, &cand.param));
+                    }
+                    hidden_stores.insert(*stmt);
+                }
+            }
+            call_keeps.insert(site, vec![cand.borrower.clone()]);
+            hidden_arity.insert(cand.callee, 1);
+        }
+        self.w1_call_keeps = call_keeps;
+        self.w1_hidden_arity = hidden_arity;
+        self.w1_hidden_keep_stores = hidden_stores;
+        Ok(())
     }
 
     pub(crate) fn into_facts(mut self) -> CheckFacts {
@@ -475,6 +570,9 @@ impl Checker {
             divergent_home_joins,
             body_checked: compiled_body_checked,
             compiled_store_keeps,
+            w1_call_keeps: compiled_call_keeps,
+            w1_hidden_arity: fn_hidden_arity,
+            w1_hidden_keep_stores: hidden_keep_stores,
             env_faces,
             env_face_depths,
             env_face_gens,
@@ -501,6 +599,9 @@ impl Checker {
             divergent_home_joins,
             compiled_body_checked,
             compiled_store_keeps,
+            compiled_call_keeps,
+            fn_hidden_arity,
+            hidden_keep_stores,
             env_faces,
             env_face_depths,
             env_face_gens,

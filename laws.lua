@@ -100,18 +100,24 @@ M.laws = {
     scope = { "src/shape/analyzer/checker/compiled_calls.rs", "tests/f7_w1_summary_pins.rs" },
     statement =
       "A compiled fn storing rows through a table parameter whose argument is not a " ..
-      "locally constructed table refuses: 'the compiled fn '<name>' stores into its " ..
-      "parameter '<p>'' (the W1 expand_compiled_call call-site wall).",
+      "locally constructed table, and whose caller-borrower backing the lift cannot " ..
+      "name exactly (a non-identifier argument, a dynamic displaced key, a " ..
+      "transitive-only or capture-channel claim, a returned or shadowed borrower), " ..
+      "refuses: 'the compiled fn '<name>' stores into its parameter '<p>'' (the W1 " ..
+      "expand_compiled_call call-site wall). Stage 2b-1 lifted the straight-keep " ..
+      "faces: a claim backed by concrete keys of the callee's OWN stores, backed by " ..
+      "exactly one live unshadowed non-returned borrower, on a callee with no local " ..
+      "W7 co-owner of the row and no addr-taken/divergent escape, rides the hidden " ..
+      "read-only caller-pointer tail instead of refusing.",
     rationale =
-      "The displaced rows are the caller's; the displacement verdicts are " ..
-      "per-inline-instance and a compiled frame cannot answer them without " ..
-      "interprocedural ownership summaries. The wording is a published interface: " ..
-      "f7_w1_summary_pins.rs keeps 'stores into its parameter' in the message " ..
-      "explicitly so the allowlist entries stay valid.",
+      "The displaced rows are the caller's; the unprovable faces still cannot " ..
+      "answer them without the interprocedural ownership summaries. The wording is " ..
+      "a published interface: f7_w1_summary_pins.rs keeps 'stores into its " ..
+      "parameter' in the message explicitly so the allowlist entries stay valid.",
     enforced_by = {
-      { compile_diff = { case = "param_displace_double_store",
+      { compile_diff = { case = "f1_id_arg_repro",
                          pattern = "stores into its parameter" } },
-      { compile_diff = { case = "f1_arm_gated_repro",
+      { compile_diff = { case = "param_displace_cond_dyn_key",
                          pattern = "stores into its parameter" } },
       { compile_diff = { case = "fn_read_panic",
                          pattern = "stores into its parameter" } },
