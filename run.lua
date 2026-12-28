@@ -458,7 +458,7 @@ os.execute("rm -rf '" .. FAIL_DIR .. "'")
 os.execute("mkdir -p '" .. FAIL_DIR .. "'")
 
 if not NO_CLIPPY then
-    local ok = exec_cmd("cargo clippy --release --quiet -- -D warnings > /dev/null 2> " .. BERR)
+    local ok = exec_cmd("cargo clippy --release --quiet --all-targets -- -D warnings > /dev/null 2> " .. BERR)
     if not ok then
         print(c(RED, "  ✗ cargo clippy failed (-D warnings):"))
         print(leg_dump(BERR))
