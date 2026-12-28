@@ -595,7 +595,7 @@ M.laws = {
   {
     id = "zero-leak-contract",
     kind = "CONTRACT",
-    scope = { "conf.lua", "run.lua", "crates/alm-rt" },
+    scope = { "conf.lua", "run.lua", "crates/alm-rt/async/alm_tenant.c", "crates/alm-rt/src/rt/exec.rs" },
     statement =
       "A positive run leaves the atexit leak oracle silent: no 'alm leak error:' " ..
       "line on stderr; run.lua gates positive runs (lib lane and exe twins) on it, " ..
@@ -611,6 +611,8 @@ M.laws = {
     },
     anchors = {
       { file = "conf.lua", needle = "alm leak error:" },
+      { file = "crates/alm-rt/async/alm_tenant.c", needle = "alm leak error:" },
+      { file = "crates/alm-rt/src/rt/exec.rs", needle = "alm leak error:" },
     },
     status = "active",
   },
@@ -666,6 +668,168 @@ M.laws = {
     anchors = {
       { file = "test.lua", needle = "local COMPILE_DIFF_ALLOWED = {" },
       { file = "test.lua", needle = "function validate_pattern" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section RT — the runtime (crates/alm-rt)
+  -- Seeded from the paused cleanup pass's deletions: the three runtime
+  -- comments it removed (Card 61's ruling, the quarantine law, the
+  -- skey trap twin) are preserved here verbatim in `rationale`.
+  -- ================================================================
+
+  {
+    id = "RT-async-cross-kind-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "crates/alm-rt/async/alm_async.c" },
+    statement =
+      "async.resume refuses EVERY cross-kind spawn: the raw copy path runs " ..
+      "in_kind == kind alone, and a kind-3 (Str) boundary refuses every spawn — " ..
+      "the fatal names both kinds and the boundary's own kind.",
+    rationale =
+      "Card 61's ruling (12-14, option (a)): EVERY kind mismatch refuses — the raw " ..
+      "copy path is in_kind == kind alone. A kind-3 (Str) boundary refuses every " ..
+      "spawn too: it has no forwarding branch yet, and silently zero-filling its " ..
+      "params was the pre-ruling behavior. The old tagged-spawn guard (in_kind == 4 " ..
+      "into a scalar boundary) is this same refusal now naming both kinds.",
+    enforced_by = {
+      { want = { name = "async_cross_kind_spawn_refuses", directive = "exe",
+          pattern = "fatal /alm fatal: async%.resume refuses a cross%-kind spawn — the spawn table holds kind 1 cells but the module%'s boundary is kind 0; a scalar boundary takes only its own kind%'s words/" } },
+    },
+    anchors = {
+      { file = "crates/alm-rt/async/alm_async.c", needle = "cross-kind spawn" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RT-quarantine-refuse-released-row",
+    kind = "LAW",
+    scope = { "crates/alm-rt/src/rt/table.rs" },
+    statement =
+      "The quarantine keeps a freed header readable and marks exactly one field: " ..
+      "esize (FREE_POISON_ESIZE). Any face that answers from any other field must " ..
+      "read the mark first — a released row must never answer as a live one; the " ..
+      "marked faces fatal with '<op> through a released row — its housing was " ..
+      "already overwritten'.",
+    rationale =
+      "Preserved from the deleted table.rs comment: the cell and register faces " ..
+      "take the mark through esize_dispatch! and esize_register_lane!; the " ..
+      "header-only faces take it in refuse_released_row! itself. The quarantine " ..
+      "is the backstop that turns the compiler's missed displacements (the rc-134 " ..
+      "double-free class) into a loud fatal instead of silent use-after-free.",
+    enforced_by = {
+      { pin = { suite = "tests/n1_cfg_retraction.rs",
+                mentions = "already released" } },
+      { pin = { suite = "tests/ownership_pins.rs", mentions = "released" } },
+    },
+    anchors = {
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "macro_rules! refuse_released_row" },
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "esize_dispatch!" },
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "esize_register_lane!" },
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "FREE_POISON_ESIZE" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RT-skey-trap-twin",
+    kind = "LAW",
+    scope = { "crates/alm-rt/src/rt/table.rs" },
+    statement =
+      "The skey trap (get_skey_trap_core) is the plain skey read's miss swapped " ..
+      "for the fatal: it fires on a STRING-MAP MISS only and never inspects the " ..
+      "dense extent (len, span_len, border) — that restraint is what makes it " ..
+      "safe under Card 51's Field-read spare.",
+    rationale =
+      "Preserved from the deleted table.rs comment (Cards 50/51): the trap must " ..
+      "stay keyed to the string map alone; widening it to the dense extent would " ..
+      "turn every legal border miss into a fatal.",
+    enforced_by = {
+      { pin = { suite = "tests/neg_key_pins.rs", mentions = "null-table-row" } },
+    },
+    anchors = {
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "get_skey_trap_core" },
+      { file = "crates/alm-rt/src/rt/table.rs", needle = "is_str_key(key)" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RT-frozen-symbol-surface",
+    kind = "CONTRACT",
+    scope = { "tests/ir_skeleton.rs", "tests/rt_abi.rs", "crates/alm-rt" },
+    statement =
+      "The runtime's exported symbol surface is frozen at the text tier: the " ..
+      "first lock calling a name outside CENSUS_SYMBOLS is an ABI event — add " ..
+      "the name with its derivation alongside the census receipt; no call names " ..
+      "an undeclared symbol, and the five async symbols declare together when " ..
+      "any one is used.",
+    rationale =
+      "The registry's pins are read off the emitted modules rather than off " ..
+      "bookkeeping, so the module text is the ABI's face; the census receipt is " ..
+      "the derivation record that keeps the surface from widening silently. " ..
+      "@alm_fn_<digits> canonicalizes to the alm_fn_* family because the callee's " ..
+      "node id is not a stable census coordinate.",
+    enforced_by = {
+      { census = { file = "tests/census/ir_symbols.txt",
+                   suite = "tests/ir_skeleton.rs" } },
+      { pin = { suite = "tests/rt_abi.rs", mentions = "ASYNC" } },
+    },
+    anchors = {
+      { file = "tests/ir_skeleton.rs", needle = "const CENSUS_SYMBOLS" },
+      { file = "tests/rt_abi.rs",
+        needle = "fn every_reference_is_declared_and_every_conditional_declare_is_used" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RT-miri-ub-oracle",
+    kind = "CONTRACT",
+    scope = { "run.lua", "crates/alm-rt" },
+    statement =
+      "The runtime's UB oracle is the Miri leg: cargo +nightly miri test " ..
+      "-p alm-rt --lib with isolation on — poison reads are cfg'd out, the " ..
+      "ownership laws run interpreted. A runtime change that introduces UB reds " ..
+      "this leg, never the corpus.",
+    rationale =
+      "The runtime is unsafe-heavy by necessity (quarantined headers, raw lane " ..
+      "dispatch); Miri with isolation on is the only interpreter-level check " ..
+      "that the unsafe blocks uphold the ownership laws without the poison " ..
+      "reads masking them.",
+    enforced_by = {
+      { pin = { suite = "run.lua",
+                mentions = "cargo +nightly miri test -p alm-rt --lib" } },
+    },
+    anchors = {
+      { file = "run.lua", needle = "MIRIFLAGS" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RT-drain-word-reserved",
+    kind = "REFUSAL-LAW",
+    scope = { "cases/async_yield_drain_word_panics.lua" },
+    statement =
+      "The drain word 0x0005000000000000 is a reserved NaN64 cell: async.yield " ..
+      "of it (or of the numeric face 1407374883553280) is a runtime fatal naming " ..
+      "the reserved word.",
+    rationale =
+      "The reserved NaN64 encoding space belongs to the runtime's internal tags " ..
+      "(the drain word among them); user data colliding with it must die loudly " ..
+      "at the yield boundary rather than be smuggled into the scheduler's word " ..
+      "channel.",
+    enforced_by = {
+      { case = { name = "async_yield_drain_word_panics", pin = "EXPECT_PANIC",
+                 pattern = "the drain word (0x0005000000000000, a reserved NaN64 cell) is reserved" } },
+      { case = { name = "async_yield_drain_word_panics", pin = "EXPECT_PANIC",
+                 pattern = "alm fatal: async.yield of 1407374883553280" } },
+    },
+    anchors = {
+      { file = "cases/async_yield_drain_word_panics.lua", needle = "drain word" },
     },
     status = "active",
   },
