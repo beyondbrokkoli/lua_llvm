@@ -1,0 +1,159 @@
+alm — Card F7 Stage 2, Phase 0 (strictly read-only recon) — the manual
+=======================================================================
+Provenance: composed at the close of the scaffolding session (the law
+constitution, 0594be3..54970b9), verified against the live tree at
+54970b9 on 2026-12-28 — ledger recounted, every anchor re-grepped after
+the comment relief moved 5627 lines. Companions:
+docs/VERIFICATION_MANUAL.txt (pre-relief manual),
+docs/DIALECT_GAPS.txt (the string-grammar findings).
+
+# Card F7 Stage 2 — Phase 0 (Strictly Read-Only Recon) — v2, post-comment-relief
+
+You are anchored in `/home/halim/workspace/lua_llvm` at `HEAD = 54970b9`
+(origin/main). The scaffolding arc is sealed and PUSHED: the law
+constitution (`laws.lua`, 41 laws), its two checkers (`law_check.lua`
+with `--facts`, `tests/law_catalog.rs` in every `cargo test`), the
+`clippy --all-targets` gate, `alm_fast.lua` in-repo, README as the
+Inhaltsverzeichnis, and the two docs (`docs/VERIFICATION_MANUAL.txt`,
+`docs/DIALECT_GAPS.txt`). We are returning to **Card F7 Stage 2** to
+lift the remaining **73 allowlisted refusals** in `test.lua`
+(`COMPILE_DIFF_ALLOWED`).
+
+## MANDATORY SAFETY & PHASE 0 RULES
+- **STRICTLY READ-ONLY.** No file edits, no `git checkout/restore/reset/stash/add`.
+- **D5 HELD** (verified 2026-12-28): `git diff --stat -- crates/` empty.
+  The runtime keep primitive exists: `crates/alm-rt/src/rt/table.rs:608/622`
+  (`reclaim_displaced_child`), null keep slots inert.
+- **Zero-overhead North Star:** static proofs first; any ABI extension
+  (Option (a) keep slots) MUST be demand-gated.
+- **Standing walls:** checker-internal summaries; no `NodeId`/`PointId`
+  ordering in serialized facts; telemetry-free lookups only (never
+  `resolve_fn_binding` — its tier walk is src/shape/analyzer/checker/impl_core.rs:174).
+
+## NEW SINCE THE LAST DRAFT: THE LAW-LAYER MAINTENANCE CONTRACT
+The comment relief (b9d52b1, −5627 lines) externalized the wall laws.
+Every wall wording is now pinned THREE ways, and Stage 2 must keep all
+three honest **in the same patch as each lift**:
+
+1. `test.lua` `COMPILE_DIFF_ALLOWED` — the entry goes **STALE** when the
+   twin no longer refuses; delete it in the same patch (test.lua:2226's
+   own rule; grade at :2510, STALE tally :2676).
+2. `tests/f7_w1_summary_pins.rs` — its wording assertions
+   ("stores into its parameter stays in the message so the allowlist
+   entries stay valid") must be updated with the wall, not against it.
+3. `laws.lua` — **10 law records carry 24 `compile_diff` triggers** on
+   these walls: W1, W2, W7, R6, W3, Gp, W6p, RC2, W4,
+   postbody-closure-return-refusal (+ refusal-wording-is-interface).
+   A lift that deletes its allowlist entries rots its law record: flip
+   it `status = "residual"` (wall lifted, kept on record) or re-point
+   it, in the same patch. New walls ⇒ new law records with
+   `diag = <DiagKind>` (vocabulary derived from src/diag.rs by the audit).
+
+Enforcement you cannot skip: `cargo test` runs `tests/law_catalog.rs`
+(fail-closed reader + the ouroboros pin — laws.lua must parse through
+`alm::pipeline::front`); `lua law_check.lua` validates the full
+catalog; `--audit` prints the coverage queue (which entries lack a
+law); `lua law_check.lua --facts` replays the walls through the real
+binary. `clippy --all-targets -D warnings` lints every new test file.
+Catalog strings are dialect-constrained (double-quoted, quote-free,
+backslash-free — docs/DIALECT_GAPS.txt).
+
+## VERIFIED LEDGER (live recount 2026-12-28 — matches the plan exactly)
+73 entries, 13 clusters: W1 15 · W2 15 · W7 9 · W7' 6 · W6' 6 · W3 5 ·
+G' 4 · RC-2 4 · Ruling 3 3 · W4 3 · cross-frame release 1 · Ruling 6 1 ·
+W6 1. Table: test.lua:2228–2369 (harness lines UNCHANGED by the relief —
+only src/ and crates/alm-rt lost lines).
+
+## CURRENT SOURCE ANCHORS (verified post-relief — old numbers are dead)
+- src/shape/analyzer/checker/mod.rs
+    :112 `pub(super) struct ParamFate` · :120 `pub(super) struct FnSummary`
+- src/shape/analyzer/checker/compiled_calls.rs
+    :103 W6' refusal · :117 G' refusal · :304 Ruling-3 refusal ·
+    :611 `divergent_calls.insert` · :729 `fn w1_claim_hits` (the
+    None-key wildcard law) · :782 `struct FrameBorrowProbe` (W7) ·
+    :932 W3 refusal · :987 W4 slot refusal · :997 W2 refusal ·
+    :1050 W4 record-field refusal · :1133 `fn w1_refusal` (W1 wording)
+- src/shape/analyzer/checker/impl_stmt.rs
+    :377 R6 text · :493 `fn refuse_compiled_call_result_store` (W7',
+    text :508–512) · :545 `fn note_env_borrowed_table`
+- src/shape/analyzer/own_facts.rs
+    :71 `pub displace_keeps: BTreeMap<InstanceId, BTreeMap<NodeId,
+    Vec<KeepVerdict>>>` · :257 the per-instance read
+- src/shape/analyzer/own_derive.rs
+    :13 `fn derive_displace_keeps` (called :1044) · :171/:724 the map
+- src/shape/analyzer/mod.rs
+    :49 `struct ShapeError(pub Diagnostic)`
+- src/lowerer/impl_compiled.rs
+    :12 `struct FnIsolation` (36 fields) · :48/:90 isolate/restore ·
+    :126 `fn lower_compiled_fn` · :205 + impl_env note_fat_fn sites ·
+    :265 `fn lower_compiled_call` · :327 keep_deaths insert
+- src/lowerer/impl_core.rs
+    :945 `fn current_instance` · :967/:978 the instance-keyed
+    own-facts reads (`suppressed_exit_frees` /
+    `suppressed_rebind_releases` — the pattern a compiled-body keep
+    resolution must either reuse or deliberately not) ·
+    :1009 `fn resolve_keeps` · :1019 the RC-2 backstop refusal
+- src/lowerer/impl_stmt.rs
+    :122/:231 `resolve_keeps` seams (release_keeps :230, free_keeps :213)
+- src/ir/instr.rs :235 `CallDirect` · src/ir/instr/bridges.rs :446
+  `pub fn call_direct` · src/backend/mod.rs :770 the CallDirect emission
+- baseline pins: tests/f7_w1_summary_pins.rs (unchanged) ·
+  census tests/census/* (unchanged) · laws.lua wall records (ids stable)
+
+## PHASE 0 RECON CHECKLIST (execute read-only)
+
+### 1. Baseline & constitution sanity
+- `git rev-parse --short HEAD` = 54970b9 · `git status -s` empty ·
+  `git diff --stat -- crates/` empty · `.alm_fast/tmp/` empty.
+- `lua law_check.lua --quiet` → `ok 40 · residual 1 · rotted 0` ·
+  `cargo test --test law_catalog` green (this FAILS on src/ edits that
+  rot an anchor — that is the constitution working; update the law
+  records in the same patch as the code).
+- Catalog impact rule for the recon report: for every wall you propose
+  to lift, name the law records + allowlist entries that must move with
+  it.
+
+### 2. Recon Target A — W7 (9) + W7' (6)
+Cases: W7 nested-closure face = alias_base_param_nested_closure,
+alias_base_param_nested_return, nested_closure_row_return,
+pd_slot_box_escape; W7 in-body face = alias_base_param_callee_borrower,
+callee_swap_idiom, f1_swap_idiom_repro, pd_cond_return_remap,
+pd_return_remap; W7' = pd_cond_rebind_false, pd_cond_rebind_true,
+pd_escape_tbl, pd_outer_assign_remap, pd_shadow_name_dedup,
+pd_slot_borrower_nonescape.
+Read: compiled_calls.rs FrameBorrowProbe (:782 → its diags), impl_stmt.rs
+refuse_compiled_call_result_store (:493), own_derive.rs
+derive_displace_keeps (:13), lowerer impl_stmt.rs keep seams (:122/:213/:230),
+impl_core.rs resolve_keeps (:1009) + current_instance (:945) +
+the instance-keyed reads (:967/:978), impl_compiled.rs FnIsolation (:12).
+Report with exact file:line:
+1. Which W7 cases are purely body-local (zero ABI) vs. which of the
+   nested-closure/escape four cross frames or need something extra?
+2. Since `lower_compiled_fn` runs with `current_instance() == ROOT`
+   where `own_facts.displace_keeps` (:71) is None, what is the cleanest
+   zero-overhead way to derive and resolve compiled-body keeps without
+   polluting `OwnFacts` or `FnIsolation` — and does the
+   :967/:978 instance-keyed read pattern extend to it?
+
+### 3. Recon Target B — W1 Class-B (14) via demand-gated Option (a)
+Read: ir/instr.rs CallDirect (:235), bridges.rs call_direct (:446),
+lowerer impl_compiled.rs lower_compiled_fn (:126) / lower_compiled_call
+(:265), backend/mod.rs CallDirect emission (:770). Confirm the exact
+ABI seam for demand-gated hidden ptr keep-slot arguments (emitted only
+for compiled fns with ≥1 borrower-claiming call site; null passed at
+non-borrowing sites; zero args for fns that need none). Split the 14
+into Stage 2a (8 straight-keep) vs Stage 2b (6 summary-composition
+needing fn_ret_params/fn_ret_reads propagation) and note any
+`Ty::ClosureSet` divergent-call interaction (divergent_calls :611,
+witness law call-fns-never-the-witness).
+
+## DELIVERABLE & HARD STOP
+A crisp Phase 0 report: (1) baseline + law-catalog impact map per
+proposed lift; (2) W7+W7' taxonomy and compiled-body keep-resolution
+design; (3) W1 Class-B demand-gated Option (a) ABI seam + the 8/6
+split; (4) recommendation: W7+W7' first or W1 Class-B (8 straight-keep)
+first as Stage 2a.
+
+**HARD STOP after the report. Stage 2a executes only on Oversight's
+ruling — and each lift lands with its allowlist deletion, its law-record
+update, and its pin-suite honesty in one patch. Reds first, then fix.**
