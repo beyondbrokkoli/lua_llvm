@@ -1,0 +1,698 @@
+-- laws.lua — the alm law catalog (proof of concept)
+-- ============================================================
+-- NOT part of the repo. Prototype produced by the law-catalog delegation;
+-- lives outside the working tree on purpose (the tree is mid-gated-change).
+--
+-- What this file is: the declarative, machine-checkable home for alm's
+-- load-bearing invariants. Each law is a typed record (the DiagKind
+-- analogue: kind ∈ LAW | ANTI-PATTERN | CONTRACT | REFUSAL-LAW | RESIDUAL)
+-- whose `enforced_by` field names the EXACT harness trigger that fires when
+-- the law is violated. `law_check.lua` (beside this file) validates the
+-- schema and resolves every trigger against the real harness.
+--
+-- Ground rules, honored by every entry below:
+--   * A law of kind REFUSAL-LAW *links* to a corpus trigger (a
+--     COMPILE_DIFF_ALLOWED entry, a .want refuse pin, an EXPECT_BUILD_FAIL
+--     pin); it never re-implements the refusal.
+--   * Structural laws whose home IS the catalog (telemetry-free rules, ABI
+--     rules, lifecycle contracts, anti-patterns) cite the census / pin
+--     suite / hygiene check that would notice a violation.
+--   * A pattern never names a catch-all: it names its wall's own wording
+--     (test.lua's own allowlist law), and law_check requires EQUALITY with
+--     the entry in test.lua's COMPILE_DIFF_ALLOWED table.
+--   * `anchors` are rot canaries, not enforcement: code text that must
+--     still exist for the law's statement to still be about reality.
+--     Dead anchor => the law is ROTTED and must be re-derived.
+--
+-- Trigger vocabulary (one key per enforced_by entry):
+--   case         = { name=, pin=, pattern= }   -- cases/<name>.lua pin (conf.lua parse_pins grammar)
+--   want         = { name=, directive=, pattern= } -- want_cases/<name>.want directive
+--   compile_diff = { case=, pattern= }         -- test.lua COMPILE_DIFF_ALLOWED[case] == pattern (exact)
+--   dialect_law  = { id= }                     -- test.lua CATALOG entry id
+--   pin          = { suite=, mentions= }       -- tests/<suite>.rs exists (and contains `mentions` when given)
+--   census       = { file=, suite= }           -- tests/census/<file> + checking suite names it
+--   lock         = { case= }                   -- lock/<case>.ll exists (gitignored store; SKIP on fresh clone)
+--   golden       = { store=, path= }           -- tests/goldens/<store>/<path>
+--   hygiene      = { spec=, documented_in= }   -- procedural law; checker reports observed state
+--
+-- Status: active | residual | rotted. A residual law is kept on record
+-- after its wall lifted (see `residual-zero-render-absent` for the shape).
+
+local M = {}
+
+M.meta = {
+  name = "alm law catalog",
+  version = "0.1 (PoC)",
+  -- every path below is relative to the repo root
+  scope_note = "paths are repo-relative; law_check.lua resolves them read-only",
+}
+
+M.kinds = { "LAW", "ANTI-PATTERN", "CONTRACT", "REFUSAL-LAW", "RESIDUAL" }
+M.statuses = { "active", "residual", "rotted" }
+
+M.laws = {
+
+  -- ================================================================
+  -- Section D — sealed runtime/ABI
+  -- ================================================================
+
+  {
+    id = "D5-crates-frozen",
+    kind = "CONTRACT",
+    scope = { "crates/", "README.md", "test.lua" },
+    statement =
+      "crates/ (alm-rt, alm-abi, alm-driver) is sealed: `git diff --stat -- crates/` " ..
+      "stays empty unless an explicit runtime/ABI change is intended.",
+    rationale =
+      "The runtime is the ABI floor every differential lane and lock stands on: a silent " ..
+      "crates/ edit desyncs the compiler from the locked runtime behavior and invalidates " ..
+      "System B's twin grading. test.lua enforces the adjacent half mechanically: it " ..
+      "refuses to run when crates/ is newer than the resolved binary / linked runtime.",
+    enforced_by = {
+      -- HONESTY NOTE (verified 2026-12-28): D5 is NOT automated. run.lua's
+      -- "hygiene" legs are fmt/clippy/test/miri; no leg diffs crates/.
+      -- The trigger below is procedural: documented in the README and
+      -- observed by law_check (which runs the read-only git diff itself
+      -- and reports the current state rather than pretending a gate exists).
+      { hygiene = { check = "git diff --stat -- crates/",
+                    documented_in = "README.md",
+                    doc_needle = "git diff --stat -- crates/" } },
+      -- the automated adjacent hook: the binary freshness gate
+      { pin = { suite = "test.lua",
+                mentions = 'newer_than("src crates/alm-driver crates/alm-abi Cargo.toml Cargo.lock"' } },
+    },
+    anchors = {
+      { file = "test.lua", needle = "crates/alm-rt is newer than" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "R3-compiled-env-abi",
+    kind = "CONTRACT",
+    scope = { "src/lowerer/impl_compiled.rs", "src/lowerer/impl_env.rs" },
+    statement =
+      "A compiled fn's env word is a null word at entry (bridges::load_null); a fat " ..
+      "closure value is the pair {fn_word, env_word} where note_fat_fn maps env->fn " ..
+      "and the two words are distinct registers — never note_fat_fn(x, x).",
+    rationale =
+      "The compiled calling convention hands each fn its env in a dedicated word; " ..
+      "closure-set values ride the fat pair (fn word in the ptr register, env word " ..
+      "null until housed). Collapsing the two words would make fat_fn_of resolve a " ..
+      "fn word to itself and dispatch through the wrong register class.",
+    enforced_by = {
+      { pin = { suite = "tests/f6b_fat_closure_pins.rs",
+                mentions = "null env word" } },
+      -- the IR face is byte-locked: any env-ABI drift drifts a lock
+      { pin = { suite = "tests/ll_locks.rs", mentions = "lock" } },
+    },
+    anchors = {
+      { file = "src/lowerer/impl_compiled.rs", needle = "an.note_fat_fn(null_env, p_reg)" },
+      { file = "src/lowerer/impl_env.rs", needle = "pub(super) fn note_fat_fn" },
+      { file = "src/lowerer/impl_env.rs", needle = "bridges::load_null" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section F7 — the compiled-frame ownership walls (refusal laws)
+  -- Each entry below links to REAL COMPILE_DIFF_ALLOWED entries
+  -- (test.lua:2228-2369); law_check verifies pattern EQUALITY.
+  -- ================================================================
+
+  {
+    id = "W1-param-store-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs", "tests/f7_w1_summary_pins.rs" },
+    statement =
+      "A compiled fn storing rows through a table parameter whose argument is not a " ..
+      "locally constructed table refuses: \"the compiled fn '<name>' stores into its " ..
+      "parameter '<p>'\" (the W1 expand_compiled_call call-site wall).",
+    rationale =
+      "The displaced rows are the caller's; the displacement verdicts are " ..
+      "per-inline-instance and a compiled frame cannot answer them without " ..
+      "interprocedural ownership summaries. The wording is a published interface: " ..
+      "f7_w1_summary_pins.rs keeps \"stores into its parameter\" in the message " ..
+      "explicitly so the allowlist entries stay valid.",
+    enforced_by = {
+      { compile_diff = { case = "param_displace_double_store",
+                         pattern = "stores into its parameter" } },
+      { compile_diff = { case = "f1_arm_gated_repro",
+                         pattern = "stores into its parameter" } },
+      { compile_diff = { case = "fn_read_panic",
+                         pattern = "stores into its parameter" } },
+      { pin = { suite = "tests/f7_w1_summary_pins.rs",
+                mentions = "stores into its parameter" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "fn w1_refusal" },
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "stores into its parameter" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "W2-captured-store-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A fresh row stored into a caller-owned capture (or its alias) refuses: " ..
+      "\"stores a fresh row into the captured table\" (the W2 FrameBorrowProbe wall: " ..
+      "the displaced row's owner lives in the caller's frame).",
+    rationale =
+      "The caller's frame owns the occupant the store would displace; the compiled " ..
+      "frame cannot spare it. Row-alias face (\"stores through the borrowed row\") " ..
+      "is the same wall through a row read.",
+    enforced_by = {
+      { compile_diff = { case = "captured_store_through_borrower",
+                         pattern = "stores a fresh row into the captured table" } },
+      { compile_diff = { case = "closure_store_double_call",
+                         pattern = "stores a fresh row into the captured table" } },
+      { compile_diff = { case = "alias_base_upval_descendant_arg_store",
+                         pattern = "stores through the borrowed row" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs",
+        needle = "stores a fresh row into the" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "W7-frame-borrow-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/impl_stmt.rs", "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A store over a slot a live local still borrows refuses: \"while a local of " ..
+      "this frame still borrows the row it held\" (cross-frame face) / \"while a local " ..
+      "of this frame still borrows\" (in-body face) — the keep verdict is " ..
+      "per-inline-instance.",
+    rationale =
+      "The W7 displacement wall: two owning bindings aliasing one row is the " ..
+      "rc-134 double-free class; the keep verdict cannot be shared across inline " ..
+      "instances of the same body.",
+    enforced_by = {
+      { compile_diff = { case = "alias_base_param_nested_closure",
+                         pattern = "while a local of this frame still borrows the row it held" } },
+      { compile_diff = { case = "callee_swap_idiom",
+                         pattern = "while a local of this frame still borrows" } },
+      { compile_diff = { case = "pd_cond_rebind_false",
+                         pattern = "is stored over while a local of this frame" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/impl_stmt.rs",
+        needle = "while a local of this frame still borrows" },
+      { file = "src/shape/analyzer/checker/impl_stmt.rs", needle = "is stored over" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "R6-env-borrowed-return-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/impl_stmt.rs" },
+    statement =
+      "A compiled fn cannot return (or alias-return) an env-borrowed table: the " ..
+      "refusal names \"is an env-borrowed table\" (checker/impl_stmt.rs " ..
+      "note_env_borrowed_table; the allowlist entry matches it unanchored because " ..
+      "the checker's secondary recovery diagnostic sits above the wall's own line).",
+    rationale =
+      "The env housing would cross the compiled frame (F7 Ruling 6). The full-stderr " ..
+      "unanchored match exists precisely because a clean refusal may carry the " ..
+      "recovery diagnostic first — the law must be matchable wherever it sits.",
+    enforced_by = {
+      { compile_diff = { case = "captured_owner_rebound",
+                         pattern = "is an env%-borrowed table" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/impl_stmt.rs", needle = "is an env-borrowed table" },
+      { file = "src/shape/analyzer/checker/impl_stmt.rs", needle = "note_env_borrowed_table" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "W3-caller-housing-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A compiled fn releasing (rebinding nil through) a table whose housing lives " ..
+      "in the caller's frame refuses: \"the table's housing lives in the caller's frame\".",
+    rationale =
+      "W3: the release decision belongs to the frame that owns the housing; a " ..
+      "compiled callee releasing a caller-housed table frees a row the caller's " ..
+      "scope-exit sweep still owns.",
+    enforced_by = {
+      { compile_diff = { case = "nil_through_closure_owner",
+                         pattern = "the table's housing lives in the caller's frame" } },
+      { compile_diff = { case = "alias_base_upval_nested_rebind_nil_do",
+                         pattern = "the table's housing lives in the caller's frame" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs",
+        needle = "housing lives in the caller's frame" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "Gp-shared-capture-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A binding captured by two or more compiled fns refuses for the compiled " ..
+      "frame: \"is shared by 2 compiled fns\" (exact count) / \"is shared by %d+ " ..
+      "compiled fns\" (the census-counted face) — each env mints its own box and " ..
+      "the box's death law is per-inline-instance.",
+    rationale =
+      "G': the bind-time reach counts field-called inner closures via the marking " ..
+      "collector's parent map; a shared box would give two frames one death verdict.",
+    enforced_by = {
+      { compile_diff = { case = "cap_rebind_closure_cell",
+                         pattern = "is shared by 2 compiled fns" } },
+      { compile_diff = { case = "captured_two_closures",
+                         pattern = "is shared by %d+ compiled fns" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "is shared by" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "W6p-call-init-capture-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A compiled fn capturing a call-initialized binding refuses: \"captures the " ..
+      "call-initialized binding\" — the capture's cell borrows the call's return " ..
+      "and the env-drain contract is per-creation.",
+    rationale =
+      "W6': the capture channel would tie the cell's lifetime to one inline " ..
+      "instance of the call while the binding outlives it.",
+    enforced_by = {
+      { compile_diff = { case = "alias_base_upval_call_through_factory",
+                         pattern = "captures the call%-initialized binding" } },
+      { compile_diff = { case = "cap_call_init_sever",
+                         pattern = "captures the call%-initialized binding" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "captures the call" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "RC2-cross-frame-keep-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/lowerer/impl_core.rs" },
+    statement =
+      "A keep whose borrower lives in the caller's scopes refuses at the backstop: " ..
+      "\"outside its frame\" (the lowerer resolve_keeps RC-2 backstop — the " ..
+      "cross-frame keep a compiled body cannot resolve).",
+    rationale =
+      "The keep machinery is frame-local by construction; a keep that would reach " ..
+      "into the caller's scope is the compiled face of the p5c interproc move law.",
+    enforced_by = {
+      { compile_diff = { case = "nil_through_closure_rebind",
+                         pattern = "outside its frame" } },
+      { compile_diff = { case = "alias_base_upval_rebound_local",
+                         pattern = "outside its frame" } },
+    },
+    anchors = {
+      { file = "src/lowerer/impl_core.rs", needle = "a compiled fn's keep names" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "W4-park-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "Parking a frame table into a slot (or record field) whose owner stays in the " ..
+      "caller's frame refuses: \"into a table slot\" / \"into a record field\" — the " ..
+      "p5c interproc move law's compiled face.",
+    rationale =
+      "W4: the moved row's owner outlives the callee; the compiled exit sweep " ..
+      "cannot spare it.",
+    enforced_by = {
+      { compile_diff = { case = "p5c_noread_accept",
+                         pattern = "into a table slot" } },
+      { compile_diff = { case = "e5_base_subtree_borrower",
+                         pattern = "into a record field" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "into a table slot" },
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "into a record field" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "postbody-closure-return-refusal",
+    kind = "REFUSAL-LAW",
+    scope = { "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A compiled fn returning a capturing closure refuses: \"'<name>' returns a " ..
+      "closure\" — the callee's env housing would cross the frame (F7 Ruling 3, the " ..
+      "post-body return guard).",
+    rationale =
+      "The returned closure's env is minted in the callee's frame; handing it to " ..
+      "the caller would strand the housing the compiled exit sweep owns.",
+    enforced_by = {
+      { compile_diff = { case = "alias_base_upval_factory_multi_instance",
+                         pattern = "'make' returns a closure" } },
+      { compile_diff = { case = "temp_arg_factory_capture",
+                         pattern = "'make' returns a closure" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "returns a closure" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section F7/W1 — analyzer-internal contracts
+  -- ================================================================
+
+  {
+    id = "census-lifecycle-monotone",
+    kind = "CONTRACT",
+    scope = { "src/shape/analyzer/infer.rs", "src/shape/analyzer/mod.rs" },
+    statement =
+      "call_site_borrows / transitive_call_site_borrows / call_site_borrow_census " ..
+      "are recorded only at top-level call sites (the fn_walk.is_empty() && " ..
+      "loop_scope_entries.is_empty() gate), only ever grow (extend / |= union " ..
+      "merge), and are never pass-cleared; summaries widen monotonically.",
+    rationale =
+      "The W1 census feeds call-site refusal verdicts across inline instances; a " ..
+      "pass-clear or a shrink would let a displacement the summary already saw " ..
+      "re-enter as unseen, reopening the cross-frame displacement hole the f7 " ..
+      "pins exist to keep shut. (Verified: no .clear() on the three fields.)",
+    enforced_by = {
+      { pin = { suite = "tests/f7_w1_summary_pins.rs",
+                mentions = "transitive" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/infer.rs",
+        needle = "self.fn_walk.is_empty() && self.loop_scope_entries.is_empty()" },
+      { file = "src/shape/analyzer/infer.rs", needle = "entry.1 |= census.1" },
+      { file = "src/shape/analyzer/checker/compiled_calls.rs", needle = "call_site_borrow_census" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "borrow-census-none-key-wildcard",
+    kind = "LAW",
+    scope = { "src/shape/analyzer/rows.rs", "src/shape/analyzer/checker/compiled_calls.rs" },
+    statement =
+      "A dynamic-key borrower claims every key: in the W1 census hit test, a None " ..
+      "key among the claimed keys hits whenever the census is non-empty, and " ..
+      "census_any hits whenever the store claims any key at all.",
+    rationale =
+      "borrow_census_of buckets borrowers by GhostKey; a borrower whose key is not " ..
+      "a known constant must not slip past a constant-key claim — the wildcard is " ..
+      "the conservative direction, and the hit test spells it explicitly.",
+    enforced_by = {
+      { pin = { suite = "tests/f7_w1_summary_pins.rs",
+                mentions = "dynamic" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/checker/compiled_calls.rs",
+        needle = "keys.contains(&None) && !census_keys.is_empty()" },
+      { file = "src/shape/analyzer/rows.rs", needle = "pub(super) fn borrow_census_of" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "call-fns-never-the-witness",
+    kind = "ANTI-PATTERN",
+    scope = { "src/lowerer/impl_compiled.rs", "src/lowerer/impl_expr.rs", "src/shape/facts.rs" },
+    statement =
+      "call_fns is the MONO-callee map — a compiled call resolves to exactly one " ..
+      "callee fn (\"the mono callee law\") — and it is NEVER the divergent " ..
+      "witness: it accumulates across inline instances, so multi-target dispatch " ..
+      "must read shape.divergent_calls.",
+    rationale =
+      "Reading call_fns for dispatch picks an arbitrary BTreeSet head when a call " ..
+      "site accumulated several targets across instances and silently narrows a " ..
+      "divergent dispatch to one callee. The lowerer's dispatch decision reads " ..
+      "divergent_calls first and only falls through to call_fns for the mono case.",
+    enforced_by = {
+      { pin = { suite = "tests/f6b_fat_closure_pins.rs",
+                mentions = "divergent" } },
+      { pin = { suite = "tests/f6a_compiled_recursion.rs",
+                mentions = "divergent" } },
+    },
+    anchors = {
+      { file = "src/lowerer/impl_compiled.rs",
+        needle = "shape.divergent_calls.get(&call_ptr)" },
+      { file = "src/lowerer/impl_compiled.rs", needle = "the mono callee law" },
+      { file = "src/lowerer/impl_expr.rs", needle = "shape.divergent_calls.contains_key" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "FnIsolation-take-restore",
+    kind = "LAW",
+    scope = { "src/lowerer/impl_compiled.rs" },
+    statement =
+      "Every per-function field of IrLowerer is saved by isolate_fn_state() and " ..
+      "restored by restore_fn_state() around compiled-body lowering — the " ..
+      "FnIsolation record is exhaustive (currently 36 fields, including " ..
+      "maybe_null_env_phis and fat_fns); restore also clears current_compiled_fn.",
+    rationale =
+      "A per-fn field missing from FnIsolation leaks state across function " ..
+      "boundaries: the second compiled body inherits the first's scopes, keeps, " ..
+      "or pending deaths. The type is the checklist; the law is that the " ..
+      "checklist stays exhaustive.",
+    enforced_by = {
+      { pin = { suite = "tests/f6a_compiled_recursion.rs",
+                mentions = "compiled" } },
+      { pin = { suite = "tests/f6b_fat_closure_pins.rs",
+                mentions = "compiled" } },
+    },
+    anchors = {
+      { file = "src/lowerer/impl_compiled.rs", needle = "pub(super) fn isolate_fn_state" },
+      { file = "src/lowerer/impl_compiled.rs", needle = "pub(super) fn restore_fn_state" },
+      { file = "src/lowerer/impl_compiled.rs", needle = "maybe_null_env_phis" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section N — ids, dumps, telemetry
+  -- ================================================================
+
+  {
+    id = "NodeId-not-a-coordinate",
+    kind = "LAW",
+    scope = { "src/ast.rs", "src/dump.rs", "tests/ir_skeleton.rs" },
+    statement =
+      "NodeIds are parse-order mint counters (Mint.next), never semantic " ..
+      "coordinates: they must not be compared for program order, and no " ..
+      "serialized fact, dump, or census may key on them — the skeleton " ..
+      "canonicalizes @alm_fn_<digits> into the alm_fn_* family because the " ..
+      "callee's node id is not a stable census coordinate; dumps key facts by " ..
+      "source line.",
+    rationale =
+      "Mint order shifts with any parser change (mint_with_origin's provenance " ..
+      "census, H9, exists to make re-mints visible); a dump or census keyed on ids " ..
+      "would drift on every edit and make the golden/census layer lie about " ..
+      "behavior drift.",
+    enforced_by = {
+      { census = { file = "tests/census/ir_symbols.txt",
+                   suite = "tests/ir_skeleton.rs" } },
+      { golden = { store = "shape", path = "01_pin_direct_move.lua.txt" } },
+      { golden = { store = "ast", path = "01_pin_direct_move.lua.txt" } },
+    },
+    anchors = {
+      { file = "src/ast.rs", needle = "pub struct NodeId(u32)" },
+      { file = "src/dump.rs", needle = "let mut lines = BTreeMap::new()" },
+      { file = "tests/ir_skeleton.rs", needle = "const CENSUS_SYMBOLS" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "omni-observer-telemetry-free",
+    kind = "CONTRACT",
+    scope = { "src/shape/analyzer/omni.rs", "tests/omni_watch.rs" },
+    statement =
+      "The omni watcher is an observer only, gated by ALM_OMNI (dump/strict via " ..
+      "ALM_OMNI_STRICT): exit status, stdout, and stderr (minus [omni] lines) must " ..
+      "be identical across watcher-off/on/strict on every corpus file, and the " ..
+      "per-file event counts are frozen in tests/census/omni_events.txt (canary " ..
+      "fn_defcollection_order.lua = 18 events, corpus drags = 3).",
+    rationale =
+      "Telemetry must not perturb the observed system: a watcher that changes " ..
+      "behavior breaks the differential lanes' premise and would make the census " ..
+      "measure itself. The liveness canary keeps the law from passing vacuously " ..
+      "when the watcher stops firing.",
+    enforced_by = {
+      { census = { file = "tests/census/omni_events.txt",
+                   suite = "tests/omni_watch.rs" } },
+    },
+    anchors = {
+      { file = "src/shape/analyzer/omni.rs", needle = "ALM_OMNI" },
+      { file = "tests/omni_watch.rs", needle = "CANARY_EVENTS" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "dump-determinism",
+    kind = "LAW",
+    scope = { "src/dump.rs", "tests/goldens" },
+    statement =
+      "Rendered dumps are a pure function of the source: BTreeMap-ordered, keyed " ..
+      "by source line rather than minted ids, with line markers masked on both " ..
+      "sides of every golden comparison so comment/pin edits never read as drift.",
+    rationale =
+      "The goldens are behavior baselines; any nondeterminism (hash ordering, id " ..
+      "leakage, wall-clock) either reds honest runs or freezes noise. Masking is " ..
+      "the contract that lets prose move while bytes stay compared.",
+    enforced_by = {
+      { pin = { suite = "tests/walk_goldens.rs", mentions = "golden" } },
+      { pin = { suite = "tests/parse_goldens.rs", mentions = "golden" } },
+      { pin = { suite = "tests/ir_goldens.rs", mentions = "golden" } },
+      { golden = { store = "ir", path = "06_pin_legal_read.ir" } },
+    },
+    anchors = {
+      { file = "src/dump.rs", needle = "pub fn render_shape" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "census-bless-isolation",
+    kind = "CONTRACT",
+    scope = { "tests/common/census.rs" },
+    statement =
+      "A census snapshot is rewritten only by its own switch: ALM_CENSUS_BLESS " ..
+      "never ALM_BLESS — a stray golden bless must never act as a census bless " ..
+      "(I-39); the switch law itself is unit-measured (switch_from takes the " ..
+      "reader as a parameter).",
+    rationale =
+      "Two bless switches exist so a golden refresh can never quietly rewrite a " ..
+      "census: the snapshot's diff is the receipt for corpus-wide metric changes, " ..
+      "and mixing the switches would corrupt exactly the evidence the receipt " ..
+      "exists to provide.",
+    enforced_by = {
+      { pin = { suite = "tests/common/census.rs",
+                mentions = "ALM_CENSUS_BLESS" } },
+    },
+    anchors = {
+      { file = "tests/common/census.rs", needle = "read(\"ALM_CENSUS_BLESS\")" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "zero-leak-contract",
+    kind = "CONTRACT",
+    scope = { "conf.lua", "run.lua", "crates/alm-rt" },
+    statement =
+      "A positive run leaves the atexit leak oracle silent: no 'alm leak error:' " ..
+      "line on stderr; run.lua gates positive runs (lib lane and exe twins) on it, " ..
+      "panic lanes are exempt (a death mid-flight may legitimately leave its " ..
+      "tables, and alm_fatal's abort skips atexit).",
+    rationale =
+      "The leak oracle is the runtime's own exit_report — zero allocations leaked " ..
+      "is the contract every ownership law ultimately serves; the gate makes every " ..
+      "green positive run carry the proof.",
+    enforced_by = {
+      { pin = { suite = "conf.lua", mentions = "alm leak error:" } },
+      { pin = { suite = "run.lua", mentions = "leak" } },
+    },
+    anchors = {
+      { file = "conf.lua", needle = "alm leak error:" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "disk-law-alm-fast",
+    kind = "CONTRACT",
+    scope = { "tests/n1_cfg_retraction.rs", "tests/p3e_escape_keeps.rs",
+              "tests/p3f_keep_death_dominance.rs", "tests/f2f3_scoped_env_drains.rs" },
+    statement =
+      "Test scratch lives only in the workspace's `.alm_fast/tmp` (the disk law) " ..
+      "and is removed before the helper returns; a passing run leaves the " ..
+      "scratch empty.",
+    rationale =
+      "A pinned scratch root keeps suites from littering the repo or clobbering " ..
+      "each other's workdirs, and self-cleaning keeps a green run from leaving " ..
+      "state the next run would inherit.",
+    enforced_by = {
+      { pin = { suite = "tests/n1_cfg_retraction.rs", mentions = ".alm_fast/tmp" } },
+      { pin = { suite = "tests/p3e_escape_keeps.rs", mentions = ".alm_fast/tmp" } },
+      { pin = { suite = "tests/p3f_keep_death_dominance.rs", mentions = ".alm_fast/tmp" } },
+      { pin = { suite = "tests/f2f3_scoped_env_drains.rs", mentions = ".alm_fast/tmp" } },
+    },
+    anchors = {
+      { file = "tests/n1_cfg_retraction.rs", needle = ".alm_fast/tmp" },
+    },
+    status = "active",
+  },
+
+  {
+    id = "refusal-wording-is-interface",
+    kind = "LAW",
+    scope = { "test.lua", "tests/f7_w1_summary_pins.rs" },
+    statement =
+      "A refusal diagnostic's wording is a published interface: .want refuse " ..
+      "patterns and COMPILE_DIFF_ALLOWED entries match exact wall wording " ..
+      "(never a catch-all, validated at load), a pin suite may pin the wording " ..
+      "itself, and an entry whose wall no longer fires must be deleted in the " ..
+      "same patch (STALE).",
+    rationale =
+      "The harness parses diagnostics as data (diag_core-normalized, unanchored " ..
+      "over the full stderr so recovery diagnostics above the wall never hide it); " ..
+      "that only works while each pattern names its wall's own wording. This law " ..
+      "is the bridge between the catalog and the diagnostic layer: laws cite " ..
+      "patterns, patterns cite walls, walls live in src/.",
+    enforced_by = {
+      { pin = { suite = "test.lua", mentions = "names its wall's own wording" } },
+      { pin = { suite = "tests/f7_w1_summary_pins.rs",
+                mentions = "allowlist entries" } },
+      { compile_diff = { case = "captured_owner_rebound",
+                         pattern = "is an env%-borrowed table" } },
+    },
+    anchors = {
+      { file = "test.lua", needle = "local COMPILE_DIFF_ALLOWED = {" },
+      { file = "test.lua", needle = "function validate_pattern" },
+    },
+    status = "active",
+  },
+
+  -- ================================================================
+  -- Section R — residual laws (kept on record after the wall lifted)
+  -- ================================================================
+
+  {
+    id = "residual-zero-render-absent",
+    kind = "RESIDUAL",
+    scope = { "test.lua" },
+    statement =
+      "(Retired, Card 62.) Under the retired zero-render setting, an empty render " ..
+      "of a reserved span pinned as absent — the law rode the opens token family " ..
+      "from the flip until Card 62 retired it.",
+    rationale =
+      "Kept on record as the canonical RESIDUAL example: the law's polarity " ..
+      "machinery (opens/closes) is still exercised by the catalog's load-time " ..
+      "polarity probe \"so it did not land untested\" — the record explains why " ..
+      "the probe exists even though no live entry uses opens today.",
+    enforced_by = {},   -- residual: no live trigger; the record is the point
+    anchors = {
+      { file = "test.lua", needle = "Card 62 retired it" },
+    },
+    status = "residual",
+  },
+}
+
+return M
