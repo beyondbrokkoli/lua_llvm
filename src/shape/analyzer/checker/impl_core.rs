@@ -66,6 +66,7 @@ impl Checker {
             fn_summaries: BTreeMap::new(),
             call_result_locals: BTreeSet::new(),
             frame_row_borrows: BTreeMap::new(),
+            captured_shadowed_borrows: BTreeSet::new(),
             compiled_store_keeps: BTreeMap::new(),
             compiled_fn_aliases: BTreeSet::new(),
             w1_lift_candidates: BTreeMap::new(),

@@ -149,6 +149,27 @@ impl Analyzer {
         self.param_cell_ghosts.values().any(|&g| g == s)
     }
 
+    /// the claim-only param-cell ghost ids of `fn_ptr`: ghosts minted for
+    /// FORWARDED (non-stored) params — identities the claim machinery
+    /// uses to name the param's cell across the frame boundary (F7 P0
+    /// Finding 2). They must not ride the fn's return shape: an
+    /// empty-bases ghost presenting the result as a row borrow flips
+    /// downstream walls (the 14_pin_positional_remap boundary face).
+    /// Stored params' ghosts keep today's return-path behavior.
+    pub(super) fn claim_only_param_ghosts_of(&self, fn_ptr: NodeId) -> BTreeSet<usize> {
+        self.param_cell_ghosts
+            .iter()
+            .filter(|((f, p), _)| {
+                *f == fn_ptr
+                    && !self
+                        .fn_store_params
+                        .get(&fn_ptr)
+                        .is_some_and(|s| s.contains(p))
+            })
+            .map(|(_, g)| *g)
+            .collect()
+    }
+
     pub(super) fn rebind_borrowed_site(&self, site: usize) -> bool {
         self.fn_walk.last().is_some_and(|(fp, _)| {
             self.fn_rebind_borrowed_sites
@@ -428,6 +449,83 @@ impl Analyzer {
         })
     }
 
+    /// the shared derivation of `cell_borrowers_keyed`/`borrow_census_of`'s
+    /// scan context: the argument's projected sites, the ghost sites among
+    /// its aliases, and the ghosts held by live bindings
+    fn borrow_scan_ctx(
+        &self,
+        obj_sites: &BTreeSet<usize>,
+    ) -> (Vec<usize>, Vec<usize>, BTreeSet<usize>) {
+        let targets: Vec<usize> = obj_sites
+            .iter()
+            .copied()
+            .filter_map(|s| self.proj_node(s))
+            .collect();
+        let obj_ghosts: Vec<usize> = obj_sites.iter().copied().filter(is_ghost).collect();
+        let held: BTreeSet<usize> = self
+            .walk
+            .scopes
+            .iter()
+            .flatten()
+            .filter(|(_, ts)| {
+                !ts.shape.aliases.contains(&NULL_ROOT) && !ts.shape.aliases.contains(&MOVED_ROOT)
+            })
+            .flat_map(|(_, ts)| ts.shape.aliases.iter().copied())
+            .filter(is_ghost)
+            .collect();
+        (targets, obj_ghosts, held)
+    }
+
+    /// the claimed keys whose borrower backing comes from the
+    /// shadowed-out binding registry — the captured bindings a
+    /// same-scope re-decl replaced or a scope exit popped (F7 P0
+    /// Finding 1). The scan applies NO name skip: a captured older
+    /// binding that happens to share the argument's name is a distinct
+    /// row binding, not the current table argument (guardrail 1). The
+    /// keys returned here are refusal-only evidence — they ride the
+    /// claim's borrowed set so the walls fire, and the lift gate refuses
+    /// any of them outright.
+    pub(super) fn shadowed_cell_borrower_keys(
+        &self,
+        obj_sites: &BTreeSet<usize>,
+        keys: impl IntoIterator<Item = Option<i64>> + Clone,
+    ) -> BTreeSet<Option<i64>> {
+        self.shadowed_cell_borrower_hits(obj_sites, keys)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// the same scan as `shadowed_cell_borrower_keys`, carrying each
+    /// hit's ghost id: the walk-side keep planner marks a claimed key's
+    /// borrower ghosts detached before a displacement spares them, so a
+    /// shadowed-backed key without its ghost would plan an incomplete
+    /// detach (F7 P0 Bug A)
+    pub(super) fn shadowed_cell_borrower_hits(
+        &self,
+        obj_sites: &BTreeSet<usize>,
+        keys: impl IntoIterator<Item = Option<i64>> + Clone,
+    ) -> Vec<(Option<i64>, usize)> {
+        let (targets, obj_ghosts, held) = self.borrow_scan_ctx(obj_sites);
+        if targets.is_empty() && obj_ghosts.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<(Option<i64>, usize)> = Vec::new();
+        for (_, _, _, ts) in &self.walk.shadowed_borrows {
+            if value_kind(&ts.ty) {
+                continue;
+            }
+            for &g in ts.aliases.iter().filter(|s| is_ghost(s)) {
+                for k in keys.clone().into_iter() {
+                    if self.ghost_borrows_cell(g, &targets, &obj_ghosts, &held, k) {
+                        out.push((k, g));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn may_release_detached(&self, ghosts: &[usize]) -> bool {
         ghosts
             .iter()
@@ -545,6 +643,29 @@ impl Analyzer {
                         _ => {
                             any = true;
                         }
+                    }
+                }
+            }
+        }
+        // the shadowed-out binding registry (F7 P0 Finding 1): the same
+        // census over the captured bindings a same-scope re-decl replaced
+        // or a scope exit popped — with NO name skip (guardrail 1), so the
+        // divergent wall's census channel sees a captured shadowed
+        // borrower exactly as it sees a live one
+        for (_, _, _, ts) in &self.walk.shadowed_borrows {
+            if value_kind(&ts.ty) {
+                continue;
+            }
+            for &g in ts.aliases.iter().filter(|s| is_ghost(s)) {
+                if !self.ghost_borrows_cell(g, &targets, &obj_ghosts, &held, None) {
+                    continue;
+                }
+                match self.lattice.ghost_mints.get(&g).map(|m| &m.key) {
+                    Some(Some(GhostKey::Int(i))) => {
+                        keys.insert(Some(*i));
+                    }
+                    _ => {
+                        any = true;
                     }
                 }
             }

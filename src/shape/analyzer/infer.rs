@@ -320,7 +320,15 @@ impl Analyzer {
         field: Option<&str>,
     ) -> Result<(Ty, BTreeSet<usize>, RowLineage), ShapeError> {
         let (t, sites, mut lineage) = base;
-        if !matches!(t, Tbl(_)) {
+        // a forwarded param's cell ghost (F7 P0 Finding 2) makes the
+        // param's cell readable even though the binding's ty is still
+        // Pending — the ghost is the read's only site and the borrower
+        // mint below needs it; without this relaxation the read
+        // short-circuits and the claim loses its borrower. PENDING ONLY:
+        // a Conflict or decided non-table ty with a ghost site is a real
+        // type error, not a claim-side identity.
+        let ghost_read = sites.iter().any(|s| self.is_param_cell_ghost(*s));
+        if !matches!(t, Tbl(_)) && !(matches!(t, Pending) && ghost_read) {
             let r = if matches!(t, Pending) {
                 Pending
             } else {
@@ -968,16 +976,56 @@ impl Analyzer {
                         self.call_site_once.insert((fn_ptr, expr.id()));
                     }
                     for (u, keys) in &claim_upvals {
+                        // the captured binding's shape (F7 P0 Bug A): a
+                        // captured binding that a same-scope re-decl
+                        // shadowed out lives in the shadowed-borrower
+                        // registry, not in `walk.scopes` — the registry
+                        // entry matching the capture's (depth, name,
+                        // generation) IS the shape the closure captured;
+                        // the scopes lookup only backs unshadowed
+                        // captures
                         let claimed = self
                             .fn_capture_depths
                             .get(&fn_ptr)
                             .and_then(|m| m.get(u))
-                            .and_then(|d| self.walk.scopes.get(*d))
-                            .and_then(|s| s.get(u))
-                            .map(|b| b.shape.clone());
+                            .and_then(|d| {
+                                let depth = *d;
+                                let captured_gen = self
+                                    .fn_capture_gens
+                                    .get(&fn_ptr)
+                                    .and_then(|g| g.get(u))
+                                    .copied();
+                                captured_gen
+                                    .and_then(|generation| {
+                                        self.walk.shadowed_borrows.iter().find_map(
+                                            |(ed, en, eg, es)| {
+                                                (*ed == depth && en == u && *eg == generation)
+                                                    .then(|| es.clone())
+                                            },
+                                        )
+                                    })
+                                    .or_else(|| {
+                                        self.walk
+                                            .scopes
+                                            .get(depth)
+                                            .and_then(|s| s.get(u))
+                                            .map(|b| b.shape.clone())
+                                    })
+                            });
                         let Some(shape) = claimed else {
                             continue;
                         };
+                        // the shadowed-out registry can also back this
+                        // claim from the BORROWER side: a captured
+                        // shadowed binding whose ghosts borrow the
+                        // upvalue table's cells is a live observer the
+                        // live-scope scan cannot see (F7 P0 Bug A)
+                        let upval_shadowed: BTreeSet<Option<i64>> =
+                            self.shadowed_cell_borrower_keys(&shape.aliases, keys.iter().copied());
+                        for k in &upval_shadowed {
+                            self.call_site_shadowed_claims
+                                .insert((expr.id(), usize::MAX, *k));
+                        }
                         let borrowed: BTreeSet<Option<i64>> = keys
                             .iter()
                             .copied()
@@ -986,6 +1034,7 @@ impl Analyzer {
                                     .cell_borrowers(&shape.aliases, [*k], Some(u))
                                     .0
                                     .is_empty()
+                                    || upval_shadowed.contains(k)
                             })
                             .collect();
                         self.call_site_borrows
@@ -998,6 +1047,15 @@ impl Analyzer {
                             for g in ks {
                                 hits.push((u.clone(), *k, g));
                             }
+                        }
+                        // the shadowed registry's ghost hits ride too
+                        // (F7 P0 Bug A): the walk-side keep planner marks
+                        // a claimed key's borrower ghosts detached before
+                        // a displacement spares them
+                        for (k, g) in
+                            self.shadowed_cell_borrower_hits(&shape.aliases, keys.iter().copied())
+                        {
+                            hits.push((u.clone(), k, g));
                         }
                         self.call_site_borrow_ghosts
                             .entry((fn_ptr, expr.id()))
@@ -1074,6 +1132,18 @@ impl Analyzer {
                             && let Ok((_, arg_bind)) = self.resolve(n)
                         {
                             let p_name = params.get(i).cloned().unwrap_or_default();
+                            // the shadowed-out registry's backing (F7 P0
+                            // Finding 1): keys a captured shadowed binding
+                            // borrows are refusal-only — they ride the
+                            // borrowed set so the walls fire, and the lift
+                            // gate refuses any of them outright
+                            let shadowed: BTreeSet<Option<i64>> = self.shadowed_cell_borrower_keys(
+                                &arg_bind.aliases,
+                                claim_keys.iter().copied(),
+                            );
+                            for k in &shadowed {
+                                self.call_site_shadowed_claims.insert((expr.id(), i, *k));
+                            }
                             let borrowed: BTreeSet<Option<i64>> = claim_keys
                                 .iter()
                                 .copied()
@@ -1082,6 +1152,7 @@ impl Analyzer {
                                         .cell_borrowers(&arg_bind.aliases, [*k], Some(n))
                                         .0
                                         .is_empty()
+                                        || shadowed.contains(k)
                                 })
                                 .collect();
                             // the borrower identities behind the claim:
@@ -1107,6 +1178,18 @@ impl Analyzer {
                                     hits.push((p_name.clone(), *k, g));
                                 }
                             }
+                            // the shadowed registry's ghost hits ride too
+                            // (F7 P0 Bug A): the walk-side keep planner
+                            // marks a claimed key's borrower ghosts
+                            // detached before a displacement spares them —
+                            // a shadowed-backed key without its ghost
+                            // would detach incompletely
+                            for (k, g) in self.shadowed_cell_borrower_hits(
+                                &arg_bind.aliases,
+                                claim_keys.iter().copied(),
+                            ) {
+                                hits.push((p_name.clone(), k, g));
+                            }
                             self.call_site_borrow_ghosts
                                 .entry((fn_ptr, expr.id()))
                                 .or_default()
@@ -1129,6 +1212,21 @@ impl Analyzer {
                             && let Ok((_, arg_bind)) = self.resolve(n)
                         {
                             let p_name = params.get(i).cloned().unwrap_or_default();
+                            // the shadowed-out registry's backing on the
+                            // transitive channel (F7 P0 Finding 1, Bug A):
+                            // identical wiring to the direct claim block —
+                            // refusal-only keys ride the borrowed set so
+                            // `w1_claim_hits` fires the wall through
+                            // `transitive_call_site_borrows`, and the
+                            // marker records them
+                            let tr_shadowed: BTreeSet<Option<i64>> = self
+                                .shadowed_cell_borrower_keys(
+                                    &arg_bind.aliases,
+                                    tr_keys.iter().copied(),
+                                );
+                            for k in &tr_shadowed {
+                                self.call_site_shadowed_claims.insert((expr.id(), i, *k));
+                            }
                             let borrowed: BTreeSet<Option<i64>> = tr_keys
                                 .iter()
                                 .copied()
@@ -1137,6 +1235,7 @@ impl Analyzer {
                                         .cell_borrowers(&arg_bind.aliases, [*k], Some(n))
                                         .0
                                         .is_empty()
+                                        || tr_shadowed.contains(k)
                                 })
                                 .collect();
                             for k in &tr_keys {

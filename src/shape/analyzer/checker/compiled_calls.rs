@@ -231,6 +231,19 @@ impl Checker {
             arg_tys,
             &self.env_faces.get(&fn_ptr).cloned().unwrap_or_default(),
             returned,
+            // the captured set is the union over EVERY closure's capture
+            // depths (walk-absolute (depth, name) pairs): an inner
+            // closure of this body capturing a body-local is exactly the
+            // captured-shadowed face. The probe's scope stack is
+            // body-relative, so the guard adds `fn_body_depths[fn_ptr]`
+            // — the same translation the param bindings use
+            // (`param_depth`).
+            self.ctx
+                .fn_capture_depths
+                .values()
+                .flat_map(|m| m.iter().map(|(n, d)| (*d, n.clone())))
+                .collect(),
+            self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0),
         );
         for stmt in body {
             let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
@@ -863,6 +876,20 @@ impl Checker {
         if self.checking_compiled.is_some() {
             return false;
         }
+        // the shadowed-registry claims are refusal-only (F7 P0 Finding
+        // 1): any hitting key backed by a shadowed-out borrower refuses
+        // the site even when a live non-shadowed borrower also backs it —
+        // the single-borrower lock would otherwise name the live one and
+        // the shadowed row would displace keepless
+        for k in hits {
+            if self
+                .ctx
+                .call_site_shadowed_claims
+                .contains(&(site, pos, Some(*k)))
+            {
+                return false;
+            }
+        }
         // the callee's store is not loop-nested (the banked loop_nested
         // fate — fn_loop_store_params)
         if self
@@ -1029,6 +1056,21 @@ struct FrameBorrowProbe {
     cond_depth: usize,
     loop_depth: usize,
     returned: BTreeSet<String>,
+    /// the captured bindings across EVERY closure walked so far, as
+    /// walk-absolute (depth, name) pairs — the union of all
+    /// `fn_capture_depths` values. The probe's scope stack is
+    /// body-relative, so the guard queries `(depth + body_offset,
+    /// name)`. The union (not just the checked fn's own captures) is
+    /// the point: an inner closure of the body capturing a body-local
+    /// is exactly the captured-shadowed face (F7 P0)
+    captured: BTreeSet<(usize, String)>,
+    /// the walk depth of the body's base scope (`fn_body_depths`)
+    body_offset: usize,
+    /// the borrowers a same-scope re-decl shadowed out while a closure
+    /// still reads them: their `borrowed` entries stay (the store's hit
+    /// must see them) but they are refusal-only — the store refuses
+    /// instead of planning a keep onto the re-declared binding (F7 P0)
+    shadowed_captured: BTreeSet<(usize, String)>,
     plans: BTreeMap<NodeId, Vec<(usize, String)>>,
     diags: Vec<Diagnostic>,
 }
@@ -1039,6 +1081,8 @@ impl FrameBorrowProbe {
         arg_tys: &[Ty],
         face: &BTreeMap<String, Ty>,
         returned: BTreeSet<String>,
+        captured: BTreeSet<(usize, String)>,
+        body_offset: usize,
     ) -> Self {
         let mut seed = BTreeMap::new();
         let mut frame_root = BTreeMap::new();
@@ -1061,6 +1105,9 @@ impl FrameBorrowProbe {
             cond_depth: 0,
             loop_depth: 0,
             returned,
+            captured,
+            body_offset,
+            shadowed_captured: BTreeSet::new(),
             plans: BTreeMap::new(),
             diags: Vec::new(),
         }
@@ -1149,6 +1196,10 @@ impl FrameBorrowProbe {
             borrowers.retain(|(d, _)| *d < depth);
             !borrowers.is_empty()
         });
+        // the captured-shadowed marks die with their scope (F7 P0 Bug
+        // D): a block-1 mark must not refuse a later block's same-named,
+        // uncaptured borrower
+        self.shadowed_captured.retain(|(d, _)| *d < depth);
     }
 
     // a row-borrow rides an identifier copy: `local y = r` / `y = r`
@@ -1181,6 +1232,25 @@ impl Visitor for FrameBorrowProbe {
     ) -> Result<(), Self::Break> {
         for (i, name) in names.iter().enumerate() {
             let depth = self.scopes.len() - 1;
+            // the same-scope-shadow guard (F7 P0): a re-decl in this very
+            // scope replaces the entry, so a borrow the OLD binding
+            // registered would either go stale (the keep plan resolves
+            // onto the NEW binding's register — the repr-law ICE) or,
+            // once retired, go blind (the captured row displaces
+            // keepless). Retire-if-uncaptured; keep-and-mark-if-captured
+            // (the store site refuses on the mark). BEFORE
+            // classify_init registers the new binding's own borrows, so
+            // the retire cannot eat them.
+            if let Some(FrameKind::FrameRow | FrameKind::CallResult) =
+                self.scopes.last().and_then(|s| s.get(name)).copied()
+            {
+                let walk_depth = depth + self.body_offset;
+                if self.captured.contains(&(walk_depth, name.clone())) {
+                    self.shadowed_captured.insert((depth, name.clone()));
+                } else {
+                    self.retire_borrower(depth, name);
+                }
+            }
             let kind = exprs
                 .get(i)
                 .map(|e| self.classify_init(e, &(depth, name.clone())))
@@ -1326,12 +1396,20 @@ impl Visitor for FrameBorrowProbe {
                 .filter(|((b, k), _)| *b == base && (*k == kspel || *k == "?" || kspel == "?"))
                 .flat_map(|(_, vs)| vs.iter().cloned())
                 .collect();
+            // a captured shadowed borrower is refusal-only (F7 P0): its
+            // entries survive the re-decl, but the store may never plan a
+            // keep onto the re-declared binding's register — the whole
+            // site refuses instead
+            let shadowed_hit = hit
+                .iter()
+                .any(|(d, n)| self.shadowed_captured.contains(&(*d, n.clone())));
             if !hit.is_empty() {
                 let shadowed = hit
                     .iter()
                     .any(|(d, n)| self.scopes.iter().skip(d + 1).any(|s| s.contains_key(n)));
                 if self.loop_depth == 0
                     && !shadowed
+                    && !shadowed_hit
                     && !matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
                     && hit.iter().all(|(_, n)| !self.returned.contains(n))
                 {
@@ -1416,9 +1494,14 @@ impl Visitor for FrameBorrowProbe {
         self.cond_depth += 1;
         let roots = self.frame_root.clone();
         let borrowed_before = self.borrowed.clone();
+        let shadowed_before = self.shadowed_captured.clone();
         let r = walk_stmts(self, then_body);
         self.cond_depth -= 1;
         let mut then_borrows = std::mem::replace(&mut self.borrowed, borrowed_before);
+        // the then arm's captured-shadowed marks swap out with its
+        // borrows (F7 P0 Bug D): the else arm must not see them, and
+        // they die at the arm's depth below
+        let mut then_shadowed = std::mem::replace(&mut self.shadowed_captured, shadowed_before);
         self.frame_root = roots;
         self.scopes.pop();
         self.prune_borrowers(arm_depth);
@@ -1439,6 +1522,10 @@ impl Visitor for FrameBorrowProbe {
         for (slot, borrowers) in then_borrows {
             self.borrowed.entry(slot).or_default().extend(borrowers);
         }
+        // the then arm's marks die at the arm's depth; the pre-arm marks
+        // merge back (a set union — the else walk already carries them)
+        then_shadowed.retain(|(d, _)| *d < arm_depth);
+        self.shadowed_captured.extend(then_shadowed);
         Ok(())
     }
 

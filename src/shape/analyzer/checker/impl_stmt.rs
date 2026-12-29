@@ -47,7 +47,7 @@ impl Checker {
                 for ((name, expr), ty) in names.iter().zip(exprs.iter()).zip(expr_types.iter()) {
                     self.track_mint_binding(name, expr);
                     self.note_env_borrowed_table(lat, name, expr, ty);
-                    self.track_frame_borrow(name, expr, ty);
+                    self.track_frame_borrow(name, expr, ty, true);
                 }
                 for name in &names[exprs.len()..] {
                     let inst = self
@@ -63,6 +63,35 @@ impl Checker {
                     self.bare_sites.insert((stmt.id(), inst, name.clone()), id);
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), Ty::Unknown(id), key)?;
+                    // the bare-decl face of the same-scope-shadow guard
+                    // (F7 P0 Bug C): a bare `local r` re-declares without
+                    // retiring (no track_frame_borrow here), so a
+                    // CAPTURED shadow's stale entries would mint a keep
+                    // onto the bare binding's register — a nil pointer,
+                    // which the runtime's keep match can never satisfy:
+                    // the row displaces keepless under the capture. An
+                    // UNCAPTURED bare shadow retires like every other
+                    // decl path: the stale entries would otherwise
+                    // survive an arm assignment that unifies the name to
+                    // a scalar, and a later store's keep plan would
+                    // resolve a Ptr keep onto an Int register (the
+                    // repr-law ICE)
+                    let depth = self.bind_depth_of(name);
+                    if self.name_captured_at_depth(name, depth)
+                        && self
+                            .frame_row_borrows
+                            .values()
+                            .any(|vs| vs.contains(&(depth, name.to_string())))
+                    {
+                        self.captured_shadowed_borrows
+                            .insert((depth, name.to_string()));
+                    } else {
+                        self.call_result_locals.remove(&(depth, name.to_string()));
+                        self.frame_row_borrows.retain(|_, borrowers| {
+                            borrowers.remove(&(depth, name.to_string()));
+                            !borrowers.is_empty()
+                        });
+                    }
                 }
             }
             Stmt::Assignment { name, expr, .. } => {
@@ -159,7 +188,7 @@ impl Checker {
                 }
                 let actual = self.check_expr(lat, expr)?;
                 self.note_env_borrowed_table(lat, name, expr, &actual);
-                self.track_frame_borrow(name, expr, &actual);
+                self.track_frame_borrow(name, expr, &actual, false);
                 if matches!(lat.resolve(&actual), Ty::Closure(_) | Ty::ClosureSet(_))
                     && let Some(&floor) = self.cond_floors.last()
                     && self.name_is_boxed_capture(name)
@@ -424,23 +453,66 @@ impl Checker {
         self.binds.get(name).map(|k| k.depth).unwrap_or(0)
     }
 
-    pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty) {
+    /// whether any closure captured a binding of `name` at walk scope
+    /// `depth` — the checker-side captured-ness predicate the W7' decl
+    /// guard keys on (F7 P0). Depth-keyed: the walk's registry carries
+    /// the generation-precise version; here the depth match suffices
+    /// because a stale marker without live `frame_row_borrows` entries
+    /// is inert (the store's borrower query comes up empty).
+    fn name_captured_at_depth(&self, name: &str, depth: usize) -> bool {
+        self.ctx
+            .fn_capture_depths
+            .values()
+            .any(|m| m.get(name) == Some(&depth))
+    }
+
+    pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty, decl: bool) {
         let depth = self.bind_depth_of(name);
-        if self.cond_depth == 0 {
+        if decl {
+            // the same-scope-shadow guard runs on EVERY decl path (F7 P0
+            // Bug C): an arm- or block-nested re-decl must retire-or-mark
+            // exactly like a root decl, or the stale entries mint a keep
+            // plan onto the re-declared binding's register (the
+            // repr-law ICE). Retire-if-uncaptured;
+            // keep-and-mark-if-captured. The capture predicate is
+            // depth-keyed and complete: a closure declared after the
+            // re-decl resolves the name to the NEW binding, so every
+            // capturer of an old binding at this depth was walked
+            // earlier. Assignments keep the cond_depth gate below: they
+            // rebind the cell's content, which the closure observes, and
+            // a conditional rebind may not run at all.
+            if self.name_captured_at_depth(name, depth)
+                && self
+                    .frame_row_borrows
+                    .values()
+                    .any(|vs| vs.contains(&(depth, name.to_string())))
+            {
+                self.captured_shadowed_borrows
+                    .insert((depth, name.to_string()));
+            } else {
+                self.call_result_locals.remove(&(depth, name.to_string()));
+                self.frame_row_borrows.retain(|_, borrowers| {
+                    borrowers.remove(&(depth, name.to_string()));
+                    !borrowers.is_empty()
+                });
+            }
+        } else if self.cond_depth == 0 {
             self.call_result_locals.remove(&(depth, name.to_string()));
             self.frame_row_borrows.retain(|_, borrowers| {
                 borrowers.remove(&(depth, name.to_string()));
                 !borrowers.is_empty()
             });
-            if !matches!(
+        }
+        if self.cond_depth == 0
+            && !matches!(
                 expr,
                 Expr::Identifier { .. }
                     | Expr::Call { .. }
                     | Expr::Index { .. }
                     | Expr::Field { .. }
-            ) {
-                self.compiled_fn_aliases.remove(name);
-            }
+            )
+        {
+            self.compiled_fn_aliases.remove(name);
         }
         match expr {
             Expr::Identifier { name: src, .. } => {
@@ -524,7 +596,13 @@ impl Checker {
         let Some((base, borrowers)) = self.compiled_call_result_borrowers(obj, key) else {
             return Ok(());
         };
-        if self.loop_depth == 0
+        // a captured shadowed borrower is refusal-only (F7 P0): the plan
+        // must never mint a keep onto the re-declared binding's register
+        let shadowed_hit = borrowers
+            .iter()
+            .any(|(d, n)| self.captured_shadowed_borrows.contains(&(*d, n.clone())));
+        if !shadowed_hit
+            && self.loop_depth == 0
             && self.inline_stack.is_empty()
             && self.checking_compiled.is_none()
             && borrowers.iter().all(|(d, n)| {

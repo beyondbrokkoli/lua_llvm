@@ -263,8 +263,28 @@ impl Analyzer {
             .filter(|n| params.contains(n))
             .collect();
         self.fn_store_params.insert(fn_ptr, stored);
-        self.fn_passthrough_sites
-            .extend(collect_passthrough_sites(body, params));
+        // the params whose cells the claim machinery must be able to
+        // name (F7 P0 Finding 2): every param the body STORES into
+        // (directly or through an alias) plus every param the body
+        // FORWARDS as a call argument — `collect_passthrough_sites`
+        // records forwarded params for every `Expr::Call` argument
+        // position regardless of how the callee resolves (direct,
+        // divergent/ClosureSet, or unresolved), and propagates param
+        // roots through alias inits (`local b = t`), so all three
+        // spellings get their param-cell ghost. A param that is neither
+        // stored nor forwarded never reaches a displacement, so it keeps
+        // its empty alias set (zero shape drift for read-only params).
+        // `forwarded` derives from THIS BODY's own passthrough sites
+        // ONLY — the shared `fn_passthrough_sites` map already carries
+        // other functions' sites (name-keyed, cross-fn), and reading it
+        // globally would mark a param forwarded because a DIFFERENT
+        // function's same-named param was forwarded.
+        let own_passthrough = collect_passthrough_sites(body, params);
+        let forwarded: BTreeSet<String> = own_passthrough
+            .values()
+            .flat_map(|m| m.values().flatten().cloned())
+            .collect();
+        self.fn_passthrough_sites.extend(own_passthrough);
         self.fn_rets.push(None);
         self.fn_edge_frames.push(Vec::new());
         self.fn_ret_reaches.push(BTreeSet::new());
@@ -279,6 +299,7 @@ impl Analyzer {
                     .fn_store_params
                     .get(&fn_ptr)
                     .is_some_and(|s| s.contains(p))
+                    || forwarded.contains(p)
                 {
                     let g = an.param_cell_ghost(fn_ptr, p);
                     cell_ghosts.push((p.clone(), g));
@@ -295,26 +316,39 @@ impl Analyzer {
                     },
                     vec![NumExpr::Other],
                 );
-                if let Some((_, g)) = cell_ghosts.iter().find(|(n, _)| n == p) {
-                    let g = *g;
-                    let mut bind = Binding::new(TableShape {
-                        ty: Ty::Tbl(Box::new(Pending)),
-                        layout: LayoutVerdict::default(),
-                        aliases: BTreeSet::from([g]),
-                        lineage: BTreeMap::new(),
-                    });
-                    bind.decl_fn = Some(fn_ptr);
-                    scope.insert(p.clone(), bind);
-                } else {
-                    let mut bind = Binding::new(TableShape {
-                        ty: Pending,
-                        layout: LayoutVerdict::default(),
-                        aliases: BTreeSet::new(),
-                        lineage: BTreeMap::new(),
-                    });
-                    bind.decl_fn = Some(fn_ptr);
-                    scope.insert(p.clone(), bind);
-                }
+                // the ghost set is stored ∪ forwarded (F7 P0 Finding 2),
+                // but the TYPE follows the STORED face only: a stored
+                // param binds Tbl(Pending) (its cell's row is the fn's
+                // own store target), while a forwarded-only param keeps
+                // ty Pending — the ghost is a claim-side identity, and
+                // switching the type would leak Tbl through returns and
+                // flip downstream walls (the 14_pin_positional_remap
+                // boundary face)
+                let stored = an
+                    .fn_store_params
+                    .get(&fn_ptr)
+                    .is_some_and(|s| s.contains(p));
+                let ghosted = stored || forwarded.contains(p);
+                let mut bind = Binding::new(TableShape {
+                    ty: if stored {
+                        Ty::Tbl(Box::new(Pending))
+                    } else {
+                        Pending
+                    },
+                    layout: LayoutVerdict::default(),
+                    aliases: if ghosted {
+                        let (_, g) = cell_ghosts
+                            .iter()
+                            .find(|(n, _)| n == p)
+                            .expect("the ghosted param minted its cell ghost");
+                        BTreeSet::from([*g])
+                    } else {
+                        BTreeSet::new()
+                    },
+                    lineage: BTreeMap::new(),
+                });
+                bind.decl_fn = Some(fn_ptr);
+                scope.insert(p.clone(), bind);
             }
             an.walk_stmts(rec, body);
             if let Err(err) = an.decide_scope_exit(rec, key) {

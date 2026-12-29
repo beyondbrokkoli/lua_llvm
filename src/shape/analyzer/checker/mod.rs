@@ -148,6 +148,11 @@ pub(super) struct CheckCtx {
     pub transitive_call_site_borrows: super::CallSiteBorrows,
     pub call_site_borrow_census: super::CallSiteBorrowCensus,
     pub call_site_key_borrowers: super::CallSiteKeyBorrowers,
+    /// the claimed keys backed by the shadowed-out binding registry —
+    /// refusal-only (F7 P0 Finding 1): `w1_lift_candidate` refuses any
+    /// hitting key present here, even when a live non-shadowed borrower
+    /// also backs it
+    pub call_site_shadowed_claims: super::CallSiteShadowedClaims,
     pub fn_key_stores: BTreeMap<(NodeId, String, Option<i64>), BTreeSet<NodeId>>,
     pub addr_taken: BTreeSet<NodeId>,
     pub root_returned: BTreeSet<String>,
@@ -246,6 +251,13 @@ pub(super) struct Checker {
     fn_summaries: BTreeMap<NodeId, FnSummary>,
     call_result_locals: BTreeSet<(usize, String)>,
     frame_row_borrows: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
+    /// the borrowers a same-scope re-decl shadowed out while a closure
+    /// still reads them (F7 P0, W7' face): `track_frame_borrow`'s decl
+    /// path keeps their `frame_row_borrows` entries and records them
+    /// here instead of retiring, so `compiled_call_result_store_plan`
+    /// refuses the store instead of minting a keep plan onto the
+    /// re-declared binding's register (the repr-law ICE)
+    captured_shadowed_borrows: BTreeSet<(usize, String)>,
     compiled_store_keeps: BTreeMap<NodeId, Vec<(usize, String)>>,
     compiled_fn_aliases: BTreeSet<String>,
     /// the W1 wall suppressions awaiting the fold's component-wide

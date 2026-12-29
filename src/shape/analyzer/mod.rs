@@ -115,6 +115,11 @@ type CallSiteBorrowGhosts = BTreeMap<(NodeId, NodeId), Vec<(String, Option<i64>,
 type CallSiteDisplace = BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>;
 type CallSiteBorrowCensus = BTreeMap<(NodeId, usize), (BTreeSet<Option<i64>>, bool)>;
 type CallSiteKeyBorrowers = BTreeMap<(NodeId, usize, Option<i64>), BTreeSet<(usize, String)>>;
+/// the claimed keys whose borrower backing came from the shadowed-out
+/// binding registry (a captured binding a same-scope re-decl or an
+/// exited scope replaced) — refusal-only evidence: a lift may never act
+/// on them, and any hitting key here refuses the site outright (F7 P0)
+type CallSiteShadowedClaims = BTreeSet<(NodeId, usize, Option<i64>)>;
 
 struct WalkState {
     scopes: Vec<Scope>,
@@ -123,6 +128,13 @@ struct WalkState {
     changed: bool,
     arm_depth: usize,
     boundary_fix: Option<Ty>,
+    /// the shadowed-out row borrowers: captured bindings a same-scope
+    /// re-decl replaced or a scope exit popped, kept so the claim scan
+    /// can still see the rows their ghosts borrow (F7 P0 Finding 1).
+    /// Captured-only: an uncaptured binding is unobservable after the
+    /// shadow, so its keepless displacement is sound and its entry is
+    /// never inserted. Cleared with the scopes at every fixpoint pass.
+    shadowed_borrows: Vec<(usize, String, u64, TableShape)>,
 }
 #[derive(Clone, Copy)]
 struct Recording {
@@ -683,6 +695,11 @@ struct Analyzer {
     /// borrower identities behind call_site_borrows' key sets (F7
     /// Stage 2b-1's caller-borrower plan)
     call_site_key_borrowers: CallSiteKeyBorrowers,
+    /// the claimed keys backed by the shadowed-out binding registry —
+    /// refusal-only (F7 P0 Finding 1): a lift may never name a shadowed
+    /// borrower, and any hitting key here refuses the site even when a
+    /// live non-shadowed borrower also backs it
+    call_site_shadowed_claims: CallSiteShadowedClaims,
     /// fns whose value was read in a non-callee position (an argument, a
     /// local's initializer, a store value, a return, a capture): such a
     /// fn's symbol escapes as an address, so it can never gain hidden
@@ -756,6 +773,7 @@ pub fn analyze_with_own_plan(
             changed: false,
             arm_depth: 0,
             boundary_fix: None,
+            shadowed_borrows: Vec::new(),
         },
         ledger: Ledger {
             diagnostics: Vec::new(),
@@ -887,6 +905,7 @@ pub fn analyze_with_own_plan(
         transitive_call_site_borrows: BTreeMap::new(),
         call_site_borrow_census: BTreeMap::new(),
         call_site_key_borrowers: BTreeMap::new(),
+        call_site_shadowed_claims: BTreeSet::new(),
         addr_taken: BTreeSet::new(),
         fn_ret_reads: BTreeMap::new(),
         fn_ret_read_impure: BTreeSet::new(),
@@ -919,6 +938,7 @@ pub fn analyze_with_own_plan(
         a.walk.scopes = vec![boundary_root_scope()];
         a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
         a.walk.owner_fn_stack = vec![None];
+        a.walk.shadowed_borrows.clear();
         a.fn_def_sites.clear();
         a.fn_captures.clear();
         a.step4_deferrals.clear();
@@ -1038,6 +1058,7 @@ pub fn analyze_with_own_plan(
         transitive_call_site_borrows: a.transitive_call_site_borrows.clone(),
         call_site_borrow_census: a.call_site_borrow_census.clone(),
         call_site_key_borrowers: a.call_site_key_borrowers.clone(),
+        call_site_shadowed_claims: a.call_site_shadowed_claims.clone(),
         fn_key_stores: a.fn_key_stores.clone(),
         addr_taken: a.addr_taken.clone(),
         root_returned,
@@ -1049,6 +1070,7 @@ pub fn analyze_with_own_plan(
         let rec: Gate = Some(Recording { _priv: () });
         a.walk.scopes = vec![boundary_root_scope()];
         a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
+        a.walk.shadowed_borrows.clear();
         a.pin_derived_exprs.clear();
         a.pin_justified_names.clear();
         omni::begin_pass(0, "interleave");

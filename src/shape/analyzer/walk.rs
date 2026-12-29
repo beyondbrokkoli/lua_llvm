@@ -272,6 +272,33 @@ impl Analyzer {
                         .and_then(|s| s.get(name))
                         .map(|b| b.binding_gen + 1)
                         .unwrap_or(0);
+                    // the shadowed-out binding registry (F7 P0 Finding 1):
+                    // a same-scope re-decl replaces the scope-map entry,
+                    // so a captured old binding would vanish from the
+                    // claim's borrower scan — record it first, gated on
+                    // captured-ness (an uncaptured binding is
+                    // unobservable after the shadow). The RHS has not
+                    // walked yet, so every capturer of the old binding
+                    // is already recorded and the gen matches.
+                    let shadowed_old = self
+                        .walk
+                        .scopes
+                        .last()
+                        .and_then(|s| s.get(name))
+                        .map(|b| (b.binding_gen, b.shape.clone()));
+                    if let Some((old_gen, old_shape)) = shadowed_old {
+                        let depth = self.walk.scopes.len() - 1;
+                        if old_shape.aliases.iter().any(is_ghost)
+                            && self.binding_captured_at(name, depth, old_gen)
+                        {
+                            self.walk.shadowed_borrows.push((
+                                depth,
+                                name.clone(),
+                                old_gen,
+                                old_shape,
+                            ));
+                        }
+                    }
                     let mut bind = Binding::with_fn(decl_pending_shape(), ptr);
                     bind.decl_fn = self.walk.current_decl_fn();
                     bind.binding_gen = binding_gen;
@@ -301,6 +328,28 @@ impl Analyzer {
                         .and_then(|s| s.get(name))
                         .map(|b| b.binding_gen + 1)
                         .unwrap_or(0);
+                    // the same shadowed-out registry gate as the
+                    // with-exprs pre-bind above (F7 P0 Finding 1): a
+                    // bare `local r` re-decl replaces the entry too
+                    let shadowed_old = self
+                        .walk
+                        .scopes
+                        .last()
+                        .and_then(|s| s.get(name))
+                        .map(|b| (b.binding_gen, b.shape.clone()));
+                    if let Some((old_gen, old_shape)) = shadowed_old {
+                        let depth = self.walk.scopes.len() - 1;
+                        if old_shape.aliases.iter().any(is_ghost)
+                            && self.binding_captured_at(name, depth, old_gen)
+                        {
+                            self.walk.shadowed_borrows.push((
+                                depth,
+                                name.clone(),
+                                old_gen,
+                                old_shape,
+                            ));
+                        }
+                    }
                     let mut bind = Binding::with_fn(decl_pending_shape(), None);
                     bind.decl_fn = self.walk.current_decl_fn();
                     bind.binding_gen = binding_gen;
@@ -1358,6 +1407,16 @@ impl Analyzer {
                     if rec.on() {
                         self.plan_return_exits(Some((v, &ty)), &reach, stmt.id());
                     }
+                    // F7 P0 Finding 2: the claim-only param-cell ghosts
+                    // (forwarded, non-stored params) are claim-side
+                    // identities — they must not ride the return shape,
+                    // where their empty bases would present the result as
+                    // a row borrow and flip downstream walls
+                    let claim_ghosts: BTreeSet<usize> = self
+                        .fn_walk
+                        .last()
+                        .map(|&(fn_ptr, _)| self.claim_only_param_ghosts_of(fn_ptr))
+                        .unwrap_or_default();
                     if let Some(slot) = self.fn_rets.last_mut() {
                         if let Some(&entry) = self.fn_scope_entries.last() {
                             let outer_owned: BTreeSet<usize> = self.walk.scopes[..entry]
@@ -1368,6 +1427,7 @@ impl Analyzer {
                                 .collect();
                             aliases.retain(|s| is_root(s) || !outer_owned.contains(s));
                         }
+                        aliases.retain(|s| !claim_ghosts.contains(s));
                         let shape = TableShape {
                             ty,
                             layout: LayoutVerdict::default(),
@@ -1415,6 +1475,26 @@ impl Analyzer {
     }
 
     pub(super) fn exit_scope(&mut self) {
+        let dying_depth = self.walk.scopes.len().saturating_sub(1);
+        let ghost_survivors: Vec<(String, u64, TableShape)> = self
+            .walk
+            .scopes
+            .last()
+            .map(|dying| {
+                dying
+                    .iter()
+                    .filter(|(_, b)| b.shape.aliases.iter().any(is_ghost))
+                    .map(|(n, b)| (n.clone(), b.binding_gen, b.shape.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, binding_gen, shape) in ghost_survivors {
+            if self.binding_captured_at(&name, dying_depth, binding_gen) {
+                self.walk
+                    .shadowed_borrows
+                    .push((dying_depth, name, binding_gen, shape));
+            }
+        }
         if let Some(dying) = self.walk.scopes.last() {
             for name in dying.keys() {
                 let survived = self.walk.scopes[..self.walk.scopes.len() - 1]
@@ -1432,6 +1512,25 @@ impl Analyzer {
             self.walk.scopes.len(),
             &omni::root_faces_of(&self.walk.scopes),
         );
+    }
+
+    /// whether any closure captured the binding `(name, gen)` at walk
+    /// scope `depth` — the captured-ness predicate the shadowed-borrower
+    /// registry gates on (F7 P0 Finding 1): an uncaptured binding is
+    /// unobservable after its shadow or scope exit, so it never enters
+    /// the registry and its keepless displacement stays sound. Complete
+    /// at the query point: a closure declared after the shadow/re-decl
+    /// resolves the name to the NEW binding, so every potential capturer
+    /// of the old binding was walked earlier and is already recorded.
+    fn binding_captured_at(&self, name: &str, depth: usize, generation: u64) -> bool {
+        self.fn_capture_depths.iter().any(|(f, m)| {
+            m.get(name) == Some(&depth)
+                && self
+                    .fn_capture_gens
+                    .get(f)
+                    .and_then(|g| g.get(name))
+                    .is_some_and(|g| *g == generation)
+        })
     }
 
     pub(super) fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {

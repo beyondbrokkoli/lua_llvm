@@ -138,19 +138,26 @@ print(r[0])
 
 #[test]
 fn s2b1_shadowed_borrower_compiles_clean_preexisting_hole() {
-    // #1b — KNOWN_HOLE (logged for the P0 follow-up card after 2b-1;
-    // this pin must flip to a refusal pin there): the call sits INSIDE
-    // the shadowing block. MEASURED at the seal (d3a31f5): the shadow
-    // declaration suppresses the W1 claim's borrower query, so the wall
-    // does NOT fire and the site compiles clean — and the compiled lane
-    // then faults at teardown (rc 139, boundary segfault) because the
-    // displacement lowers keepless. PRE-EXISTING, orthogonal to the 8
-    // straight-keep cases (no claim -> no lift -> byte-identical
-    // behavior); the 2b-1 lift gate's shadowed-borrower lock (never
-    // exclude-and-lift a shadowed site) stays closed against it. This
-    // pin documents the compile-clean surface so the hole cannot
-    // silently tighten under the lift.
-    let src = write_case(
+    // #1b — UPDATED by the P0 Soundness card (Phase 0 recon at eb24eaf).
+    // The original comment claimed the shadow suppresses the W1 claim's
+    // borrower query and the lane faults at teardown (rc 139); neither
+    // reproduces. The measured truth: the callee `f` is bound INSIDE the
+    // do-block, and the compile marks resolve root calls through the
+    // root scope's fn bindings only (`compile_marks.rs` root_fns), so
+    // `f` is never marked compiled — the whole W1 gate never engages and
+    // the site falls back to the inline lane, whose keep-aware store
+    // spares the row. The program is therefore SOUND end to end: it
+    // compiles clean, runs clean, prints 1, and the boundary returns
+    // null without a leak. This pin now locks that measured surface
+    // (compile-clean AND run-clean) so the hole cannot silently tighten
+    // under the lift. The root-only marking note: a root-scoped callee
+    // with the same live nested shadow DOES reach the W1 gate and
+    // refuses (see the P0 pin suite's `f1_root_scoped_shadowed_call_refuses`);
+    // the same-scope borrower-scan faces live in
+    // `tests/f7_p0_soundness_pins.rs`. The do-block-scoped-callee
+    // marking gap itself is a separate card (do NOT touch
+    // `compile_marks.rs` here).
+    let run = build_and_run_compiled(
         "s2b1_shadow_live_preexisting_hole",
         "\
 local a = { {1} }
@@ -162,17 +169,9 @@ do
 end
 print(r[0])
 ",
-    );
-    let out = Command::new(alm_bin())
-        .arg("--compile=compiled")
-        .arg(&src)
-        .output()
-        .expect("spawn alm");
-    assert!(
-        out.status.success(),
-        "the shadow-suppressed claim's compile-clean surface drifted: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    )
+    .expect("the block-scoped callee's inline fallback stays clean");
+    assert_clean(&run, "1\n");
 }
 
 #[test]

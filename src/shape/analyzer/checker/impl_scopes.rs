@@ -58,6 +58,10 @@ impl Checker {
             borrowers.retain(|(d, _)| *d < closed);
             !borrowers.is_empty()
         });
+        // the captured-shadowed marks die with their scope too (F7 P0
+        // Bug D): a block-1 mark must not refuse a block-2 store whose
+        // same-named borrower is a fresh, uncaptured binding
+        self.captured_shadowed_borrows.retain(|(d, _)| *d < closed);
         self.call_result_locals.retain(|(d, _)| *d < closed);
     }
 
