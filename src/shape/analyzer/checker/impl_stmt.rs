@@ -44,6 +44,17 @@ impl Checker {
                         self.stamp_original_home(name, exprs[i].id());
                     }
                 }
+                // the compiled-body borrow probe's type feed (F7 P0b):
+                // the at-decl types this walk just computed, recorded raw
+                // (lattice tys included) and resolved by the probe build
+                // after check_block. Inlined callees are excluded — their
+                // decls belong to the inline lane, never the caller's map.
+                if self.checking_compiled.is_some() && self.inline_stack.is_empty() {
+                    for (name, ty) in names.iter().zip(expr_types.iter()) {
+                        self.probe_decl_tys
+                            .insert((stmt.id(), name.clone()), ty.clone());
+                    }
+                }
                 for ((name, expr), ty) in names.iter().zip(exprs.iter()).zip(expr_types.iter()) {
                     self.track_mint_binding(name, expr);
                     self.note_env_borrowed_table(lat, name, expr, ty);
@@ -63,6 +74,13 @@ impl Checker {
                     self.bare_sites.insert((stmt.id(), inst, name.clone()), id);
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), Ty::Unknown(id), key)?;
+                    // the probe's feed for the bare decl: the raw lattice
+                    // var — the assignment that later unifies it decides
+                    // the resolved type the probe build reads
+                    if self.checking_compiled.is_some() && self.inline_stack.is_empty() {
+                        self.probe_decl_tys
+                            .insert((stmt.id(), name.clone()), Ty::Unknown(id));
+                    }
                     // the bare-decl face of the same-scope-shadow guard
                     // (F7 P0 Bug C): a bare `local r` re-declares without
                     // retiring (no track_frame_borrow here), so a
@@ -189,6 +207,13 @@ impl Checker {
                 let actual = self.check_expr(lat, expr)?;
                 self.note_env_borrowed_table(lat, name, expr, &actual);
                 self.track_frame_borrow(name, expr, &actual, false);
+                // the probe's feed for the assignment: the post-assignment
+                // binding type this walk just computed (raw; resolved by
+                // the probe build). Inlined callees are excluded.
+                if self.checking_compiled.is_some() && self.inline_stack.is_empty() {
+                    self.probe_decl_tys
+                        .insert((stmt.id(), name.to_string()), lat.resolve(&actual));
+                }
                 if matches!(lat.resolve(&actual), Ty::Closure(_) | Ty::ClosureSet(_))
                     && let Some(&floor) = self.cond_floors.last()
                     && self.name_is_boxed_capture(name)

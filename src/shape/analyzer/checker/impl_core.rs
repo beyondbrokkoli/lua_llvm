@@ -111,6 +111,7 @@ impl Checker {
             )]),
             local_types: BTreeMap::new(),
             bare_sites: BTreeMap::new(),
+            probe_decl_tys: BTreeMap::new(),
             boundary_elem: None,
             site_names: BTreeMap::new(),
             eq_folds: BTreeMap::new(),

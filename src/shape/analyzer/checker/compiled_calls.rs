@@ -226,38 +226,6 @@ impl Checker {
             let _ = walk_stmts(&mut returned, std::slice::from_ref(stmt));
         }
         let returned = returned.finish();
-        let mut borrow_probe = FrameBorrowProbe::new(
-            &def.params,
-            arg_tys,
-            &self.env_faces.get(&fn_ptr).cloned().unwrap_or_default(),
-            returned,
-            // the captured set is the union over EVERY closure's capture
-            // depths (walk-absolute (depth, name) pairs): an inner
-            // closure of this body capturing a body-local is exactly the
-            // captured-shadowed face. The probe's scope stack is
-            // body-relative, so the guard adds `fn_body_depths[fn_ptr]`
-            // — the same translation the param bindings use
-            // (`param_depth`).
-            self.ctx
-                .fn_capture_depths
-                .values()
-                .flat_map(|m| m.iter().map(|(n, d)| (*d, n.clone())))
-                .collect(),
-            self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0),
-        );
-        for stmt in body {
-            let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
-        }
-        if !borrow_probe.diags.is_empty() {
-            let mut diags = std::mem::take(&mut borrow_probe.diags);
-            return Err(diags.remove(0));
-        }
-        for (stmt, borrowers) in borrow_probe.plans {
-            self.compiled_store_keeps
-                .entry(stmt)
-                .or_default()
-                .extend(borrowers);
-        }
         let mut summary = FnSummary {
             params: Vec::with_capacity(def.params.len()),
         };
@@ -318,8 +286,16 @@ impl Checker {
         self.fn_base_frames.push(self.frames.len());
         let saved_checking = self.checking_compiled;
         self.checking_compiled = Some(fn_ptr);
+        // the probe map's re-entrancy guardrail: a nested
+        // check_compiled_body (a compiled call checked inside this
+        // body's walk) takes this body's partial map out, records into
+        // its own fresh map, and restores this one at its exit — the
+        // callee's decls can never collide with or wipe the caller's
+        let saved_probe_decl_tys = std::mem::take(&mut self.probe_decl_tys);
+        let diags_before = self.diagnostics.len();
         self.check_block(lat, body);
         self.checking_compiled = saved_checking;
+        let raw_decl_tys = std::mem::replace(&mut self.probe_decl_tys, saved_probe_decl_tys);
         self.fn_base_frames.pop();
         self.loop_depth = saved_loop_depth;
         let ret = match self.return_ctxs.pop() {
@@ -332,6 +308,63 @@ impl Checker {
         self.expansion_break_bases.pop();
         self.env_overrides.pop();
         self.expansion_envs.pop();
+
+        // the borrow probe runs AFTER the body's own typecheck: the
+        // checker's walk recorded every decl/assignment binding's exact
+        // at-point type into probe_decl_tys (harvested above), so the
+        // probe gates its borrows and displacement keeps on the same
+        // resolved types the register allocator will see.
+        //
+        // (Option A, F7 P0b wip2): the probe ALWAYS runs — its walls are
+        // the compiled lane's historical first surface (the allowlisted
+        // compiled-lane divergences were minted by these walls
+        // preempting check_block), so a probe wall truncates
+        // check_block's latent diagnostics before it returns and the
+        // surfaced error is exactly the probe's. The plans mint only for
+        // a body the typecheck accepted: a half-checked body must not
+        // feed the lowerer.
+        let check_failed = self.diagnostics.len() > diags_before;
+        let mut decl_tys = BTreeMap::new();
+        for ((stmt, name), ty) in raw_decl_tys {
+            decl_tys.insert((stmt, name), lat.resolve(&ty));
+        }
+        let resolved_args: Vec<Ty> = arg_tys.iter().map(|t| lat.resolve(t)).collect();
+        let mut borrow_probe = FrameBorrowProbe::new(
+            &def.params,
+            &resolved_args,
+            &self.env_faces.get(&fn_ptr).cloned().unwrap_or_default(),
+            returned,
+            // the captured set is the union over EVERY closure's capture
+            // depths (walk-absolute (depth, name) pairs): an inner
+            // closure of this body capturing a body-local is exactly the
+            // captured-shadowed face. The probe's scope stack is
+            // body-relative, so the guard adds `fn_body_depths[fn_ptr]`
+            // — the same translation the param bindings use
+            // (`param_depth`).
+            self.ctx
+                .fn_capture_depths
+                .values()
+                .flat_map(|m| m.iter().map(|(n, d)| (*d, n.clone())))
+                .collect(),
+            self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0),
+            decl_tys,
+        );
+        for stmt in body {
+            let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
+        }
+        if !borrow_probe.diags.is_empty() {
+            let mut diags = std::mem::take(&mut borrow_probe.diags);
+            self.diagnostics.truncate(diags_before);
+            return Err(diags.remove(0));
+        }
+        if !check_failed {
+            for (stmt, borrowers) in borrow_probe.plans {
+                self.compiled_store_keeps
+                    .entry(stmt)
+                    .or_default()
+                    .extend(borrowers);
+            }
+        }
 
         if matches!(ret, Ty::Closure(_) | Ty::ClosureSet(_)) {
             let targets: Vec<NodeId> = match &ret {
@@ -1039,20 +1072,87 @@ impl Checker {
 enum FrameOrigin {
     Param,
     Capture,
+    Local,
+}
+
+impl FrameOrigin {
+    /// the strictest of two origins for a monotone join: a capture's
+    /// rows answer to the closure environment, a param's to the caller,
+    /// a local housing's to this frame — Capture > Param > Local keeps
+    /// every caller-facing refusal alive across a conditional path join
+    fn stricter(self, other: FrameOrigin) -> FrameOrigin {
+        match (self, other) {
+            (FrameOrigin::Capture, _) | (_, FrameOrigin::Capture) => FrameOrigin::Capture,
+            (FrameOrigin::Param, _) | (_, FrameOrigin::Param) => FrameOrigin::Param,
+            _ => FrameOrigin::Local,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum FrameKind {
     Frame(FrameOrigin),
-    FrameRow,
+    FrameRow(FrameOrigin),
     CallResult,
     Other,
 }
 
+/// one root identity: the root housing's name (`local#n` for a local
+/// ctor, `call#n` for a call result, the param/capture's own name) plus
+/// the ordered key spellings from that housing down to the table value
+/// the identity names. A slot's identity is the housing root extended
+/// by the path — so a store through any spelling of the same housing
+/// queries exactly the keys the borrows were recorded under, a borrower
+/// of a nested row is a strict descendant of the housing's slot (planned
+/// when the housing's slot is displaced — the runtime's
+/// `mark_kept_descendants` spares it), and a store THROUGH a borrowed
+/// row never hits the row itself (its own borrower path is a strict
+/// ancestor of the store's path).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RootPath {
+    root: String,
+    path: Vec<String>,
+}
+
+/// one scoped binding entry: the frame kind, the root identities the
+/// binding answers through, and the binding's own resolved type (from
+/// the checker-recorded `probe_decl_tys` map — `None` only for shapes
+/// the checker could not type). The type gates every borrow recording
+/// and every displacement-keep query: only values that can hold a table
+/// row (`Ty::Tbl(_)`, or the unconstrained Unknown/Pending fallbacks)
+/// ride the keep machinery, so an integer borrower can never reach
+/// `ptr_of` as a keep.
+struct ScopeBinding {
+    kind: FrameKind,
+    roots: BTreeSet<RootPath>,
+    ty: Option<Ty>,
+}
+
+/// the join of two tracked kinds on a conditional path: never downgrade
+/// a tracked kind to Other, keep the stricter origin (the caller-facing
+/// refusals survive the join), and prefer the housing shape over the row
+/// shape — a binding that is a housing on one path keeps the Frame
+/// refuses, and its stores flow through the hit/plan gate, which is
+/// keep-sound for every origin. FrameRow beats CallResult (both record
+/// borrows; the row shape keeps the store-through wall).
+fn join_kinds(a: FrameKind, b: FrameKind) -> FrameKind {
+    match (a, b) {
+        (FrameKind::Other, k) | (k, FrameKind::Other) => k,
+        (FrameKind::Frame(x), FrameKind::Frame(y)) => FrameKind::Frame(x.stricter(y)),
+        (FrameKind::Frame(x), FrameKind::FrameRow(y))
+        | (FrameKind::FrameRow(y), FrameKind::Frame(x)) => FrameKind::Frame(x.stricter(y)),
+        (FrameKind::FrameRow(x), FrameKind::FrameRow(y)) => FrameKind::FrameRow(x.stricter(y)),
+        (FrameKind::FrameRow(x), FrameKind::CallResult)
+        | (FrameKind::CallResult, FrameKind::FrameRow(x)) => FrameKind::FrameRow(x),
+        (FrameKind::Frame(x), FrameKind::CallResult)
+        | (FrameKind::CallResult, FrameKind::Frame(x)) => FrameKind::Frame(x),
+        (FrameKind::CallResult, FrameKind::CallResult) => FrameKind::CallResult,
+    }
+}
+
 struct FrameBorrowProbe {
-    scopes: Vec<BTreeMap<String, FrameKind>>,
-    borrowed: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
-    frame_root: BTreeMap<String, String>,
+    scopes: Vec<BTreeMap<String, ScopeBinding>>,
+    borrowed: BTreeMap<RootPath, BTreeSet<(usize, String)>>,
     cond_depth: usize,
     loop_depth: usize,
     returned: BTreeSet<String>,
@@ -1073,6 +1173,19 @@ struct FrameBorrowProbe {
     shadowed_captured: BTreeSet<(usize, String)>,
     plans: BTreeMap<NodeId, Vec<(usize, String)>>,
     diags: Vec<Diagnostic>,
+    /// the monotonic identity source for local ctor housings: every ctor
+    /// classification mints the next `local#n` root, so a re-bound or
+    /// re-declared housing never shares borrow keys with the housing it
+    /// replaced
+    next_local_root: usize,
+    /// the monotonic identity source for call-result bindings: every
+    /// `Expr::Call` classification mints the next `call#n` root, so
+    /// re-declared or re-bound call results never share keys
+    next_call_root: usize,
+    /// the checker-recorded at-decl / at-assignment binding types for
+    /// this body, lattice-resolved at probe build — the exact types the
+    /// checker's own walk computed, keyed `(stmt id, name)`
+    decl_tys: BTreeMap<(NodeId, String), Ty>,
 }
 
 impl FrameBorrowProbe {
@@ -1083,25 +1196,46 @@ impl FrameBorrowProbe {
         returned: BTreeSet<String>,
         captured: BTreeSet<(usize, String)>,
         body_offset: usize,
+        decl_tys: BTreeMap<(NodeId, String), Ty>,
     ) -> Self {
         let mut seed = BTreeMap::new();
-        let mut frame_root = BTreeMap::new();
         for (p, ty) in params.iter().zip(arg_tys.iter()) {
             if matches!(ty, Ty::Tbl(_)) {
-                seed.insert(p.clone(), FrameKind::Frame(FrameOrigin::Param));
-                frame_root.insert(p.clone(), p.clone());
+                let mut roots = BTreeSet::new();
+                roots.insert(RootPath {
+                    root: p.clone(),
+                    path: Vec::new(),
+                });
+                seed.insert(
+                    p.clone(),
+                    ScopeBinding {
+                        kind: FrameKind::Frame(FrameOrigin::Param),
+                        roots,
+                        ty: Some(ty.clone()),
+                    },
+                );
             }
         }
         for (cap, ty) in face {
             if matches!(ty, Ty::Tbl(_)) {
-                seed.insert(cap.clone(), FrameKind::Frame(FrameOrigin::Capture));
-                frame_root.insert(cap.clone(), cap.clone());
+                let mut roots = BTreeSet::new();
+                roots.insert(RootPath {
+                    root: cap.clone(),
+                    path: Vec::new(),
+                });
+                seed.insert(
+                    cap.clone(),
+                    ScopeBinding {
+                        kind: FrameKind::Frame(FrameOrigin::Capture),
+                        roots,
+                        ty: Some(ty.clone()),
+                    },
+                );
             }
         }
         Self {
             scopes: vec![seed],
             borrowed: BTreeMap::new(),
-            frame_root,
             cond_depth: 0,
             loop_depth: 0,
             returned,
@@ -1110,16 +1244,127 @@ impl FrameBorrowProbe {
             shadowed_captured: BTreeSet::new(),
             plans: BTreeMap::new(),
             diags: Vec::new(),
+            next_local_root: 0,
+            next_call_root: 0,
+            decl_tys,
         }
     }
 
-    fn kind_of(&self, name: &str) -> FrameKind {
+    /// the innermost entry for `name`, or None when no scope tracks it
+    fn binding_of(&self, name: &str) -> Option<&ScopeBinding> {
         for scope in self.scopes.iter().rev() {
-            if let Some(kind) = scope.get(name) {
-                return *kind;
+            if let Some(b) = scope.get(name) {
+                return Some(b);
             }
         }
-        FrameKind::Other
+        None
+    }
+
+    fn kind_of(&self, name: &str) -> FrameKind {
+        self.binding_of(name)
+            .map(|b| b.kind)
+            .unwrap_or(FrameKind::Other)
+    }
+
+    /// the root identities a name answers through: the binding's roots,
+    /// or the bare name at the body root when the binding is untracked —
+    /// the fallback keeps every untracked-base query inert (borrows are
+    /// only ever recorded under tracked roots)
+    fn roots_of(&self, name: &str) -> BTreeSet<RootPath> {
+        let mut roots = self
+            .binding_of(name)
+            .map(|b| b.roots.clone())
+            .unwrap_or_default();
+        if roots.is_empty() {
+            roots.insert(RootPath {
+                root: name.to_string(),
+                path: Vec::new(),
+            });
+        }
+        roots
+    }
+
+    /// the root identifier of an index/field chain plus the ordered key
+    /// spellings from that root down to the chain's table value — the
+    /// path the chain's slot identity rides
+    fn base_and_path(obj: &Expr) -> Option<(String, Vec<String>)> {
+        match obj {
+            Expr::Identifier { name, .. } => Some((name.clone(), Vec::new())),
+            Expr::Index {
+                obj: inner, key, ..
+            } => {
+                let (root, mut path) = Self::base_and_path(inner)?;
+                path.push(Self::key_spelling(key));
+                Some((root, path))
+            }
+            Expr::Field {
+                obj: inner, name, ..
+            } => {
+                let (root, mut path) = Self::base_and_path(inner)?;
+                path.push(format!("s:{name}"));
+                Some((root, path))
+            }
+            _ => None,
+        }
+    }
+
+    /// peel `steps` element layers off a table type: `Tbl(inner)` steps
+    /// inward, anything else (or running out of layers) returns None
+    fn peel_elem_ty(ty: &Ty, steps: usize) -> Option<&Ty> {
+        let mut cur = ty;
+        for _ in 0..steps {
+            match cur {
+                Ty::Tbl(inner) => cur = inner,
+                _ => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    /// the displacement row-ness gate. `borrower_ty` first — it is the
+    /// exact resolved type of the register `ptr_of` will inspect: a
+    /// scalar borrower can never ride a keep (the `bridges.rs:80` repr
+    /// law), a table borrower always can. Unknown/Pending borrowers fall
+    /// through to the slot's peeled element type; an unconstrained
+    /// Unknown/Pending anywhere lowers to Ptr, so it is conservative to
+    /// record.
+    fn is_row_ty(peeled: Option<&Ty>, borrower_ty: Option<&Ty>) -> bool {
+        if let Some(bt) = borrower_ty {
+            if matches!(bt, Ty::Tbl(_)) {
+                return true;
+            }
+            if !matches!(bt, Ty::Unknown(_) | Ty::Pending) {
+                return false;
+            }
+        }
+        match peeled {
+            Some(Ty::Tbl(_)) => true,
+            Some(t) if !matches!(t, Ty::Unknown(_) | Ty::Pending) => false,
+            _ => true,
+        }
+    }
+
+    fn alloc_local_root(&mut self) -> String {
+        let n = self.next_local_root;
+        self.next_local_root += 1;
+        format!("local#{n}")
+    }
+
+    fn alloc_call_root(&mut self) -> String {
+        let n = self.next_call_root;
+        self.next_call_root += 1;
+        format!("call#{n}")
+    }
+
+    /// the innermost scope holding `name`, or None when no scope does —
+    /// this is the assignment target: an outer binding's update must
+    /// land in ITS scope, never the innermost one (a blind last_mut
+    /// write drops the update at the block's pop and leaks outer names
+    /// into inner scopes as spurious shadow hits)
+    fn find_depth(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rposition(|scope| scope.contains_key(name))
     }
 
     fn key_spelling(key: &Expr) -> String {
@@ -1130,48 +1375,115 @@ impl FrameBorrowProbe {
         }
     }
 
-    fn base_name(obj: &Expr) -> Option<String> {
-        match obj {
-            Expr::Identifier { name, .. } => Some(name.clone()),
-            Expr::Index { obj: inner, .. } | Expr::Field { obj: inner, .. } => {
-                Self::base_name(inner)
-            }
-            _ => None,
-        }
-    }
-
-    fn note_borrow(&mut self, obj: &Expr, kspel: &str, borrower: &(usize, String)) -> FrameKind {
-        let Some(base) = Self::base_name(obj) else {
-            return FrameKind::Other;
+    fn note_borrow(
+        &mut self,
+        obj: &Expr,
+        kspel: &str,
+        borrower: &(usize, String),
+        borrower_ty: Option<&Ty>,
+    ) -> (FrameKind, BTreeSet<RootPath>) {
+        let Some((base, mut rel_path)) = Self::base_and_path(obj) else {
+            return (FrameKind::Other, BTreeSet::new());
         };
+        rel_path.push(kspel.to_string());
+        let base_ty = self.binding_of(&base).and_then(|b| b.ty.clone());
+        let peeled = base_ty
+            .as_ref()
+            .and_then(|t| Self::peel_elem_ty(t, rel_path.len()));
+        // the type gate: a read whose value can never hold a table row
+        // (an integer out of a scalar table, a scalar out of a nested
+        // row) records nothing — the displacement of that slot frees no
+        // row, so no keep exists to plan
+        if !Self::is_row_ty(peeled, borrower_ty) {
+            return (FrameKind::Other, BTreeSet::new());
+        }
         match self.kind_of(&base) {
-            FrameKind::Frame(_) => {
-                self.borrowed
-                    .entry((base, kspel.to_string()))
-                    .or_default()
-                    .insert(borrower.clone());
-                FrameKind::FrameRow
+            FrameKind::Frame(origin) | FrameKind::FrameRow(origin) => {
+                // the borrow lands on the slot identity: the base's ROOT
+                // extended by this read's path — a store through the
+                // housing, an alias of it, or a row read from it all
+                // query the same keys, so the hit survives the spelling
+                // the program happened to use
+                let mut new_roots = BTreeSet::new();
+                for rp in self.roots_of(&base) {
+                    let mut path = rp.path.clone();
+                    path.extend(rel_path.iter().cloned());
+                    let child = RootPath {
+                        root: rp.root.clone(),
+                        path,
+                    };
+                    self.borrowed
+                        .entry(child.clone())
+                        .or_default()
+                        .insert(borrower.clone());
+                    new_roots.insert(child);
+                }
+                (FrameKind::FrameRow(origin), new_roots)
             }
             FrameKind::CallResult => {
-                self.borrowed
-                    .entry((base, kspel.to_string()))
-                    .or_default()
-                    .insert(borrower.clone());
-                FrameKind::CallResult
+                let mut new_roots = BTreeSet::new();
+                for rp in self.roots_of(&base) {
+                    let mut path = rp.path.clone();
+                    path.extend(rel_path.iter().cloned());
+                    let child = RootPath {
+                        root: rp.root.clone(),
+                        path,
+                    };
+                    self.borrowed
+                        .entry(child.clone())
+                        .or_default()
+                        .insert(borrower.clone());
+                    new_roots.insert(child);
+                }
+                (FrameKind::CallResult, new_roots)
             }
-            other => other,
+            _ => (FrameKind::Other, BTreeSet::new()),
         }
     }
 
-    fn classify_init(&mut self, expr: &Expr, borrower: &(usize, String)) -> FrameKind {
+    fn classify_init(
+        &mut self,
+        expr: &Expr,
+        borrower: &(usize, String),
+        borrower_ty: Option<&Ty>,
+    ) -> (FrameKind, BTreeSet<RootPath>, Option<Ty>) {
         match expr {
-            Expr::Identifier { name, .. } => self.kind_of(name),
+            Expr::Identifier { name, .. } => match self.binding_of(name) {
+                Some(b) => (b.kind, b.roots.clone(), b.ty.clone()),
+                None => (FrameKind::Other, BTreeSet::new(), None),
+            },
             Expr::Index { obj, key, .. } => {
-                self.note_borrow(obj, &Self::key_spelling(key), borrower)
+                let (kind, roots) =
+                    self.note_borrow(obj, &Self::key_spelling(key), borrower, borrower_ty);
+                (kind, roots, None)
             }
-            Expr::Field { obj, name, .. } => self.note_borrow(obj, &format!("s:{name}"), borrower),
-            Expr::Call { .. } => FrameKind::CallResult,
-            _ => FrameKind::Other,
+            Expr::Field { obj, name, .. } => {
+                let (kind, roots) =
+                    self.note_borrow(obj, &format!("s:{name}"), borrower, borrower_ty);
+                (kind, roots, None)
+            }
+            Expr::Call { .. } => {
+                let mut roots = BTreeSet::new();
+                roots.insert(RootPath {
+                    root: self.alloc_call_root(),
+                    path: Vec::new(),
+                });
+                (FrameKind::CallResult, roots, None)
+            }
+            // a local ctor housing is frame-owned: the body constructs it,
+            // so its slots' displacement keeps are plannable (the F7 P0b
+            // hole — an untracked housing's borrower store lowered
+            // keepless and the walk's detached release hit the corpse).
+            // A fresh root per classification separates the identities.
+            Expr::TableCtor { .. } => {
+                let mut roots = BTreeSet::new();
+                roots.insert(RootPath {
+                    root: self.alloc_local_root(),
+                    path: Vec::new(),
+                });
+                (FrameKind::Frame(FrameOrigin::Local), roots, None)
+            }
+            _ => (FrameKind::Other, BTreeSet::new(), None),
         }
     }
 
@@ -1208,7 +1520,7 @@ impl FrameBorrowProbe {
     // block-pop prune drops r, y is never recorded, and the store
     // lowers keepless over y's row)
     fn propagate_borrow(&mut self, src: &str, src_depth: usize, dst: (usize, String)) {
-        let inherit: Vec<(String, String)> = self
+        let inherit: Vec<RootPath> = self
             .borrowed
             .iter()
             .filter(|(_, vs)| vs.contains(&(src_depth, src.to_string())))
@@ -1228,7 +1540,7 @@ impl Visitor for FrameBorrowProbe {
         names: &[String],
         exprs: &[Expr],
         _loc: Loc,
-        _id: NodeId,
+        id: NodeId,
     ) -> Result<(), Self::Break> {
         for (i, name) in names.iter().enumerate() {
             let depth = self.scopes.len() - 1;
@@ -1241,8 +1553,8 @@ impl Visitor for FrameBorrowProbe {
             // (the store site refuses on the mark). BEFORE
             // classify_init registers the new binding's own borrows, so
             // the retire cannot eat them.
-            if let Some(FrameKind::FrameRow | FrameKind::CallResult) =
-                self.scopes.last().and_then(|s| s.get(name)).copied()
+            if let Some(FrameKind::FrameRow(_) | FrameKind::CallResult) =
+                self.scopes.last().and_then(|s| s.get(name)).map(|b| b.kind)
             {
                 let walk_depth = depth + self.body_offset;
                 if self.captured.contains(&(walk_depth, name.clone())) {
@@ -1251,28 +1563,26 @@ impl Visitor for FrameBorrowProbe {
                     self.retire_borrower(depth, name);
                 }
             }
-            let kind = exprs
+            let recorded = self.decl_tys.get(&(id, name.to_string())).cloned();
+            let (kind, roots, init_ty) = exprs
                 .get(i)
-                .map(|e| self.classify_init(e, &(depth, name.clone())))
-                .unwrap_or(FrameKind::Other);
-            if matches!(kind, FrameKind::Frame(_))
-                && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
-            {
-                let root = self
-                    .frame_root
-                    .get(src)
-                    .cloned()
-                    .unwrap_or_else(|| src.clone());
-                self.frame_root.insert(name.clone(), root);
-            }
-            if matches!(kind, FrameKind::FrameRow | FrameKind::CallResult)
+                .map(|e| self.classify_init(e, &(depth, name.clone()), recorded.as_ref()))
+                .unwrap_or((FrameKind::Other, BTreeSet::new(), None));
+            if matches!(kind, FrameKind::FrameRow(_) | FrameKind::CallResult)
                 && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
             {
                 let src_depth = self.depth_of(src);
                 self.propagate_borrow(src, src_depth, (depth, name.clone()));
             }
             if let Some(scope) = self.scopes.last_mut() {
-                scope.insert(name.clone(), kind);
+                scope.insert(
+                    name.clone(),
+                    ScopeBinding {
+                        kind,
+                        roots,
+                        ty: recorded.or(init_ty),
+                    },
+                );
             }
         }
         for e in exprs {
@@ -1286,11 +1596,16 @@ impl Visitor for FrameBorrowProbe {
         name: &str,
         expr: &Expr,
         _loc: Loc,
-        _id: NodeId,
+        id: NodeId,
     ) -> Result<(), Self::Break> {
         let depth = self.depth_of(name);
+        // the update target: the binding's OWN scope — a blind innermost
+        // write drops the update at the block's pop (the housing re-derives
+        // as Other outside) and leaks outer names into inner scopes as
+        // spurious shadow hits
+        let target = self.find_depth(name).unwrap_or(self.scopes.len() - 1);
         match self.kind_of(name) {
-            FrameKind::Frame(_) => {
+            FrameKind::Frame(FrameOrigin::Param | FrameOrigin::Capture) => {
                 if matches!(expr, Expr::Nil { .. }) {
                     self.diags.push(Diagnostic::ty(format!(
                         "a compiled fn releases '{name}' — the table's \
@@ -1310,34 +1625,52 @@ impl Visitor for FrameBorrowProbe {
                     return Ok(());
                 }
             }
-            FrameKind::FrameRow if self.cond_depth == 0 => {
+            FrameKind::FrameRow(_) if self.cond_depth == 0 => {
                 self.retire_borrower(depth, name);
             }
-            FrameKind::FrameRow => {}
+            FrameKind::FrameRow(_) => {}
             _ => {}
         }
-        let kind = self.classify_init(expr, &(depth, name.to_string()));
+        let recorded = self.decl_tys.get(&(id, name.to_string())).cloned();
+        let (kind, roots, rhs_ty) =
+            self.classify_init(expr, &(depth, name.to_string()), recorded.as_ref());
         if let Expr::Identifier { name: src, .. } = expr
             && matches!(
                 self.kind_of(src),
-                FrameKind::FrameRow | FrameKind::CallResult
+                FrameKind::FrameRow(_) | FrameKind::CallResult
             )
         {
             let src_depth = self.depth_of(src);
             self.propagate_borrow(src, src_depth, (depth, name.to_string()));
         }
-        if matches!(kind, FrameKind::Frame(_))
-            && let Expr::Identifier { name: src, .. } = expr
-        {
-            let root = self
-                .frame_root
-                .get(src)
-                .cloned()
-                .unwrap_or_else(|| src.clone());
-            self.frame_root.insert(name.to_string(), root);
-        }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), kind);
+        let entry = ScopeBinding {
+            kind,
+            roots,
+            ty: recorded.or(rhs_ty),
+        };
+        let scope = self
+            .scopes
+            .get_mut(target)
+            .expect("the assignment target scope is on the probe's stack");
+        if self.cond_depth == 0 {
+            scope.insert(name.to_string(), entry);
+        } else {
+            // the monotone join: roots only grow (a conditional path may
+            // not drop a root the other path's borrows answer through),
+            // a tracked kind never downgrades to Other, and a concrete
+            // recorded type is never dropped for an untyped one
+            match scope.get_mut(name) {
+                Some(old) => {
+                    old.kind = join_kinds(old.kind, entry.kind);
+                    old.roots.extend(entry.roots);
+                    if entry.ty.is_some() {
+                        old.ty = entry.ty;
+                    }
+                }
+                None => {
+                    scope.insert(name.to_string(), entry);
+                }
+            }
         }
         walk_expr(self, expr)
     }
@@ -1351,11 +1684,20 @@ impl Visitor for FrameBorrowProbe {
         id: NodeId,
     ) -> Result<(), Self::Break> {
         let kspel = Self::key_spelling(key);
-        if let Some(base) = Self::base_name(obj) {
+        if let Some((base, mut rel_path)) = Self::base_and_path(obj) {
+            rel_path.push(kspel.to_string());
             match self.kind_of(&base) {
-                FrameKind::Frame(_) => {
+                FrameKind::Frame(_) | FrameKind::FrameRow(_) => {
+                    // moving a caller-owned table into a slot of a tracked
+                    // housing or row — the moved row's owner stays in the
+                    // caller's frame. A locally built table moves freely
+                    // (the body owns it) and the store flows to the
+                    // hit/plan gate below.
                     if let Expr::Identifier { name: v, .. } = value
-                        && matches!(self.kind_of(v), FrameKind::Frame(_))
+                        && matches!(
+                            self.kind_of(v),
+                            FrameKind::Frame(FrameOrigin::Param | FrameOrigin::Capture)
+                        )
                     {
                         self.diags.push(Diagnostic::ty(format!(
                             "a compiled fn moves '{v}' into a table slot — \
@@ -1364,69 +1706,116 @@ impl Visitor for FrameBorrowProbe {
                         )));
                         return Ok(());
                     }
-                    if matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
-                        && matches!(value, Expr::TableCtor { .. })
-                    {
-                        self.diags.push(Diagnostic::ty(format!(
-                            "a compiled fn stores a fresh row into the \
-                             captured table '{base}' — the displaced row's \
-                             owner lives in the caller's frame, and the \
-                             displacement verdicts are per-inline-instance \
-                             (F7's interprocedural ownership summaries)"
-                        )));
-                        return Ok(());
-                    }
-                }
-                FrameKind::FrameRow => {
-                    if matches!(value, Expr::TableCtor { .. }) {
-                        self.diags.push(Diagnostic::ty(format!(
-                            "a compiled fn stores through the borrowed row \
-                             '{base}' — the row's housing lives in the \
-                             caller's frame (F7's interprocedural \
-                             ownership summaries)"
-                        )));
-                        return Ok(());
+                    match self.kind_of(&base) {
+                        FrameKind::Frame(FrameOrigin::Capture) => {
+                            if matches!(value, Expr::TableCtor { .. }) {
+                                self.diags.push(Diagnostic::ty(format!(
+                                    "a compiled fn stores a fresh row into the \
+                                     captured table '{base}' — the displaced row's \
+                                     owner lives in the caller's frame, and the \
+                                     displacement verdicts are per-inline-instance \
+                                     (F7's interprocedural ownership summaries)"
+                                )));
+                                return Ok(());
+                            }
+                        }
+                        FrameKind::FrameRow(FrameOrigin::Param | FrameOrigin::Capture) => {
+                            // storing a fresh row through a caller-owned
+                            // borrowed row — the row's housing lives in the
+                            // caller's frame. A local-housing row flows to
+                            // the hit/plan gate below and plans its keep.
+                            if matches!(value, Expr::TableCtor { .. }) {
+                                self.diags.push(Diagnostic::ty(format!(
+                                    "a compiled fn stores through the borrowed row \
+                                     '{base}' — the row's housing lives in the \
+                                     caller's frame (F7's interprocedural \
+                                     ownership summaries)"
+                                )));
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}
             }
-            let hit: Vec<(usize, String)> = self
-                .borrowed
-                .iter()
-                .filter(|((b, k), _)| *b == base && (*k == kspel || *k == "?" || kspel == "?"))
-                .flat_map(|(_, vs)| vs.iter().cloned())
-                .collect();
-            // a captured shadowed borrower is refusal-only (F7 P0): its
-            // entries survive the re-decl, but the store may never plan a
-            // keep onto the re-declared binding's register — the whole
-            // site refuses instead
-            let shadowed_hit = hit
-                .iter()
-                .any(|(d, n)| self.shadowed_captured.contains(&(*d, n.clone())));
-            if !hit.is_empty() {
-                let shadowed = hit
+            // the store type gate: a slot whose element can never hold a
+            // table (an integer cell of a scalar table) frees no row when
+            // displaced — the keep query cannot fire and the plan would
+            // carry a scalar register into a pointer keep
+            let base_ty = self.binding_of(&base).and_then(|b| b.ty.clone());
+            let peeled = base_ty
+                .as_ref()
+                .and_then(|t| Self::peel_elem_ty(t, rel_path.len()));
+            let scalar_store = matches!(peeled, Some(t) if !matches!(t, Ty::Tbl(_) | Ty::Unknown(_) | Ty::Pending));
+            if !scalar_store {
+                // the hit query rides the store's slot identity: the
+                // base's roots extended by the store's path — a borrower
+                // at the same slot or at any STRICT DESCENDANT of it hits
+                // (the runtime's mark_kept_descendants spares descendants
+                // of a displaced row); a borrower of an ANCESTOR slot
+                // (the row the store writes through) never hits itself
+                let mut store_paths = BTreeSet::new();
+                for rp in self.roots_of(&base) {
+                    let mut path = rp.path.clone();
+                    path.extend(rel_path.iter().cloned());
+                    store_paths.insert(RootPath {
+                        root: rp.root,
+                        path,
+                    });
+                }
+                let hit: Vec<(usize, String)> = self
+                    .borrowed
                     .iter()
-                    .any(|(d, n)| self.scopes.iter().skip(d + 1).any(|s| s.contains_key(n)));
-                if self.loop_depth == 0
-                    && !shadowed
-                    && !shadowed_hit
-                    && !matches!(self.kind_of(&base), FrameKind::Frame(FrameOrigin::Capture))
-                    && hit.iter().all(|(_, n)| !self.returned.contains(n))
-                {
-                    let dedup: BTreeSet<(usize, String)> = hit.into_iter().collect();
-                    self.plans.insert(id, dedup.into_iter().collect());
-                    // the plan does not short-circuit the walk: the value
-                    // expression's own faces (W4's record-field park) and
-                    // the child walks must still run.
-                } else {
-                    self.diags.push(Diagnostic::ty(format!(
-                        "a compiled fn overwrites '{base}[{kspel}]' while a \
-                         local of this frame still borrows the row it held — \
-                         the displacement's keep verdict is \
-                         per-inline-instance (F7's interprocedural ownership \
-                         summaries)"
-                    )));
-                    return Ok(());
+                    .filter(|(bp, _)| {
+                        store_paths.iter().any(|sp| {
+                            sp.root == bp.root
+                                && sp.path.len() <= bp.path.len()
+                                && sp
+                                    .path
+                                    .iter()
+                                    .zip(bp.path.iter())
+                                    .all(|(sk, bk)| sk == bk || sk == "?" || bk == "?")
+                        })
+                    })
+                    .flat_map(|(_, vs)| vs.iter().cloned())
+                    .collect();
+                // a captured shadowed borrower is refusal-only (F7 P0): its
+                // entries survive the re-decl, but the store may never plan a
+                // keep onto the re-declared binding's register — the whole
+                // site refuses instead
+                let shadowed_hit = hit
+                    .iter()
+                    .any(|(d, n)| self.shadowed_captured.contains(&(*d, n.clone())));
+                if !hit.is_empty() {
+                    let shadowed = hit
+                        .iter()
+                        .any(|(d, n)| self.scopes.iter().skip(d + 1).any(|s| s.contains_key(n)));
+                    if self.loop_depth == 0
+                        && !shadowed
+                        && !shadowed_hit
+                        && !matches!(
+                            self.kind_of(&base),
+                            FrameKind::Frame(FrameOrigin::Capture)
+                                | FrameKind::FrameRow(FrameOrigin::Capture)
+                        )
+                        && hit.iter().all(|(_, n)| !self.returned.contains(n))
+                    {
+                        let dedup: BTreeSet<(usize, String)> = hit.into_iter().collect();
+                        self.plans.insert(id, dedup.into_iter().collect());
+                        // the plan does not short-circuit the walk: the value
+                        // expression's own faces (W4's record-field park) and
+                        // the child walks must still run.
+                    } else {
+                        self.diags.push(Diagnostic::ty(format!(
+                            "a compiled fn overwrites '{base}[{kspel}]' while a \
+                             local of this frame still borrows the row it held — \
+                             the displacement's keep verdict is \
+                             per-inline-instance (F7's interprocedural ownership \
+                             summaries)"
+                        )));
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1443,7 +1832,10 @@ impl Visitor for FrameBorrowProbe {
     ) -> Result<(), Self::Break> {
         for (k, v) in entries {
             if let Expr::Identifier { name: vname, .. } = v
-                && matches!(self.kind_of(vname), FrameKind::Frame(_))
+                && matches!(
+                    self.kind_of(vname),
+                    FrameKind::Frame(FrameOrigin::Param | FrameOrigin::Capture)
+                )
             {
                 self.diags.push(Diagnostic::ty(format!(
                     "a compiled fn parks '{vname}' into a record field — \
@@ -1470,11 +1862,9 @@ impl Visitor for FrameBorrowProbe {
         self.scopes.push(BTreeMap::new());
         self.cond_depth += 1;
         self.loop_depth += 1;
-        let roots = self.frame_root.clone();
         let r = walk_expr(self, condition).and_then(|_| walk_stmts(self, body));
         self.loop_depth -= 1;
         self.cond_depth -= 1;
-        self.frame_root = roots;
         self.scopes.pop();
         self.prune_borrowers(self.scopes.len());
         r
@@ -1492,7 +1882,6 @@ impl Visitor for FrameBorrowProbe {
         self.scopes.push(BTreeMap::new());
         let arm_depth = self.scopes.len() - 1;
         self.cond_depth += 1;
-        let roots = self.frame_root.clone();
         let borrowed_before = self.borrowed.clone();
         let shadowed_before = self.shadowed_captured.clone();
         let r = walk_stmts(self, then_body);
@@ -1502,16 +1891,13 @@ impl Visitor for FrameBorrowProbe {
         // borrows (F7 P0 Bug D): the else arm must not see them, and
         // they die at the arm's depth below
         let mut then_shadowed = std::mem::replace(&mut self.shadowed_captured, shadowed_before);
-        self.frame_root = roots;
         self.scopes.pop();
         self.prune_borrowers(arm_depth);
         r?;
         self.scopes.push(BTreeMap::new());
         self.cond_depth += 1;
-        let roots = self.frame_root.clone();
         let r = walk_stmts(self, else_body);
         self.cond_depth -= 1;
-        self.frame_root = roots;
         self.scopes.pop();
         self.prune_borrowers(arm_depth);
         r?;
@@ -1531,9 +1917,7 @@ impl Visitor for FrameBorrowProbe {
 
     fn visit_do(&mut self, body: &[Stmt], _loc: Loc, _id: NodeId) -> Result<(), Self::Break> {
         self.scopes.push(BTreeMap::new());
-        let roots = self.frame_root.clone();
         let r = walk_stmts(self, body);
-        self.frame_root = roots;
         self.scopes.pop();
         self.prune_borrowers(self.scopes.len());
         r

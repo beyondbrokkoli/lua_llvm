@@ -288,6 +288,16 @@ pub(super) struct Checker {
     instance_next: u32,
     local_types: BTreeMap<(NodeId, InstanceId, String), Ty>,
     bare_sites: BTreeMap<(NodeId, InstanceId, String), usize>,
+    /// the at-decl / at-assignment binding types the checker's own walk
+    /// computes, recorded for the compiled-body borrow probe (F7 P0b):
+    /// entries may carry `Ty::Unknown(lattice-id)` — the probe build
+    /// resolves them through the lattice after `check_block`, so a bare
+    /// decl's type arrives via the assignment's unification by
+    /// construction, never by reconstruction. Gated to
+    /// `checking_compiled && inline_stack.is_empty()` at both write
+    /// sites: inlined callees never pollute a caller's map, and the
+    /// once-guard keeps `(stmt, name)` keys collision-free.
+    probe_decl_tys: BTreeMap<(NodeId, String), Ty>,
     boundary_elem: Option<Ty>,
     site_names: BTreeMap<usize, String>,
     eq_folds: BTreeMap<NodeId, bool>,
