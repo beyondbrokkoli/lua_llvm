@@ -14,6 +14,12 @@
 //! read-before-store (the swap idiom, `ParamRowDisplaced`). The
 //! param's TABLE itself is `ParamTable` — returning it is always
 //! attached, and stores through aliases of it record on the param.
+//! (Patch 1: the fixpoint's internal currency carries the GROUNDING —
+//! a forwarded param-row summary survives only when every param the
+//! callee grounds its rows in is fed directly by the forwarder's own
+//! parameter — and a contamination bit records param-derived rows
+//! parked into fresh housings, which downgrades the `HousingVia` vouch
+//! without touching the public FreshOwned death contract.)
 //! Fn-local housings carry MONOTONIC taint ids (never rewound): a
 //! housing that escapes (a store value, a ctor entry, a call argument)
 //! poisons rows derived from it into `Mixed`; the RETURN of a housing
@@ -26,7 +32,7 @@
 //! and index chains, nested fn bodies) so no call, fn literal, or
 //! housing escape is skipped.
 
-use crate::ast::{Expr, NodeId, Stmt};
+use crate::ast::{BinOp, Expr, NodeId, Stmt};
 use crate::shape::facts::RetOrigin;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,27 +44,74 @@ enum Origin {
     LocalHousing(u32, Option<NodeId>),
     /// a row of a fn-local housing (the same id/callee pair)
     HousingRow(u32, Option<NodeId>),
-    /// the param's TABLE itself, or an alias copy of it
-    ParamTable(String),
-    /// a row of param `p` at slot `key`, read at walk-sequence `seq`
-    ParamRow(String, Option<i64>, u32),
+    /// the param's TABLE itself, or an alias copy of it — the `usize`
+    /// tags the OWNING fn's `fn_params.len()` at bind time, so a
+    /// captured outer param can never be mistaken for an inner fn's
+    /// same-named parameter (`param_index` refuses depth mismatches)
+    ParamTable(usize, String),
+    /// a row of param `p` at slot `key`, read at walk-sequence `seq` —
+    /// depth-tagged like `ParamTable` (the tag propagates from the
+    /// table the row was read through)
+    ParamRow(usize, String, Option<i64>, u32),
     /// a function REFERENCE (a fn literal, decl, or alias like `m2 = mk`)
     FnRef(NodeId),
+    /// a GUARANTEED-scalar value: the literal leaves (Integer, Float,
+    /// Boolean, String, Nil), the sys counters, every `UnaryOp`, and
+    /// every `BinaryOp` EXCEPT `And`/`Or` (Lua's `a or b` may hand back
+    /// an operand — possibly a table — so the short-circuit ops stay
+    /// `Unknown`). The contamination whitelist parks only `Scalar` (or
+    /// a clean plain housing) into a housing without tainting it.
+    Scalar,
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// per callee-param position: `Some(caller param index)` iff the
+/// argument resolves DIRECTLY to the caller's param table (the param
+/// itself or an alias of it). Local housings, housing rows, param-row
+/// aliases and merged-branch Unknowns never map, so a forwarded
+/// param-row summary survives only when every param the callee grounds
+/// its rows in is genuinely the forwarder's own parameter.
+type ArgMap = Vec<Option<usize>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RetClass {
     FreshOwned,
+    /// a fresh ctor housing whose slots received param-derived rows:
+    /// the PUBLIC summary stays FreshOwned (the walk's parking
+    /// machinery owns the whole-housing death — measured clean on the
+    /// direct and forwarded whole-housing faces), but `HousingVia`
+    /// must never vouch for a row extracted from such a housing — the
+    /// extracted row may still alias the caller's own argument slot,
+    /// and the LocalHousingTransfer death contract would plain-free it
+    /// while the housing's own death frees it again (the measured
+    /// compiled-lane double free).
+    FreshContaminated,
     LocalHousing,
-    ParamAttached,
-    ParamDisplaced,
-    Forwarding(NodeId),
+    ParamAttached(usize),
+    ParamDisplaced(usize),
+    Forwarding(NodeId, ArgMap),
     HousingVia(NodeId),
     Mixed,
 }
 
 type SlotKey = Option<i64>;
+
+/// the fixpoint's internal currency: the public `RetOrigin` pairs plus
+/// the grounding the forwarding resolution needs — the param indices a
+/// param-row summary is attached to, and whether a FreshOwned summary's
+/// returned housings absorbed param-derived rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetSummary {
+    FreshOwned {
+        contaminated: bool,
+    },
+    LocalHousingTransfer,
+    ParamRow {
+        displaced: bool,
+        params: BTreeSet<usize>,
+    },
+    Mixed,
+}
 
 /// the current fn's displaced-key sets (unconditional + conditional)
 type DisplacedSets = (
@@ -88,63 +141,127 @@ pub fn classify(
         ret_stack: Vec::new(),
         fn_ctx: Vec::new(),
         displaced_arms: BTreeMap::new(),
+        housing_maps: BTreeMap::new(),
+        housing_holders: BTreeMap::new(),
+        ctor_hids: BTreeMap::new(),
+        param_tainted: BTreeSet::new(),
+        fn_params: Vec::new(),
     };
     w.walk_stmts(ast);
 
     // the forwarding fixpoint: bounded by the fn count (a forwarding
     // chain resolves one link per round); an unresolvable forwarding
-    // stays Unknown and lands Mixed at the final collect.
+    // stays Unknown and lands Mixed at the final collect. The internal
+    // currency carries the grounding the public enum cannot: a
+    // forwarded param-row summary survives only when EVERY param the
+    // callee grounds its rows in is fed directly by the forwarder's own
+    // parameter (the arg-param map) — anything else lands Mixed, so
+    // `ParamRowAttached`/`ParamRowDisplaced` can never again describe a
+    // row whose argument lifecycle is a callee-local housing (the
+    // measured Probe B double free).
     let raw = std::mem::take(&mut w.raw);
-    let mut summaries: BTreeMap<NodeId, Option<RetOrigin>> = BTreeMap::new();
+    let mut summaries: BTreeMap<NodeId, Option<RetSummary>> = BTreeMap::new();
     let rounds = raw.len() + 2;
     for _ in 0..rounds {
         let mut changed = false;
         for (fn_ptr, classes) in &raw {
-            let mut joined: Option<RetOrigin> = None;
+            let mut joined: Option<RetSummary> = None;
             let mut saw_neutral = false;
             for class in classes {
-                let resolved = match *class {
-                    RetClass::FreshOwned => Some(RetOrigin::FreshOwned),
-                    RetClass::LocalHousing => Some(RetOrigin::LocalHousingTransfer),
-                    RetClass::ParamAttached => Some(RetOrigin::ParamRowAttached),
-                    RetClass::ParamDisplaced => Some(RetOrigin::ParamRowDisplaced),
-                    RetClass::Mixed => Some(RetOrigin::Mixed),
-                    RetClass::Forwarding(f) => match summaries.get(&f).copied().flatten() {
-                        Some(o) => Some(o),
-                        None => {
+                let resolved = match class {
+                    RetClass::FreshOwned => Some(RetSummary::FreshOwned {
+                        contaminated: false,
+                    }),
+                    RetClass::FreshContaminated => {
+                        Some(RetSummary::FreshOwned { contaminated: true })
+                    }
+                    RetClass::LocalHousing => Some(RetSummary::LocalHousingTransfer),
+                    RetClass::ParamAttached(idx) => Some(RetSummary::ParamRow {
+                        displaced: false,
+                        params: BTreeSet::from([*idx]),
+                    }),
+                    RetClass::ParamDisplaced(idx) => Some(RetSummary::ParamRow {
+                        displaced: true,
+                        params: BTreeSet::from([*idx]),
+                    }),
+                    RetClass::Mixed => Some(RetSummary::Mixed),
+                    RetClass::Forwarding(f, map) => match summaries.get(f) {
+                        Some(Some(RetSummary::FreshOwned { contaminated })) => {
+                            Some(RetSummary::FreshOwned {
+                                contaminated: *contaminated,
+                            })
+                        }
+                        Some(Some(RetSummary::LocalHousingTransfer)) => {
+                            Some(RetSummary::LocalHousingTransfer)
+                        }
+                        Some(Some(RetSummary::ParamRow { displaced, params })) => {
+                            let mut mapped = BTreeSet::new();
+                            let mut grounded = true;
+                            for p in params {
+                                match map.get(*p).copied().flatten() {
+                                    Some(q) => {
+                                        mapped.insert(q);
+                                    }
+                                    None => {
+                                        grounded = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if grounded && !mapped.is_empty() {
+                                Some(RetSummary::ParamRow {
+                                    displaced: *displaced,
+                                    params: mapped,
+                                })
+                            } else {
+                                Some(RetSummary::Mixed)
+                            }
+                        }
+                        Some(Some(RetSummary::Mixed)) => Some(RetSummary::Mixed),
+                        _ => {
                             saw_neutral = true;
                             None
                         }
                     },
-                    RetClass::HousingVia(f) => match summaries.get(&f).copied().flatten() {
-                        Some(RetOrigin::FreshOwned) => Some(RetOrigin::LocalHousingTransfer),
-                        Some(_) => Some(RetOrigin::Mixed),
-                        None => {
+                    // a row extracted from a call-result housing: the
+                    // callee's FreshOwned summary vouches for the row's
+                    // sole ownership ONLY while the callee's returned
+                    // housings are clean (no param-derived rows parked
+                    // into them — `mk`-style fresh ctors). A contaminated
+                    // callee (or any non-FreshOwned summary) lands Mixed.
+                    RetClass::HousingVia(f) => match summaries.get(f) {
+                        Some(Some(RetSummary::FreshOwned {
+                            contaminated: false,
+                        })) => Some(RetSummary::LocalHousingTransfer),
+                        Some(Some(_)) => Some(RetSummary::Mixed),
+                        _ => {
                             saw_neutral = true;
                             None
                         }
                     },
                 };
-                match (joined, resolved) {
-                    (None, Some(o)) => joined = Some(o),
-                    (Some(acc), Some(o)) => joined = Some(acc.join(o)),
-                    _ => {}
-                }
+                joined = match resolved {
+                    Some(o) => match joined {
+                        None => Some(o),
+                        Some(acc) => Some(join_summary(acc, o)),
+                    },
+                    None => joined,
+                };
             }
             match joined {
                 Some(o) => {
-                    if summaries.get(fn_ptr).copied().flatten() != Some(o) {
+                    if summaries.get(fn_ptr).and_then(|s| s.as_ref()) != Some(&o) {
                         summaries.insert(*fn_ptr, Some(o));
                         changed = true;
                     }
                 }
                 None => {
-                    if !saw_neutral && summaries.get(fn_ptr).copied().flatten().is_none() {
+                    if !saw_neutral && summaries.get(fn_ptr).and_then(|s| s.as_ref()).is_none() {
                         // a fn whose returns never classified (e.g. only
                         // non-table returns): Mixed is strictly safer for
                         // any table-returning fn — the non-table fns exit
                         // the death contract at the `Ty::Tbl` gate anyway
-                        summaries.insert(*fn_ptr, Some(RetOrigin::Mixed));
+                        summaries.insert(*fn_ptr, Some(RetSummary::Mixed));
                         changed = true;
                     }
                 }
@@ -157,7 +274,12 @@ pub fn classify(
 
     let ret_origin = summaries
         .iter()
-        .map(|(f, o)| (*f, o.unwrap_or(RetOrigin::Mixed)))
+        .map(|(f, o)| {
+            (
+                *f,
+                o.clone().map(public_summary).unwrap_or(RetOrigin::Mixed),
+            )
+        })
         .collect();
     let call_origins = w
         .call_vals
@@ -165,8 +287,9 @@ pub fn classify(
         .filter_map(|(call_id, callee)| {
             summaries
                 .get(callee)
-                .copied()
+                .cloned()
                 .flatten()
+                .map(public_summary)
                 .map(|o| (*call_id, o))
         })
         .collect();
@@ -189,6 +312,25 @@ struct Walker<'a> {
     fn_ctx: Vec<DisplacedSets>,
     /// the per-fn store-site records: (param, key) -> [(arm path, store seq)]
     displaced_arms: DisplacedArms,
+    /// call-minted housing id -> `(call_seq, arg_param_map)`: the
+    /// let-bound forwarding face reads BOTH at `return r` — the map for
+    /// the grounding, the seq to invalidate entries whose caller param
+    /// was displaced AFTER the call
+    housing_maps: BTreeMap<u32, (u32, ArgMap)>,
+    /// held housing id -> the housings holding it (the taint
+    /// propagation's reverse edges, recorded at ctor entries and
+    /// stores)
+    housing_holders: BTreeMap<u32, BTreeSet<u32>>,
+    /// ctor expr id -> the minted housing id (the direct-ctor return
+    /// face reads it at `return { ... }`)
+    ctor_hids: BTreeMap<NodeId, u32>,
+    /// housings whose slots received param-derived rows (the
+    /// contamination bit's per-housing record; the ids are globally
+    /// monotonic so sibling fns cannot collide)
+    param_tainted: BTreeSet<u32>,
+    /// the current fn's params in declaration order (the param-name ->
+    /// index mapping for the grounding metadata)
+    fn_params: Vec<Vec<String>>,
 }
 
 impl<'a> Walker<'a> {
@@ -218,6 +360,124 @@ impl<'a> Walker<'a> {
             }
         }
         None
+    }
+
+    /// the current fn's param index for `name` — refuses unless the
+    /// origin's owning depth matches THIS fn's `fn_params.len()`, so a
+    /// captured outer param alias can never be mistaken for an inner
+    /// fn's same-named parameter
+    fn param_index(&self, owner_depth: usize, name: &str) -> Option<usize> {
+        if owner_depth != self.fn_params.len() {
+            return None;
+        }
+        self.fn_params
+            .last()
+            .and_then(|params| params.iter().position(|p| p == name))
+    }
+
+    /// the contamination whitelist: a value parked into a housing slot
+    /// keeps that housing clean ONLY if it is guaranteed scalar, or a
+    /// PLAIN (non-call-result) local housing whose slots hold nothing
+    /// param-derived. Everything else contaminates: param rows, the
+    /// param table itself, call results (a forwarded param row is
+    /// exactly the caller's argument slot — the callee's summary is the
+    /// only place that knows, and the whitelist must not trust it),
+    /// housing rows, fn references, and merged-branch Unknowns (scalar
+    /// literals land Unknown too, so Unknown must contaminate).
+    fn is_clean_parked_origin(&self, o: &Origin) -> bool {
+        match o {
+            Origin::Scalar => true,
+            Origin::LocalHousing(vh, None) => !self.param_tainted.contains(vh),
+            _ => false,
+        }
+    }
+
+    /// peels index/field chains down to the root identifier so a nested
+    /// store target (`out[0][0] = ...`) taints the ROOT housing
+    fn root_identifier(obj: &Expr) -> Option<&String> {
+        match obj {
+            Expr::Identifier { name, .. } => Some(name),
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => Self::root_identifier(obj),
+            _ => None,
+        }
+    }
+
+    /// did ANY slot of `param` get a store record strictly after
+    /// `call_seq`? The per-statement `seq` increments at every statement
+    /// head (`walk_stmt`'s LocalDecl / Assignment / IndexAssign /
+    /// While / Do / If / Print / Expr / Return arms all open with
+    /// `self.seq += 1`), and `record_param_store` pushes
+    /// `(arm_path, self.seq)` at the store, so a store in a LATER
+    /// statement carries a strictly larger seq than the call — the
+    /// let-bound forwarding map's entry for that param is stale.
+    fn param_displaced_after(&self, param: &str, call_seq: u32) -> bool {
+        self.displaced_arms
+            .iter()
+            .any(|((p, _), records)| p == param && records.iter().any(|(_, seq)| *seq > call_seq))
+    }
+
+    /// taints a housing and transitively every housing that parked it
+    /// (the holder edges recorded at ctor entries and stores): a
+    /// housing parked BEFORE a later param-derived store into its
+    /// holder would otherwise stay clean while holding the contaminated
+    /// housing
+    fn taint_housing(&mut self, hid: u32) {
+        let mut work = vec![hid];
+        while let Some(h) = work.pop() {
+            if !self.param_tainted.insert(h) {
+                continue;
+            }
+            if let Some(holders) = self.housing_holders.get(&h) {
+                work.extend(holders.iter().copied());
+            }
+        }
+    }
+
+    /// the forwarding metadata for one call: per callee-param position,
+    /// `Some(caller param index)` iff the argument resolves DIRECTLY to
+    /// the caller's param table (the param itself or an alias of it) —
+    /// local housings, housing rows, param-row aliases and
+    /// merged-branch Unknowns never map
+    fn arg_param_map(&self, args: &[Expr]) -> ArgMap {
+        args.iter()
+            .map(|a| match a {
+                Expr::Identifier { name, .. } => match self.lookup(name) {
+                    Some(Origin::ParamTable(depth, p)) => self.param_index(depth, &p),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// marks the store TARGET housing param-contaminated when the stored
+    /// value is not provably clean (the whitelist): the PUBLIC summary
+    /// of returning such a housing stays FreshOwned (the walk's parking
+    /// machinery owns the whole-housing death), but `HousingVia` must
+    /// never vouch for a row extracted from it — the extracted row may
+    /// still alias the caller's own argument slot, and the
+    /// LocalHousingTransfer death contract would plain-free it while the
+    /// housing's own death frees it again (the measured compiled-lane
+    /// double free). The target peels through index/field chains to the
+    /// root identifier, and the stored housing records its holder edge
+    /// for the taint propagation.
+    fn taint_target_housing(&mut self, obj: &Expr, v_origin: &Origin) {
+        let thid = match Self::root_identifier(obj) {
+            Some(name) => match self.lookup(name) {
+                Some(Origin::LocalHousing(hid, _)) | Some(Origin::HousingRow(hid, _)) => Some(hid),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some(thid) = thid else {
+            return;
+        };
+        if let Some(vh) = Self::origin_housing_id(v_origin) {
+            self.housing_holders.entry(vh).or_default().insert(thid);
+        }
+        if !self.is_clean_parked_origin(v_origin) {
+            self.taint_housing(thid);
+        }
     }
 
     fn record_param_store(&mut self, param: &str, key: SlotKey) {
@@ -337,7 +597,8 @@ impl<'a> Walker<'a> {
                 self.visit_expr(key);
                 // the target's slot displacement record
                 if let Expr::Identifier { name, .. } = obj
-                    && let Some(Origin::ParamTable(p)) = self.lookup(name)
+                    && let Some(Origin::ParamTable(depth, p)) = self.lookup(name)
+                    && depth == self.fn_params.len()
                 {
                     self.record_param_store(&p, const_key(key));
                 }
@@ -348,6 +609,10 @@ impl<'a> Walker<'a> {
                 if let Some(hid) = Self::origin_housing_id(&v_origin) {
                     self.escaped.insert(hid);
                 }
+                // the param-contamination taint: a param-derived value
+                // parked into a housing poisons the HousingVia vouching
+                // for rows extracted from it
+                self.taint_target_housing(obj, &v_origin);
             }
             Stmt::While {
                 condition, body, ..
@@ -526,15 +791,18 @@ impl<'a> Walker<'a> {
         let saved_arms = std::mem::take(&mut self.displaced_arms);
         self.ret_stack.push(Vec::new());
         self.fn_ctx.push((displaced, may_displaced));
+        self.fn_params.push(params.clone());
+        let fn_depth = self.fn_params.len();
         self.scopes.push({
             let mut frame = BTreeMap::new();
             for p in params {
-                frame.insert(p.clone(), Origin::ParamTable(p.clone()));
+                frame.insert(p.clone(), Origin::ParamTable(fn_depth, p.clone()));
             }
             frame
         });
         self.walk_stmts(body);
         self.scopes.pop();
+        self.fn_params.pop();
         self.fn_ctx.pop();
         let returns = self.ret_stack.pop().unwrap_or_default();
         self.raw.insert(fn_id, returns);
@@ -545,16 +813,27 @@ impl<'a> Walker<'a> {
 
     fn classify_return(&mut self, value: &Expr) -> RetClass {
         match value {
-            Expr::TableCtor { .. } => RetClass::FreshOwned,
-            Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::TableCtor { .. } => {
+                // a fresh ctor returned DIRECTLY: the housing's own
+                // contamination picks the internal Fresh flavor (the
+                // PUBLIC summary stays FreshOwned either way)
+                match self.ctor_hids.get(&value.id()).copied() {
+                    Some(hid) if self.param_tainted.contains(&hid) => RetClass::FreshContaminated,
+                    _ => RetClass::FreshOwned,
+                }
+            }
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Identifier { name, .. } => match self.lookup(name) {
-                    Some(Origin::FnRef(f)) => RetClass::Forwarding(f),
+                    Some(Origin::FnRef(f)) => RetClass::Forwarding(f, self.arg_param_map(args)),
                     _ => RetClass::Mixed,
                 },
                 _ => RetClass::Mixed,
             },
             Expr::Identifier { name, .. } => match self.lookup(name) {
-                Some(Origin::ParamRow(p, key, seq)) => self.param_row_class(&p, key, seq),
+                Some(Origin::ParamRow(depth, p, key, seq)) => match self.param_index(depth, &p) {
+                    Some(idx) => self.param_row_class(&p, key, seq, idx),
+                    None => RetClass::Mixed,
+                },
                 Some(Origin::LocalHousing(hid, callee)) => {
                     // the housing ITSELF is returned — the value MOVES to
                     // the caller: the fn's exit spares it (the return's
@@ -563,18 +842,66 @@ impl<'a> Walker<'a> {
                     // → FreshOwned; a call-result housing → the callee's
                     // summary, forwarded) — UNLESS the housing already
                     // ESCAPED into a container/call (the taint): the
-                    // container and the caller would both own it
+                    // container and the caller would both own it. A
+                    // call-result housing this body param-contaminated
+                    // refuses outright; a plain ctor housing carries the
+                    // contamination into its (publicly unchanged)
+                    // FreshOwned summary for HousingVia to respect.
                     if self.escaped.contains(&hid) {
                         RetClass::Mixed
                     } else {
                         match callee {
-                            Some(f) => RetClass::Forwarding(f),
-                            None => RetClass::FreshOwned,
+                            Some(f) => {
+                                if self.param_tainted.contains(&hid) {
+                                    RetClass::Mixed
+                                } else {
+                                    match self.housing_maps.get(&hid).cloned() {
+                                        Some((call_seq, mut map)) => {
+                                            // the post-call displacement
+                                            // invalidation (Patch 1 rev):
+                                            // a caller param the map
+                                            // grounds a row in is stale
+                                            // if ANY of its slots got a
+                                            // store strictly after the
+                                            // call — erase the entry so
+                                            // the ParamRow forward lands
+                                            // Mixed (FreshOwned/
+                                            // LocalHousingTransfer
+                                            // forwards carry no grounding
+                                            // and are untouched)
+                                            for slot in map.iter_mut() {
+                                                if let Some(q) = *slot {
+                                                    let pname = self
+                                                        .fn_params
+                                                        .last()
+                                                        .and_then(|ps| ps.get(q))
+                                                        .cloned();
+                                                    if let Some(pname) = pname
+                                                        && self
+                                                            .param_displaced_after(&pname, call_seq)
+                                                    {
+                                                        *slot = None;
+                                                    }
+                                                }
+                                            }
+                                            RetClass::Forwarding(f, map)
+                                        }
+                                        None => RetClass::Mixed,
+                                    }
+                                }
+                            }
+                            None => {
+                                if self.param_tainted.contains(&hid) {
+                                    RetClass::FreshContaminated
+                                } else {
+                                    RetClass::FreshOwned
+                                }
+                            }
                         }
                     }
                 }
                 Some(Origin::HousingRow(hid, callee)) => {
-                    if self.escaped.contains(&hid) {
+                    if self.escaped.contains(&hid) || self.param_tainted.contains(&hid) {
                         RetClass::Mixed
                     } else {
                         match callee {
@@ -583,23 +910,29 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                Some(Origin::ParamTable(_)) => RetClass::ParamAttached,
+                Some(Origin::ParamTable(depth, p)) => match self.param_index(depth, &p) {
+                    Some(idx) => RetClass::ParamAttached(idx),
+                    None => RetClass::Mixed,
+                },
                 Some(Origin::FnRef(_)) => RetClass::Mixed,
-                Some(Origin::Unknown) | None => RetClass::Mixed,
+                Some(Origin::Scalar) | Some(Origin::Unknown) | None => RetClass::Mixed,
             },
             Expr::Index { obj, .. } => match obj.as_ref() {
                 Expr::Identifier { name, .. } => match self.lookup(name) {
-                    Some(Origin::ParamTable(_)) => {
+                    Some(Origin::ParamTable(depth, p)) => {
                         // the slot's CURRENT occupant — always attached
-                        RetClass::ParamAttached
+                        match self.param_index(depth, &p) {
+                            Some(idx) => RetClass::ParamAttached(idx),
+                            None => RetClass::Mixed,
+                        }
                     }
                     // R6: a row-ALIAS binding indexed again (`return
                     // r[0]` where `local r = t[0]`) reads a NESTED
                     // sub-row of the param's row — outside the top-slot
                     // death contract (conservative Mixed)
-                    Some(Origin::ParamRow(_, _, _)) => RetClass::Mixed,
+                    Some(Origin::ParamRow(..)) => RetClass::Mixed,
                     Some(Origin::LocalHousing(hid, callee)) => {
-                        if self.escaped.contains(&hid) {
+                        if self.escaped.contains(&hid) || self.param_tainted.contains(&hid) {
                             RetClass::Mixed
                         } else {
                             match callee {
@@ -609,7 +942,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                     Some(Origin::HousingRow(hid, callee)) => {
-                        if self.escaped.contains(&hid) {
+                        if self.escaped.contains(&hid) || self.param_tainted.contains(&hid) {
                             RetClass::Mixed
                         } else {
                             match callee {
@@ -629,7 +962,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn param_row_class(&mut self, param: &str, key: SlotKey, read_seq: u32) -> RetClass {
+    fn param_row_class(
+        &mut self,
+        param: &str,
+        key: SlotKey,
+        read_seq: u32,
+        idx: usize,
+    ) -> RetClass {
         // only stores STRICTLY AFTER the read detach the row the
         // binding holds (store-before-read leaves the current occupant
         // attached — the store displaced some earlier occupant)
@@ -639,7 +978,7 @@ impl<'a> Walker<'a> {
             .filter(|(_, store_seq)| *store_seq > read_seq)
             .collect();
         if paths.is_empty() {
-            return RetClass::ParamAttached;
+            return RetClass::ParamAttached(idx);
         }
         let ret_path = self.arm_path.clone();
         let mut all_dominate = true;
@@ -649,7 +988,7 @@ impl<'a> Walker<'a> {
             }
         }
         if all_dominate {
-            RetClass::ParamDisplaced
+            RetClass::ParamDisplaced(idx)
         } else {
             RetClass::Mixed
         }
@@ -679,6 +1018,13 @@ impl<'a> Walker<'a> {
                     self.housing_seq += 1;
                     let hid = self.housing_seq;
                     self.call_vals.insert(expr.id(), f);
+                    // the forwarding metadata rides the housing WITH the
+                    // call's walk-seq (the let-bound face invalidates a
+                    // mapped entry whose caller param was displaced
+                    // after the call — a later statement's store seq is
+                    // strictly greater)
+                    self.housing_maps
+                        .insert(hid, (self.seq, self.arg_param_map(args)));
                     for a in args {
                         // D3.3: the call-arg escape taint from the ARG's
                         // returned origin (`sink(m2()[0])` taints like
@@ -714,14 +1060,14 @@ impl<'a> Walker<'a> {
                 self.visit_expr(key);
                 match obj.as_ref() {
                     Expr::Identifier { name, .. } => match self.lookup(name) {
-                        Some(Origin::ParamTable(p)) => {
-                            Origin::ParamRow(p.clone(), const_key(key), self.seq)
+                        Some(Origin::ParamTable(depth, p)) => {
+                            Origin::ParamRow(depth, p.clone(), const_key(key), self.seq)
                         }
                         // R6: a row-ALIAS binding indexed again targets a
                         // NESTED slot of the param's row — outside the
                         // top-slot death contract (conservative Unknown →
                         // the return refuses)
-                        Some(Origin::ParamRow(_, _, _)) => Origin::Unknown,
+                        Some(Origin::ParamRow(..)) => Origin::Unknown,
                         Some(Origin::LocalHousing(hid, callee)) => Origin::HousingRow(hid, callee),
                         Some(Origin::HousingRow(hid, callee)) => Origin::HousingRow(hid, callee),
                         _ => Origin::Unknown,
@@ -733,14 +1079,24 @@ impl<'a> Walker<'a> {
                 self.visit_expr(obj);
                 Origin::Unknown
             }
-            Expr::BinaryOp { left, right, .. } => {
+            Expr::BinaryOp {
+                op, left, right, ..
+            } => {
                 self.visit_expr(left);
                 self.visit_expr(right);
-                Origin::Unknown
+                // Lua's `a and b` / `a or b` hand back an OPERAND —
+                // possibly a table — so the short-circuit ops stay
+                // Unknown; every other operator's result is a scalar
+                // (arith → number, comparisons → Boolean, concat →
+                // String)
+                match op {
+                    BinOp::And | BinOp::Or => Origin::Unknown,
+                    _ => Origin::Scalar,
+                }
             }
             Expr::UnaryOp { expr, .. } => {
                 self.visit_expr(expr);
-                Origin::Unknown
+                Origin::Scalar
             }
             Expr::Identifier { name, .. } => self.lookup(name).unwrap_or(Origin::Unknown),
             Expr::TableCtor { entries, .. } => {
@@ -750,16 +1106,98 @@ impl<'a> Walker<'a> {
                 // from it move into the new housing)
                 self.housing_seq += 1;
                 let hid = self.housing_seq;
+                self.ctor_hids.insert(expr.id(), hid);
                 for (_, v) in entries {
                     let v_origin = self.visit_expr(v);
                     if let Some(vhid) = Self::origin_housing_id(&v_origin) {
                         self.escaped.insert(vhid);
+                        // the holder edge: a later contamination of the
+                        // parked housing propagates into THIS one
+                        self.housing_holders.entry(vhid).or_default().insert(hid);
+                    }
+                    // the param-contamination whitelist: an entry parks
+                    // param-derived rows into THIS housing unless it is
+                    // provably clean (Scalar, or a plain housing holding
+                    // nothing param-derived)
+                    if !self.is_clean_parked_origin(&v_origin) {
+                        self.taint_housing(hid);
                     }
                 }
                 Origin::LocalHousing(hid, None)
             }
+            Expr::Integer { .. }
+            | Expr::Float { .. }
+            | Expr::Boolean { .. }
+            | Expr::String { .. }
+            | Expr::Nil { .. }
+            | Expr::SysAllocCount { .. }
+            | Expr::SysExecCount { .. } => Origin::Scalar,
             _ => Origin::Unknown,
         }
+    }
+}
+
+/// the monotone join over a fn's return paths (the internal currency of
+/// the fixpoint; the public `RetOrigin::join` semantics on conversion):
+/// FreshOwned joins LocalHousingTransfer to LocalHousingTransfer (the
+/// same plain-free death contract, the stricter container guard),
+/// param-row summaries join only across the SAME displaced flag (the
+/// union of the grounding params), the contamination bit only grows,
+/// and any join across the plain-free/detached/no-death boundary is
+/// Mixed.
+fn join_summary(a: RetSummary, b: RetSummary) -> RetSummary {
+    if a == b {
+        return a;
+    }
+    match (a, b) {
+        (
+            RetSummary::FreshOwned { contaminated: c1 },
+            RetSummary::FreshOwned { contaminated: c2 },
+        ) => RetSummary::FreshOwned {
+            contaminated: c1 || c2,
+        },
+        (RetSummary::FreshOwned { .. }, RetSummary::LocalHousingTransfer)
+        | (RetSummary::LocalHousingTransfer, RetSummary::FreshOwned { .. }) => {
+            RetSummary::LocalHousingTransfer
+        }
+        (
+            RetSummary::ParamRow {
+                displaced: d1,
+                params: p1,
+            },
+            RetSummary::ParamRow {
+                displaced: d2,
+                params: p2,
+            },
+        ) if d1 == d2 => {
+            let mut params = p1;
+            params.extend(p2);
+            RetSummary::ParamRow {
+                displaced: d1,
+                params,
+            }
+        }
+        _ => RetSummary::Mixed,
+    }
+}
+
+/// the public death-contract form: the contamination bit rides only the
+/// internal `HousingVia` resolution — the PUBLIC summary of a
+/// contaminated fresh housing stays `FreshOwned` (the whole-housing
+/// death is the walk's parking machinery's to plan), and the param
+/// grounding collapses to the attached/displaced pair the lowerer's
+/// `ret_death_contract` consumes.
+fn public_summary(summary: RetSummary) -> RetOrigin {
+    match summary {
+        RetSummary::FreshOwned { .. } => RetOrigin::FreshOwned,
+        RetSummary::LocalHousingTransfer => RetOrigin::LocalHousingTransfer,
+        RetSummary::ParamRow {
+            displaced: false, ..
+        } => RetOrigin::ParamRowAttached,
+        RetSummary::ParamRow {
+            displaced: true, ..
+        } => RetOrigin::ParamRowDisplaced,
+        RetSummary::Mixed => RetOrigin::Mixed,
     }
 }
 

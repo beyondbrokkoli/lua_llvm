@@ -1,5 +1,5 @@
 use super::super::constraints::UnknownStore;
-use super::type_helpers::type_name;
+use super::type_helpers::{key_spelling, type_name};
 use super::{Checker, ReturnCtx, omni};
 use crate::ast::{Expr, NodeId, Stmt};
 use crate::diag::Diagnostic;
@@ -707,7 +707,7 @@ impl Checker {
             }
             Expr::Index { obj, .. } | Expr::Field { obj, .. } => {
                 let kspel = match expr {
-                    Expr::Index { key, .. } => Self::store_key_spelling(key),
+                    Expr::Index { key, .. } => key_spelling(key),
                     Expr::Field { name: fname, .. } => format!("s:{fname}"),
                     _ => unreachable!("the or-pattern bounds one of these two"),
                 };
@@ -725,14 +725,6 @@ impl Checker {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn store_key_spelling(key: &Expr) -> String {
-        match key {
-            Expr::Integer { value, .. } => format!("{value}"),
-            Expr::String { value, .. } => format!("s:{value}"),
-            _ => "?".to_string(),
         }
     }
 
@@ -868,7 +860,7 @@ impl Checker {
         {
             return None;
         }
-        let kspel = Self::store_key_spelling(key);
+        let kspel = key_spelling(key);
         let dedup: std::collections::BTreeSet<(usize, String)> = self
             .frame_row_borrows
             .iter()

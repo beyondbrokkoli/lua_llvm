@@ -1,5 +1,5 @@
 use super::super::constraints::UnknownStore;
-use super::type_helpers::body_has_valued_return;
+use super::type_helpers::{body_has_valued_return, key_spelling};
 use super::{Checker, FnSummary, ParamFate, ReturnCtx, W1LiftCandidate};
 use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
 use crate::diag::Diagnostic;
@@ -1318,7 +1318,7 @@ impl FrameBorrowProbe {
                 obj: inner, key, ..
             } => {
                 let (root, mut path) = Self::base_and_path(inner)?;
-                path.push(Self::key_spelling(key));
+                path.push(key_spelling(key));
                 Some((root, path))
             }
             Expr::Field {
@@ -1389,14 +1389,6 @@ impl FrameBorrowProbe {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
-    }
-
-    fn key_spelling(key: &Expr) -> String {
-        match key {
-            Expr::Integer { value, .. } => format!("{value}"),
-            Expr::String { value, .. } => format!("s:{value}"),
-            _ => "?".to_string(),
-        }
     }
 
     fn note_borrow(
@@ -1483,7 +1475,7 @@ impl FrameBorrowProbe {
             },
             Expr::Index { obj, key, .. } => {
                 let (kind, roots) =
-                    self.note_borrow(obj, &Self::key_spelling(key), borrower, borrower_ty);
+                    self.note_borrow(obj, &key_spelling(key), borrower, borrower_ty);
                 (kind, roots, None, None)
             }
             Expr::Field { obj, name, .. } => {
@@ -1524,9 +1516,14 @@ impl FrameBorrowProbe {
     /// the D5 container guard's recursive predicate (the probe's copy of
     /// the Checker's `expr_may_be_detached`): a possibly-detached
     /// returned row? The Call values resolve the callee's ret-origin
-    /// (the call_origins map is pre-filtered to the compiled∪divergent
-    /// call sites — the unified gating predicate); the identifiers
-    /// resolve at their ACTUAL binding depth; ctor entries recurse.
+    /// (the call_origins map is pre-filtered to the COMPILED call sites
+    /// only — `analyzer/mod.rs` retains on `a.compiled_calls` before
+    /// the checker — and thus does not name divergent dispatches; the
+    /// Checker's `check_block` runs FIRST with the unified
+    /// compiled∪divergent predicate, so any divergent detachment is
+    /// already refused before this narrower copy can under-guard it);
+    /// the identifiers resolve at their ACTUAL binding depth; ctor
+    /// entries recurse.
     fn expr_may_be_detached(&self, expr: &Expr) -> bool {
         match expr {
             // D1.1: the Call arm reads the PRE-FILTERED call_origins map
@@ -1748,7 +1745,7 @@ impl FrameBorrowProbe {
                 for (k, v) in entries {
                     let kspel = match k {
                         CtorKey::Const { slot, .. } => format!("{slot}"),
-                        CtorKey::Expr(ke) => Self::key_spelling(ke),
+                        CtorKey::Expr(ke) => key_spelling(ke),
                         CtorKey::Str(name) => format!("s:{name}"),
                     };
                     let mut child_dests: BTreeSet<RootPath> = BTreeSet::new();
@@ -2036,7 +2033,7 @@ impl Visitor for FrameBorrowProbe {
             ));
             return Ok(());
         }
-        let kspel = Self::key_spelling(key);
+        let kspel = key_spelling(key);
         if let Some((base, mut rel_path)) = Self::base_and_path(obj) {
             rel_path.push(kspel.to_string());
             match self.kind_of(&base) {

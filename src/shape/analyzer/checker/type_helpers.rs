@@ -1,4 +1,4 @@
-use crate::ast::{BinOp, Stmt};
+use crate::ast::{BinOp, Expr, Stmt};
 use crate::shape::ty::Ty;
 
 pub(super) fn types_compatible(l: &Ty, r: &Ty) -> bool {
@@ -8,6 +8,26 @@ pub(super) fn types_compatible(l: &Ty, r: &Ty) -> bool {
         (Ty::Unknown(_), _) | (_, Ty::Unknown(_)) => true,
         (Ty::Tbl(e1), Ty::Tbl(e2)) => types_compatible(e1, e2),
         _ => false,
+    }
+}
+
+/// THE key spelling (Patch 1 hardening: the single shared copy — the
+/// checker's `frame_row_borrows` keys and the FrameBorrowProbe's
+/// RootPath components previously spelled keys through TWO duplicated
+/// functions, and any divergence between them would silently sever the
+/// stringly-typed borrower protocol). An Integer key spells as its
+/// decimal digits, a String key as `s:<text>` (the prefix keeps a
+/// literal `t["?"]` key distinct from the wildcard), and every other
+/// expression — a dynamic or computed key — spells as the literal `"?"`
+/// wildcard: a dynamic-key store can displace ANY slot and a
+/// dynamic-key read may hold ANY slot's occupant, so the wildcard
+/// over-approximates in both directions and the runtime's row-identity
+/// keeps scan makes every spurious hit null-inert.
+pub(super) fn key_spelling(key: &Expr) -> String {
+    match key {
+        Expr::Integer { value, .. } => format!("{value}"),
+        Expr::String { value, .. } => format!("s:{value}"),
+        _ => "?".to_string(),
     }
 }
 

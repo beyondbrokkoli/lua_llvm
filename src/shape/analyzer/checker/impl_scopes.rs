@@ -49,10 +49,30 @@ impl Checker {
             }
         }
         self.frames.pop();
-        // the borrowers' depths live in the walk's scope space, which
-        // is one deeper than the frame stack (the boundary root scope
-        // has no checker frame): the scope that just closed sits at
-        // frames.len() + 1 in that space
+        // DEPTH-SPACE INVARIANT (Patch 1 documentation): the codebase
+        // runs THREE depth coordinate systems joined by fixed offsets —
+        // (1) the walk's scope space (every BindingKey depth; INCLUDES
+        // the boundary root scope), (2) the checker's `frames` stack
+        // (EXCLUDES it — the boundary root scope has no checker frame),
+        // so walk_depth == frame_index + 1, and (3) the lowerer's scope
+        // space (adds the isolation base scope plus the fn frame's own
+        // root; translated by `base = fn_frames.last().base` in
+        // `compiled_keep_verdicts`, with the root-extent identity noted
+        // on `compiled_call_keep_verdicts`), plus the FrameBorrowProbe's
+        // body-relative space shifted by `fn_body_depths` (`body_offset`).
+        // THIS +1: the borrowers' depths live in the walk's scope space,
+        // which is one deeper than the frame stack — the scope that just
+        // closed sits at frames.len() + 1 in that space, so the retain
+        // below prunes exactly that scope and everything deeper. Two
+        // shadow predicates deliberately DISAGREE on same-scope
+        // semantics and must never be "unified": `borrowers_ok`
+        // (impl_stmt.rs) compares the borrower's registered depth
+        // against the CURRENT binding's depth (a same-depth re-decl is
+        // handled by the retire-or-mark paths instead), while
+        // `w1_lift_candidate` (compiled_calls.rs) checks
+        // `frames.iter().skip(*depth)` — strictly DEEPER shadows only —
+        // and the probe's store wall uses
+        // `scopes.iter().skip(d + 1)` for the same deeper-only face.
         let closed = self.frames.len() + 1;
         self.frame_row_borrows.retain(|_, borrowers| {
             borrowers.retain(|(d, _)| *d < closed);

@@ -182,11 +182,13 @@ const D5_CHECKER: &str = "re-enters a container";
 /// `track_frame_borrow` / `visit_local_decl` / `visit_return`)
 const D5_WALKER: &str = "re-inserts a possibly-detached returned row into a container";
 const W7: &str = "while a local of this frame still borrows";
-/// the conservative-Mixed face: the joined/unknown call result types
-/// `?` and the caller's index read refuses
-const MIXED: &str = "cannot index ?";
+/// the W4 park wall (the walker-side face): a compiled fn parks a
+/// caller-owned row into a record field / ctor slot
+const W4_PARK: &str = "parks 'x' into a record field";
 /// the divergent-dispatch return-path wall: the targets' summaries
-/// disagree across the fresh/housing vs parameter boundary
+/// disagree across the fresh/housing vs parameter boundary. Since
+/// Patch 1 the same wording is the lowerer death contract's Mixed
+/// summary refusal, so the grounding refusals below pin it too.
 const DIVERGENT: &str = "return paths disagree on row ownership";
 
 // --- the four W7 return-channel lifts (the retired allowlist faces) ---
@@ -522,15 +524,21 @@ const MIXED_RET: &str = "\
 local function f(t, c)
   if c then return {9} else return t[0] end
 end
-local a = { {1} }
-print(f(a, 1)[0])
+local a = { {1}, {2} }
+print(f(a, true)[0])
+print(f(a, false)[0])
 ";
 
 #[test]
 fn w2b2a_mixed_fresh_param_return_refuses() {
-    // the fresh/param join types the call result `?` — the caller's
-    // index read refuses on the standing type wall (both lanes)
-    assert_refuses("w2b2a_mixed_ret", MIXED_RET, MIXED);
+    // the fresh/param join lands Mixed — the lowerer's death contract
+    // refuses the call site on the ownership wall. (Patch 1 hardening:
+    // the previously pinned program passed an Integer `1` into the
+    // Boolean `if c` — ill-typed — and its `cannot index ?` needle was
+    // the standing TYPE wall masking this one. The `--compile=auto`
+    // lane check-only passes; its -o build hits the PRE-EXISTING
+    // inline death-replay dominance ICE — banked, not a Patch-1 item.)
+    assert_refuses("w2b2a_mixed_ret", MIXED_RET, DIVERGENT);
 }
 
 const COND_PARAM_SWAP: &str = "\
@@ -596,10 +604,10 @@ fn w2b2a_arm_scoped_shadow_in_local_housing_transfer_refuses() {
 const BUGR6_NESTED_PARAM_ROW: &str = "\
 local function f(t)
   local r = t[0]
-  t[0] = {9}
+  t[0] = { {9} }
   return r[0]
 end
-local a = { { {1} } }
+local a = { { {1} }, { {2} } }
 print(f(a)[0])
 ";
 
@@ -607,11 +615,14 @@ print(f(a)[0])
 fn w2b2a_nested_param_sub_row_refuses() {
     // a row-ALIAS binding indexed again reads a NESTED sub-row of the
     // param's row — outside the top-slot death contract (conservative
-    // Mixed), so the caller's read refuses
+    // Mixed), so the caller's read refuses on the ownership wall.
+    // (Patch 1 hardening: the previously pinned program stored `{9}` —
+    // an IntTable — into a TableTable slot — ill-typed — and its
+    // `cannot index ?` needle was the type wall masking this one.)
     assert_refuses(
         "w2b2a_bugr6_nested_param_row",
         BUGR6_NESTED_PARAM_ROW,
-        MIXED,
+        DIVERGENT,
     );
 }
 
@@ -704,4 +715,364 @@ fn w2b2a_d5_expression_position_ctor_arg_refuses() {
     // `check_expr` TableCtor arm refuses it. This exact program was
     // ACCEPTED by wip4 and leaked 2 allocations at runtime.
     assert_refuses("w2b2a_d5_ctor_arg", D5_CTOR_ARG, D5_CHECKER);
+}
+
+// --- the Patch 1 hardening pins: the ret-summary grounding (a
+// forwarded param-row summary must be grounded in the forwarder's OWN
+// parameters) and the HousingVia contamination bit ---
+
+const PROBE_B_DIRECT: &str = "\
+local function g(t) return t[0] end
+local function outer()
+  local a = {{1},{2}}
+  return g(a)
+end
+print(outer()[0])
+";
+
+#[test]
+fn w2b2a_probe_b_housing_arg_forwarding_refuses() {
+    // Probe B (the sealed rc-134 face): `Forwarding(g)` used to
+    // forward g's ParamRowAttached onto a LOCAL housing argument — the
+    // caller minted no ownership death and the row died with outer's
+    // housing (measured at the seal: presence-test fatal, rc 134, both
+    // lanes). The arg-param map grounds the summary: the local housing
+    // never maps, the join lands Mixed, the death contract refuses.
+    assert_refuses("w2b2a_probe_b_direct", PROBE_B_DIRECT, DIVERGENT);
+}
+
+const PROBE_B_LET: &str = "\
+local function g(t) return t[0] end
+local function outer()
+  local a = {{1},{2}}
+  local r = g(a)
+  return r
+end
+print(outer()[0])
+";
+
+#[test]
+fn w2b2a_probe_b_let_bound_forwarding_refuses() {
+    // the let-bound twin (the sealed 1-allocation leak face, both
+    // lanes): the call-result housing carries the SAME arg-param map,
+    // so the identifier return refuses exactly like the direct one.
+    assert_refuses("w2b2a_probe_b_let", PROBE_B_LET, DIVERGENT);
+}
+
+const PROBE_B_DISCARD: &str = "\
+local function f(t, c)
+  if c then return {9} else return t[0] end
+end
+local a = {{1},{2}}
+f(a, true)
+print(a[0][0])
+";
+
+#[test]
+fn w2b2a_probe_b_discard_mixed_refuses() {
+    // the statement-discard face: a Mixed-summary compiled call
+    // refuses even when the result is discarded — the death contract
+    // runs at the call site, not at the binding.
+    assert_refuses("w2b2a_probe_b_discard", PROBE_B_DISCARD, DIVERGENT);
+}
+
+const MERGED_UNKNOWN_ARG: &str = "\
+local function g(t) return t[0] end
+local function outer(c)
+  local a = {{1}}
+  if c then a = {{2}} end
+  return g(a)
+end
+print(outer(true)[0])
+";
+
+#[test]
+fn w2b2a_merged_unknown_table_arg_refuses() {
+    // the merged-branch face: the arm assignments disagree, the
+    // binding poisons to Unknown, the arg-param map never maps it, and
+    // the forwarded summary lands Mixed.
+    assert_refuses("w2b2a_merged_unknown_arg", MERGED_UNKNOWN_ARG, DIVERGENT);
+}
+
+const DISPLACED_PARAM_ROW_ARG: &str = "\
+local function g(t) return t end
+local function outer(t)
+  local r = t[0]
+  t[0] = { {9} }
+  return g(r)
+end
+local a = { { {1} } }
+print(outer(a)[0][0])
+";
+
+#[test]
+fn w2b2a_displaced_param_row_arg_refuses() {
+    // the displaced-ParamRow face: `r` is a param-row ALIAS, never the
+    // param table, so the arg-param map cannot map it. The displacement
+    // wall (W7) fires first — r still borrows the row the store
+    // displaces — and the ret-origin Mixed beneath it is masked.
+    assert_refuses("w2b2a_displaced_row_arg", DISPLACED_PARAM_ROW_ARG, W7);
+}
+
+const ROW_ALIAS_ARG_NO_STORE: &str = "\
+local function g(t) return t end
+local function outer(t)
+  local r = t[0]
+  return g(r)
+end
+local a = { { {1} } }
+print(outer(a)[0][0])
+";
+
+#[test]
+fn w2b2a_row_alias_arg_refuses_on_ret_paths() {
+    // the no-store spelling of the row-alias face: no displacement
+    // wall fires, so the ret-origin Mixed (the unmapped ParamRow
+    // argument) surfaces at the lowerer's death contract.
+    assert_refuses("w2b2a_row_alias_arg", ROW_ALIAS_ARG_NO_STORE, DIVERGENT);
+}
+
+const HOUSING_VIA_PARAM_CONTENT: &str = "\
+local function g(p)
+  local out = { p[0] }
+  return out
+end
+local function outer(a)
+  local t = g(a)
+  return t[0]
+end
+local a = { {1} }
+print(outer(a)[0])
+";
+
+#[test]
+fn w2b2a_housing_via_param_content_refuses() {
+    // the HousingVia contamination face (the sealed DOUBLE-FREE face,
+    // rc 134, compiled lane): g's returned housing parked a param row
+    // into its slot and `return t[0]` extracted it — the old HousingVia
+    // resolution vouched LocalHousingTransfer for a row that still
+    // aliased the caller's argument slot, and the housing's own death
+    // freed it a second time. The contamination bit (ctor-entry /
+    // index-store param rows) downgrades the vouch to Mixed;
+    // whole-housing flows keep their FreshOwned contract (measured
+    // clean at the seal, unchanged).
+    assert_refuses(
+        "w2b2a_housing_via_param_content",
+        HOUSING_VIA_PARAM_CONTENT,
+        DIVERGENT,
+    );
+}
+
+const CHAINED_PARAM_FORWARDING: &str = "\
+local function id(t) return t end
+local function mid(t) return id(t) end
+local function outer(t) return mid(t) end
+local a = { {1} }
+local r = outer(a)
+print(r[0][0])
+";
+
+#[test]
+fn w2b2a_chained_param_forwarding_sound() {
+    // the two-hop forwarding chain: every hop feeds the callee's param
+    // table directly, so the grounding remaps hop by hop and the
+    // ParamRowAttached summary survives to the root caller (the row is
+    // the caller's own argument's slot content — no death is minted).
+    // DEVIATION (Patch 1): the chartered `g` returning `t[0]` at the
+    // chain's end trips a PRE-EXISTING walk panic (infer.rs:1475,
+    // index 2^63 — the fiction-read ghost mint over a param-fed
+    // ret-read call, both lanes, measured) — banked; the passthrough
+    // chain exercises the same remap panic-free.
+    assert_clean_both_lanes("w2b2a_chain_fwd", CHAINED_PARAM_FORWARDING, "1\n");
+}
+
+const SCALAR_ARG_COMPANION: &str = "\
+local function g(t, c) return t end
+local function outer(t) return g(t, 7) end
+local a = { {1} }
+local r = outer(a)
+print(r[0][0])
+";
+
+#[test]
+fn w2b2a_scalar_arg_companion_sound() {
+    // the scalar-arg companion: position 1's literal never maps (and
+    // never needs to — the summary grounds only param 0), so the lift
+    // survives with an unmapped position. DEVIATION (Patch 1): the
+    // chartered `g` returning `t[0]` trips the same pre-existing
+    // param-fed ret-read walk panic (infer.rs:1475) — banked; the
+    // passthrough spelling proves the unmapped-position property
+    // panic-free.
+    assert_clean_both_lanes("w2b2a_scalar_companion", SCALAR_ARG_COMPANION, "1\n");
+}
+
+const FRESH_CALLEE_LOCAL_ARG: &str = "\
+local function fresh_of(t) return { {1} } end
+local function outer()
+  local a = {{1}}
+  return fresh_of(a)
+end
+print(outer()[0][0])
+";
+
+#[test]
+fn w2b2a_fresh_callee_local_housing_arg_sound() {
+    // FreshOwned forwards are argument-independent: the fresh housing
+    // references no caller slot, so the local-housing argument is
+    // harmless and the caller's plain-free death stays correct.
+    assert_clean_both_lanes("w2b2a_fresh_local_arg", FRESH_CALLEE_LOCAL_ARG, "1\n");
+}
+
+// --- the Patch 1 REVISION pins (the NO-GO hole fixes): the
+// contamination WHITELIST (everything not provably clean parks
+// param-derived rows), the nested-store peel, and the post-call
+// displacement invalidation on let-bound forwarding ---
+
+const HOLE1A_CALL_RESULT_PARKED: &str = "\
+local function g(t)
+  local x = t[0]
+  return x
+end
+local function wrap(p)
+  return { g(p) }
+end
+local function outer(a)
+  local t = wrap(a)
+  return t[0]
+end
+local a = { {1} }
+print(outer(a)[0])
+";
+
+#[test]
+fn w2b2a_hole1a_call_result_parked_refuses() {
+    // the call-result face of the whitelist (measured at the Patch-1
+    // review: rc 134 DOUBLE FREE): `g(p)` returns the caller's
+    // argument slot's row as a call-result housing — the OLD blacklist
+    // saw neither ParamRow nor a tainted housing and let `wrap` stay
+    // clean, so HousingVia vouched LocalHousingTransfer for a row that
+    // still aliased `a`'s slot. The whitelist treats EVERY call result
+    // as contaminating (the callee's summary is the only place that
+    // knows the row's identity).
+    assert_refuses(
+        "w2b2a_hole1a_call_result_parked",
+        HOLE1A_CALL_RESULT_PARKED,
+        DIVERGENT,
+    );
+}
+
+const HOLE1B_MERGED_UNKNOWN_PARKED: &str = "\
+local function wrap(p, c)
+  local x
+  if c then
+    x = p[0]
+  else
+    x = {9}
+  end
+  return { x }
+end
+local function outer(a)
+  local t = wrap(a, true)
+  return t[0]
+end
+local a = { {1} }
+print(outer(a)[0])
+";
+
+#[test]
+fn w2b2a_hole1b_merged_unknown_parked_refuses() {
+    // the merged-Unknown face: the branch assignments disagree, `x`
+    // lands Unknown (scalar literals land Unknown too — the whitelist
+    // must contaminate on Unknown), and `{ x }` parks a MAYBE-param row
+    // into wrap's housing. The W4 park wall fires first here; the
+    // contamination whitelist sits beneath it as the ret-origin layer.
+    assert_refuses(
+        "w2b2a_hole1b_merged_unknown_parked",
+        HOLE1B_MERGED_UNKNOWN_PARKED,
+        W4_PARK,
+    );
+}
+
+const HOLE1C_NESTED_STORE_PARKED: &str = "\
+local function wrap(p)
+  local out = { { {1} } }
+  out[0][0] = p[0]
+  return out
+end
+local function outer(a)
+  local t = wrap(a)
+  local r = t[0]
+  return r[0]
+end
+local a = { {1} }
+print(outer(a)[0])
+";
+
+#[test]
+fn w2b2a_hole1c_nested_store_parked_refuses() {
+    // the nested-store face: `out[0][0] = p[0]` parks a param row into
+    // a NESTED slot of out's housing — the peel walks the index chain
+    // to the root identifier and taints out, so the later
+    // `local r = t[0]; return r[0]` extraction (HousingVia) lands Mixed
+    // instead of the unvouchable LocalHousingTransfer.
+    assert_refuses(
+        "w2b2a_hole1c_nested_store_parked",
+        HOLE1C_NESTED_STORE_PARKED,
+        DIVERGENT,
+    );
+}
+
+const HOLE2_LET_FWD_POST_DISPLACEMENT: &str = "\
+local function g(t)
+  local x = t[0]
+  return x
+end
+local function outer(p)
+  local r = g(p)
+  p[0] = {9}
+  return r
+end
+local a = { {1}, {2} }
+print(outer(a)[0])
+";
+
+#[test]
+fn w2b2a_hole2_let_fwd_post_displacement_refuses() {
+    // the let-bound Forwarding + post-call displacement face (measured
+    // at the Patch-1 review: rc 134 released-row fatal): the map
+    // grounded g's row in outer's param 0, but `p[0] = {9}` displaced
+    // that slot AFTER the call — the housing_maps entry now carries the
+    // call's walk-seq, and a strictly-later store record erases the
+    // mapped slot, so the ParamRow forward lands Mixed.
+    assert_refuses(
+        "w2b2a_hole2_let_fwd_displacement",
+        HOLE2_LET_FWD_POST_DISPLACEMENT,
+        DIVERGENT,
+    );
+}
+
+const FRESH_FWD_POST_DISPLACEMENT: &str = "\
+local function fresh_of(p)
+  return { {1} }
+end
+local function outer(p)
+  local r = fresh_of(p)
+  p[0] = {9}
+  return r
+end
+local a = { {1} }
+print(outer(a)[0][0])
+";
+
+#[test]
+fn w2b2a_fresh_fwd_post_displacement_sound() {
+    // the no-regression twin: FreshOwned forwards carry NO param
+    // grounding, so the post-call displacement invalidation must not
+    // touch them — the fresh housing outlives the store and the
+    // caller's plain-free death stays correct (both lanes).
+    assert_clean_both_lanes(
+        "w2b2a_fresh_fwd_displacement",
+        FRESH_FWD_POST_DISPLACEMENT,
+        "1\n",
+    );
 }
