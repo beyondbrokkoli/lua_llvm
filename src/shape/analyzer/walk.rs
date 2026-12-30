@@ -728,7 +728,7 @@ impl Analyzer {
                     let call_strict = call_self
                         && self
                             .expr_call_fn(expr)
-                            .is_some_and(|fp| !self.fn_ret_fresh.contains(&fp));
+                            .is_some_and(|fp| !self.fn_ret_nonparam_table.contains(&fp));
                     if call_self {
                         self.own
                             .self_rebinds
@@ -1386,9 +1386,9 @@ impl Analyzer {
                     self.note_nil_escape(aliases.iter().copied());
                     let frame = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()));
                     if let Some((fn_ptr, params)) = frame {
-                        let reaches = self.return_reaches_param(v, &params);
+                        let reaches = self.return_ident_reaches_param(v, &params);
                         if matches!(ty, Tbl(_) | Pending) && reaches.is_empty() {
-                            self.fn_ret_fresh.insert(fn_ptr);
+                            self.fn_ret_nonparam_table.insert(fn_ptr);
                         }
                         if !reaches.is_empty() {
                             self.fn_ret_params

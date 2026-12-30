@@ -25,8 +25,12 @@
 //!
 //! Post-fix invariants pinned here:
 //! * every crashing face runs clean (or refuses cleanly where the walk
-//!   cannot prove the shape: loops, returned borrowers, captured
-//!   shadows — the k2 wall precedent);
+//!   cannot prove the shape: loops, captured shadows — the k2 wall
+//!   precedent); the returned-borrower face itself lifted at Stage
+//!   2b-2a (the ret-summary death transfer rematches the keep onto the
+//!   caller's receiving binding), so `k8b` below is now a Class-2
+//!   sound-run pin in both lanes, with the genuinely non-liftable
+//!   conditional param swap kept as its paired negative;
 //! * the over-refusal traps hold: `src[1] = fresh` (a local move into a
 //!   slot), `{ row }` (a local park), `src = nil` / conditional rebind
 //!   of a local housing, and the uncaptured same-scope shadow all stay
@@ -779,14 +783,18 @@ print(f())
 }
 
 #[test]
-fn p0b_k8b_returned_borrower_refuses() {
-    // the returned gate: the borrower escapes through the return, and
-    // the per-inline-instance keep cannot express the escape. Pre-fix
-    // the row was freed keepless and the returned row was a corpse (rc
-    // 134 presence-test at the root read).
-    assert_refuses(
-        "p0b_k8b_returned",
-        "\
+fn p0b_k8b_returned_borrower_runs_sound() {
+    // the returned gate LIFTED at Stage 2b-2a: the borrower escapes
+    // through the return and the ret-summary death transfer rematches
+    // the displaced row's keep onto the caller's receiving binding
+    // (`local row = f()`), whose scope exit fires the single free — the
+    // returned row is alive at the read. Pre-fix the row was freed
+    // keepless and the returned row was a corpse (rc 134 presence-test
+    // at the root read); through wip4 the shape refused on the standing
+    // W7 wall. Class-2 sound-run pin: both lanes, zero leaks. The
+    // genuinely non-liftable conditional param swap stays refused by
+    // the per-inline-instance wall in the paired negative below.
+    let program = "\
 local f = function()
   local src = { {1}, {2} }
   local r = src[1]
@@ -795,6 +803,35 @@ local f = function()
 end
 local row = f()
 print(row[0])
+";
+    let run = build_and_run_compiled("p0b_k8b_returned", program)
+        .expect("the returned borrower lifts at Stage 2b-2a (compiled)");
+    assert_clean(&run, "2\n");
+    let run = build_and_run_auto("p0b_k8b_returned_auto", program)
+        .expect("the returned borrower runs sound in the default lane");
+    assert_clean(&run, "2\n");
+}
+
+#[test]
+fn p0b_k8b_conditional_param_swap_refuses() {
+    // the paired negative: the CONDITIONAL param-row displacement (the
+    // swap idiom on a param housing under `if c`) is the genuinely
+    // non-liftable returned-borrower shape — the keep verdict is
+    // per-inline-instance and a param row's conditional displacement
+    // cannot express the arm-scoped scope-exit ownership. The
+    // local-housing twin (pd_cond_return_remap) lifts; the param face
+    // keeps the W7 wall. (The default lane refuses the same spelling
+    // earlier, at the type layer — the joined call result types `?`.)
+    assert_refuses(
+        "p0b_k8b_cond_param_swap",
+        "\
+local function f(t, c)
+  local old = t[0]
+  if c then t[0] = {9} end
+  return old
+end
+local a = { {1} }
+print(f(a, 1)[0])
 ",
         W7,
     );

@@ -38,6 +38,7 @@ mod own_inputs;
 pub mod own_solve;
 mod pins;
 mod rebind;
+pub mod ret_origin;
 mod rows;
 mod walk;
 
@@ -709,7 +710,8 @@ struct Analyzer {
     fn_ret_read_impure: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
-    fn_ret_fresh: BTreeSet<NodeId>,
+    fn_ret_nonparam_table: BTreeSet<NodeId>,
+    ret_origin: BTreeMap<NodeId, crate::shape::RetOrigin>,
     fn_ret_reach: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reaches: Vec<BTreeSet<usize>>,
     fn_walk: Vec<(NodeId, Vec<String>)>,
@@ -911,7 +913,8 @@ pub fn analyze_with_own_plan(
         fn_ret_read_impure: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
         fn_ret_params: BTreeMap::new(),
-        fn_ret_fresh: BTreeSet::new(),
+        fn_ret_nonparam_table: BTreeSet::new(),
+        ret_origin: BTreeMap::new(),
         fn_ret_reach: BTreeMap::new(),
         fn_ret_reaches: Vec::new(),
         fn_walk: Vec::new(),
@@ -1031,6 +1034,17 @@ pub fn analyze_with_own_plan(
         let _ = crate::visit::walk_stmts(&mut collector, ctx.ast);
         collector.finish()
     };
+    let (ret_origin, call_origins_raw) =
+        ret_origin::classify(ctx.ast, &a.fn_displace_params, &a.fn_may_displace_params);
+    a.ret_origin = ret_origin.clone();
+    // Architecture Invariant #1 (the unified gating predicate): the D5
+    // container guard's call_origins map contains ONLY the call sites
+    // the marks compiled — every consumer (the checker's guard, the
+    // ctor guard, the probe's copy) reads the same filtered map, so one
+    // predicate governs the compiled sites; the checker's helper adds
+    // the divergent dispatches via its own (check-time) registry
+    let mut call_origins = call_origins_raw;
+    call_origins.retain(|call_id, _| a.compiled_calls.contains(call_id));
     let mut chk = checker::Checker::new(checker::CheckCtx {
         index_base: a.surface.index_base(),
         div_mode: a.surface.div_mode(),
@@ -1062,6 +1076,8 @@ pub fn analyze_with_own_plan(
         fn_key_stores: a.fn_key_stores.clone(),
         addr_taken: a.addr_taken.clone(),
         root_returned,
+        ret_origin: ret_origin.clone(),
+        call_origins,
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
     let mut last_post: Option<Vec<Scope>> = None;
@@ -1313,7 +1329,8 @@ struct Recorded {
     chk: checker::CheckFacts,
     fn_capture_owners: BTreeMap<NodeId, BTreeMap<String, Option<NodeId>>>,
     fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
-    fn_ret_fresh: BTreeSet<NodeId>,
+    fn_ret_nonparam_table: BTreeSet<NodeId>,
+    ret_origin: BTreeMap<NodeId, crate::shape::RetOrigin>,
     compiled_fns: BTreeSet<NodeId>,
     compiled_calls: BTreeSet<NodeId>,
     compiled_scc: BTreeMap<NodeId, NodeId>,
@@ -1364,7 +1381,8 @@ impl Analyzer {
             chk,
             fn_capture_owners,
             fn_store_params: self.fn_store_params,
-            fn_ret_fresh: self.fn_ret_fresh,
+            fn_ret_nonparam_table: self.fn_ret_nonparam_table,
+            ret_origin: self.ret_origin.clone(),
             compiled_fns: self.compiled_fns,
             compiled_calls,
             compiled_scc: self.compiled_scc,
@@ -1565,7 +1583,8 @@ impl Recorded {
             compiled_calls: self.compiled_calls,
             compiled_scc: self.compiled_scc,
             fn_store_params: self.fn_store_params,
-            fn_ret_fresh: self.fn_ret_fresh,
+            fn_ret_nonparam_table: self.fn_ret_nonparam_table,
+            ret_origin: self.ret_origin.clone(),
             closure_fields: self.chk.closure_fields,
             call_fns: self.chk.call_fns,
             divergent_calls: self.chk.divergent_calls,

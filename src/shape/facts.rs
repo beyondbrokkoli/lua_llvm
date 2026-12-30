@@ -216,6 +216,65 @@ pub struct InstanceInfo {
     pub access_elems: BTreeMap<NodeId, Ty>,
 }
 
+/// the return-origin classification (Stage 2b-2a). The join over all
+/// return paths of a fn, closed over forwarding calls:
+/// - `FreshOwned`: every returned table is freshly allocated (or a
+///   `FreshOwned` call result) — the caller plain-frees it.
+/// - `LocalHousingTransfer`: every returned table is a row of a
+///   callee-local housing whose housing dies at the callee exit while
+///   sparing the row — the row is a transferred orphan; the caller
+///   plain-frees it. Conservatively treated as possibly-detached for
+///   container re-insertion.
+/// - `ParamRowAttached`: every returned table is a still-attached row
+///   (or the table itself) of a parameter — the caller's argument
+///   lifecycle owns it; the caller mints NO ownership death.
+/// - `ParamRowDisplaced`: some returned path is an alias of a param
+///   row whose slot the body displaces (the swap idiom) — the row is
+///   detached by the keep-planned store; the caller frees it with
+///   `alm_tbl_free_detached` (a no-op when the classification was
+///   conservative and the row is still attached).
+/// - `Mixed`: the return paths disagree (fresh/housing vs param,
+///   attached vs displaced) or the origin is unknown — the compiled
+///   call refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RetOrigin {
+    FreshOwned,
+    LocalHousingTransfer,
+    ParamRowAttached,
+    ParamRowDisplaced,
+    #[default]
+    Mixed,
+}
+
+impl RetOrigin {
+    /// the monotone join: a fn's summary is the least upper bound of
+    /// its return paths. `FreshOwned` and `LocalHousingTransfer` join
+    /// to `LocalHousingTransfer` (the same plain-free death contract,
+    /// the stricter container guard); any join across the
+    /// plain-free/detached/no-death boundary is `Mixed`.
+    pub fn join(self, other: RetOrigin) -> RetOrigin {
+        use RetOrigin::*;
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (FreshOwned, LocalHousingTransfer) | (LocalHousingTransfer, FreshOwned) => {
+                LocalHousingTransfer
+            }
+            _ => Mixed,
+        }
+    }
+
+    /// does a returned value of this origin possibly carry
+    /// `detached == 1` into the caller (the D5 container guard)?
+    pub fn may_detach(self) -> bool {
+        matches!(
+            self,
+            RetOrigin::LocalHousingTransfer | RetOrigin::ParamRowDisplaced
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct ShapeFacts {
     pub sites: BTreeMap<NodeId, usize>,
@@ -269,7 +328,18 @@ pub struct ShapeFacts {
     pub compiled_scc: BTreeMap<NodeId, NodeId>,
     pub contains_tables_forced: BTreeSet<usize>,
     pub fn_store_params: BTreeMap<NodeId, BTreeSet<String>>,
-    pub fn_ret_fresh: BTreeSet<NodeId>,
+    /// the legacy "some return is a table-typed non-bare-param expression"
+    /// predicate, renamed from `fn_ret_fresh` (the name promised freshness
+    /// the predicate never tested — the Stage 2b-2a naming-contract fix).
+    /// Its one remaining consumer is the own-layer self-rebind gate
+    /// (`walk.rs` `call_strict`); the return-death contract consumes
+    /// `ret_origin` instead.
+    pub fn_ret_nonparam_table: BTreeSet<NodeId>,
+    /// the return-origin classification (Stage 2b-2a): per fn, the join
+    /// over all `Stmt::Return` paths closed to a fixpoint over
+    /// forwarding/recursive calls. Drives the `$ret#` death contract and
+    /// the W7 returned-borrower relaxation.
+    pub ret_origin: BTreeMap<NodeId, RetOrigin>,
     pub boundary_elem: Option<Ty>,
     pub local_types: BTreeMap<(NodeId, InstanceId, String), Ty>,
     pub fn_defs: BTreeMap<NodeId, FnDef>,

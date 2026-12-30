@@ -279,8 +279,49 @@ impl<'a> IrLowerer<'a> {
         })
     }
 
-    pub(super) fn union_ret_fresh(&self, targets: &[NodeId]) -> bool {
-        targets.iter().any(|t| self.shape.fn_ret_fresh.contains(t))
+    /// the return-death contract (Stage 2b-2a): the callee's ret-origin
+    /// classification decides the caller's ownership death. `Ok(None)`
+    /// mints nothing (the caller's argument lifecycle owns the row);
+    /// `Ok(Some(orphaned))` mints the `$ret#` death with that flag;
+    /// `Err` refuses a `Mixed` summary (the return paths disagree).
+    fn ret_death_contract(
+        &self,
+        targets: &[NodeId],
+        ret_ty: &Ty,
+    ) -> Result<Option<bool>, LowerError> {
+        if !matches!(ret_ty, Ty::Tbl(_)) {
+            return Ok(None);
+        }
+        // the fold across ALL targets (the Stage 2b-2a review fix): a
+        // divergent call's death contract is the JOIN of every target's
+        // origin — a first-match would plain-free a param row
+        // (double-free) or skip the death for a fresh row (leak), and
+        // an unclassified target must force Mixed, never be skipped
+        let mut origin: Option<crate::shape::RetOrigin> = None;
+        for t in targets {
+            let Some(o) = self.shape.ret_origin.get(t).copied() else {
+                origin = Some(crate::shape::RetOrigin::Mixed);
+                break;
+            };
+            origin = Some(match origin {
+                None => o,
+                Some(acc) => acc.join(o),
+            });
+        }
+        let origin = origin.unwrap_or(crate::shape::RetOrigin::Mixed);
+        match origin {
+            crate::shape::RetOrigin::FreshOwned | crate::shape::RetOrigin::LocalHousingTransfer => {
+                Ok(Some(true))
+            }
+            crate::shape::RetOrigin::ParamRowDisplaced => Ok(Some(false)),
+            crate::shape::RetOrigin::ParamRowAttached => Ok(None),
+            crate::shape::RetOrigin::Mixed => Err(LowerError(Diagnostic::ty(
+                "a compiled call's return paths disagree on row ownership \
+                 (fresh/housing vs parameter) — the caller cannot share \
+                 one death contract across them; make every return path \
+                 agree",
+            ))),
+        }
     }
 
     pub(super) fn lower_compiled_call(
@@ -342,8 +383,8 @@ impl<'a> IrLowerer<'a> {
                     let result_id = target.id();
                     let caller_scope = self.scopes.len() - 1;
                     let ret_walk_depth = self.cur_walk_depth();
-                    if matches!(ret_ty, Ty::Tbl(_))
-                        && self.union_ret_fresh(std::slice::from_ref(node))
+                    if let Some(orphaned) =
+                        self.ret_death_contract(std::slice::from_ref(node), &ret_ty)?
                     {
                         let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
                         self.keep_deaths.insert(
@@ -352,12 +393,16 @@ impl<'a> IrLowerer<'a> {
                                 reg: Reg::new(result_id),
                                 decl_fn: None,
                                 walk_depth: ret_walk_depth,
-                                orphaned: true,
+                                orphaned,
                                 displaced_allocs: BTreeSet::new(),
                             },
                         );
-                        self.pending_return_deaths
-                            .push((key, result_id, true, BTreeSet::new()));
+                        self.pending_return_deaths.push((
+                            key,
+                            result_id,
+                            orphaned,
+                            BTreeSet::new(),
+                        ));
                     }
                     return Ok(TypedReg {
                         reg: target,
@@ -555,7 +600,7 @@ impl<'a> IrLowerer<'a> {
         let result_id = target.id();
         let caller_scope = self.scopes.len() - 1;
         let ret_walk_depth = self.cur_walk_depth();
-        if matches!(ret_ty, Ty::Tbl(_)) && self.union_ret_fresh(std::slice::from_ref(&fn_node)) {
+        if let Some(orphaned) = self.ret_death_contract(std::slice::from_ref(&fn_node), &ret_ty)? {
             let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
             self.keep_deaths.insert(
                 key.clone(),
@@ -563,12 +608,12 @@ impl<'a> IrLowerer<'a> {
                     reg: Reg::new(result_id),
                     decl_fn: None,
                     walk_depth: ret_walk_depth,
-                    orphaned: true,
+                    orphaned,
                     displaced_allocs: BTreeSet::new(),
                 },
             );
             self.pending_return_deaths
-                .push((key, result_id, true, BTreeSet::new()));
+                .push((key, result_id, orphaned, BTreeSet::new()));
         }
         Ok(TypedReg {
             reg: value_reg,
@@ -636,7 +681,7 @@ impl<'a> IrLowerer<'a> {
         let result_id = target.id();
         let caller_scope = self.scopes.len() - 1;
         let ret_walk_depth = self.cur_walk_depth();
-        if matches!(ret_ty, Ty::Tbl(_)) && self.union_ret_fresh(targets) {
+        if let Some(orphaned) = self.ret_death_contract(targets, &ret_ty)? {
             let key = (caller_scope, format!("$ret#{result_id}#0"), 0);
             self.keep_deaths.insert(
                 key.clone(),
@@ -644,12 +689,12 @@ impl<'a> IrLowerer<'a> {
                     reg: Reg::new(result_id),
                     decl_fn: None,
                     walk_depth: ret_walk_depth,
-                    orphaned: true,
+                    orphaned,
                     displaced_allocs: BTreeSet::new(),
                 },
             );
             self.pending_return_deaths
-                .push((key, result_id, true, BTreeSet::new()));
+                .push((key, result_id, orphaned, BTreeSet::new()));
         }
         Ok(TypedReg {
             reg: target,

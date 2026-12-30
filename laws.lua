@@ -178,8 +178,6 @@ M.laws = {
                          pattern = "while a local of this frame still borrows the row it held" } },
       { compile_diff = { case = "w7_shadowed_borrower_store",
                          pattern = "while a local of this frame still borrows the row it held" } },
-      { compile_diff = { case = "w7_alias_return",
-                         pattern = "while a local of this frame still borrows" } },
       { compile_diff = { case = "w7p_shadowed_borrower_store",
                          pattern = "is stored over while a local of this frame" } },
     },

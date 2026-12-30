@@ -329,6 +329,7 @@ impl Checker {
             decl_tys.insert((stmt, name), lat.resolve(&ty));
         }
         let resolved_args: Vec<Ty> = arg_tys.iter().map(|t| lat.resolve(t)).collect();
+        let call_origins = self.ctx.call_origins.clone();
         let mut borrow_probe = FrameBorrowProbe::new(
             &def.params,
             &resolved_args,
@@ -348,6 +349,12 @@ impl Checker {
                 .collect(),
             self.ctx.fn_body_depths.get(&fn_ptr).copied().unwrap_or(0),
             decl_tys,
+            self.ctx
+                .ret_origin
+                .get(&fn_ptr)
+                .copied()
+                .unwrap_or(crate::shape::RetOrigin::Mixed),
+            call_origins,
         );
         for stmt in body {
             let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
@@ -1126,6 +1133,10 @@ struct ScopeBinding {
     kind: FrameKind,
     roots: BTreeSet<RootPath>,
     ty: Option<Ty>,
+    /// the D5 container guard's origin record (Stage 2b-2a review fix
+    /// 7): a CallResult binding carries its callee's ret-origin, so the
+    /// guard resolves copies at their ACTUAL binding depth
+    call_origin: Option<crate::shape::RetOrigin>,
 }
 
 /// the join of two tracked kinds on a conditional path: never downgrade
@@ -1186,9 +1197,16 @@ struct FrameBorrowProbe {
     /// this body, lattice-resolved at probe build — the exact types the
     /// checker's own walk computed, keyed `(stmt id, name)`
     decl_tys: BTreeMap<(NodeId, String), Ty>,
+    /// the body's own return-origin classification (Stage 2b-2a): the
+    /// W7 returned-borrower relaxation reads it
+    origin: crate::shape::RetOrigin,
+    /// call expr id -> the callee's return-origin classification: the
+    /// D5 container guard reads it for direct call values
+    call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
 }
 
 impl FrameBorrowProbe {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         params: &[String],
         arg_tys: &[Ty],
@@ -1197,6 +1215,8 @@ impl FrameBorrowProbe {
         captured: BTreeSet<(usize, String)>,
         body_offset: usize,
         decl_tys: BTreeMap<(NodeId, String), Ty>,
+        origin: crate::shape::RetOrigin,
+        call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
     ) -> Self {
         let mut seed = BTreeMap::new();
         for (p, ty) in params.iter().zip(arg_tys.iter()) {
@@ -1212,6 +1232,7 @@ impl FrameBorrowProbe {
                         kind: FrameKind::Frame(FrameOrigin::Param),
                         roots,
                         ty: Some(ty.clone()),
+                        call_origin: None,
                     },
                 );
             }
@@ -1229,6 +1250,7 @@ impl FrameBorrowProbe {
                         kind: FrameKind::Frame(FrameOrigin::Capture),
                         roots,
                         ty: Some(ty.clone()),
+                        call_origin: None,
                     },
                 );
             }
@@ -1247,6 +1269,8 @@ impl FrameBorrowProbe {
             next_local_root: 0,
             next_call_root: 0,
             decl_tys,
+            origin,
+            call_origins,
         }
     }
 
@@ -1446,21 +1470,26 @@ impl FrameBorrowProbe {
         expr: &Expr,
         borrower: &(usize, String),
         borrower_ty: Option<&Ty>,
-    ) -> (FrameKind, BTreeSet<RootPath>, Option<Ty>) {
+    ) -> (
+        FrameKind,
+        BTreeSet<RootPath>,
+        Option<Ty>,
+        Option<crate::shape::RetOrigin>,
+    ) {
         match expr {
             Expr::Identifier { name, .. } => match self.binding_of(name) {
-                Some(b) => (b.kind, b.roots.clone(), b.ty.clone()),
-                None => (FrameKind::Other, BTreeSet::new(), None),
+                Some(b) => (b.kind, b.roots.clone(), b.ty.clone(), b.call_origin),
+                None => (FrameKind::Other, BTreeSet::new(), None, None),
             },
             Expr::Index { obj, key, .. } => {
                 let (kind, roots) =
                     self.note_borrow(obj, &Self::key_spelling(key), borrower, borrower_ty);
-                (kind, roots, None)
+                (kind, roots, None, None)
             }
             Expr::Field { obj, name, .. } => {
                 let (kind, roots) =
                     self.note_borrow(obj, &format!("s:{name}"), borrower, borrower_ty);
-                (kind, roots, None)
+                (kind, roots, None, None)
             }
             Expr::Call { .. } => {
                 let mut roots = BTreeSet::new();
@@ -1468,7 +1497,12 @@ impl FrameBorrowProbe {
                     root: self.alloc_call_root(),
                     path: Vec::new(),
                 });
-                (FrameKind::CallResult, roots, None)
+                // the D5 container guard's origin record: the call's
+                // callee's ret-origin rides the binding (the map is
+                // pre-filtered to the compiled∪divergent call sites —
+                // the unified gating predicate)
+                let call_origin = self.call_origins.get(&expr.id()).copied();
+                (FrameKind::CallResult, roots, None, call_origin)
             }
             // a local ctor housing is frame-owned: the body constructs it,
             // so its slots' displacement keeps are plannable (the F7 P0b
@@ -1481,9 +1515,37 @@ impl FrameBorrowProbe {
                     root: self.alloc_local_root(),
                     path: Vec::new(),
                 });
-                (FrameKind::Frame(FrameOrigin::Local), roots, None)
+                (FrameKind::Frame(FrameOrigin::Local), roots, None, None)
             }
-            _ => (FrameKind::Other, BTreeSet::new(), None),
+            _ => (FrameKind::Other, BTreeSet::new(), None, None),
+        }
+    }
+
+    /// the D5 container guard's recursive predicate (the probe's copy of
+    /// the Checker's `expr_may_be_detached`): a possibly-detached
+    /// returned row? The Call values resolve the callee's ret-origin
+    /// (the call_origins map is pre-filtered to the compiled∪divergent
+    /// call sites — the unified gating predicate); the identifiers
+    /// resolve at their ACTUAL binding depth; ctor entries recurse.
+    fn expr_may_be_detached(&self, expr: &Expr) -> bool {
+        match expr {
+            // D1.1: the Call arm reads the PRE-FILTERED call_origins map
+            // (the callee's name is NOT a CallResult binding — the old
+            // callee-name lookup was always None)
+            Expr::Call { .. } => self
+                .call_origins
+                .get(&expr.id())
+                .copied()
+                .is_some_and(|o| o.may_detach()),
+            Expr::Identifier { name, .. } => self
+                .find_depth(name)
+                .and_then(|d| self.scopes.get(d).and_then(|b| b.get(name)))
+                .and_then(|b| b.call_origin)
+                .is_some_and(|o| o.may_detach()),
+            Expr::TableCtor { entries, .. } => {
+                entries.iter().any(|(_, ev)| self.expr_may_be_detached(ev))
+            }
+            _ => false,
         }
     }
 
@@ -1737,11 +1799,28 @@ impl Visitor for FrameBorrowProbe {
                     self.retire_borrower(depth, name);
                 }
             }
+            // the D5 container guard (Stage 2b-2a review fix): the
+            // guard fires on CONTAINER positions only — a TableCtor init
+            // re-inserts the call result into a fresh container (the
+            // nested ctor recursion catches `{ { v } }`); a PLAIN
+            // `local r = swap(...)` binding takes ownership (the
+            // Class-4 contract) and is NOT a container
+            if let Some(Expr::TableCtor { .. }) = exprs.get(i)
+                && self.expr_may_be_detached(exprs.get(i).unwrap())
+            {
+                self.diags.push(Diagnostic::ty(
+                    "a compiled fn re-inserts a possibly-detached \
+                     returned row into a container — the runtime \
+                     detached bit has no clear-without-free primitive \
+                     (D5); bind the return to a plain local instead",
+                ));
+                return Ok(());
+            }
             let recorded = self.decl_tys.get(&(id, name.to_string())).cloned();
-            let (kind, roots, init_ty) = exprs
+            let (kind, roots, init_ty, call_origin) = exprs
                 .get(i)
                 .map(|e| self.classify_init(e, &(depth, name.clone()), recorded.as_ref()))
-                .unwrap_or((FrameKind::Other, BTreeSet::new(), None));
+                .unwrap_or((FrameKind::Other, BTreeSet::new(), None, None));
             if matches!(kind, FrameKind::FrameRow(_) | FrameKind::CallResult)
                 && let Some(Expr::Identifier { name: src, .. }) = exprs.get(i)
             {
@@ -1771,6 +1850,7 @@ impl Visitor for FrameBorrowProbe {
                         kind,
                         roots,
                         ty: recorded.or(init_ty),
+                        call_origin,
                     },
                 );
             }
@@ -1779,6 +1859,34 @@ impl Visitor for FrameBorrowProbe {
             walk_expr(self, e)?;
         }
         Ok(())
+    }
+
+    fn visit_return(
+        &mut self,
+        value: Option<&Expr>,
+        _loc: Loc,
+        _id: NodeId,
+    ) -> Result<(), Self::Break> {
+        // the D5 container guard (Stage 2b-2a review fix): the guard
+        // fires on CONTAINER positions only — `return { swap(a) }`
+        // re-inserts the call result into a fresh container; a PLAIN
+        // `return r` / `return swap(...)` hands the row to the caller
+        // (the Class-4 free_detached contract) and is NOT a container
+        if let Some(Expr::TableCtor { .. }) = value
+            && self.expr_may_be_detached(value.unwrap())
+        {
+            self.diags.push(Diagnostic::ty(
+                "a compiled fn re-inserts a possibly-detached returned \
+                 row into a container — the runtime detached bit has no \
+                 clear-without-free primitive (D5); bind the return to a \
+                 plain local instead",
+            ));
+            return Ok(());
+        }
+        match value {
+            Some(v) => walk_expr(self, v),
+            None => Ok(()),
+        }
     }
 
     fn visit_assignment(
@@ -1821,8 +1929,22 @@ impl Visitor for FrameBorrowProbe {
             FrameKind::FrameRow(_) => {}
             _ => {}
         }
+        // the D5 container guard (Stage 2b-2a review fix): the guard
+        // fires on CONTAINER positions only — `x = { swap(a) }` (the
+        // ctor-RHS re-insertion) refuses via the recursive helper; a
+        // PLAIN rebind `x = swap(a)` / `w = v` takes ownership (the
+        // Class-4 contract) and is NOT a container
+        if matches!(expr, Expr::TableCtor { .. }) && self.expr_may_be_detached(expr) {
+            self.diags.push(Diagnostic::ty(
+                "a compiled fn re-inserts a possibly-detached returned \
+                 row into a container — the runtime detached bit has no \
+                 clear-without-free primitive (D5); bind the return to a \
+                 plain local instead",
+            ));
+            return Ok(());
+        }
         let recorded = self.decl_tys.get(&(id, name.to_string())).cloned();
-        let (kind, roots, rhs_ty) =
+        let (kind, roots, rhs_ty, call_origin) =
             self.classify_init(expr, &(depth, name.to_string()), recorded.as_ref());
         // the ctor-park graft (F7 P0c): the fresh ctor's own roots are
         // the destinations — never the joined old.roots on a
@@ -1853,6 +1975,7 @@ impl Visitor for FrameBorrowProbe {
             kind,
             roots,
             ty: recorded.or(rhs_ty),
+            call_origin,
         };
         let scope = self
             .scopes
@@ -1872,6 +1995,16 @@ impl Visitor for FrameBorrowProbe {
                     if entry.ty.is_some() {
                         old.ty = entry.ty;
                     }
+                    // D2.3 (wip5 review fix): the conditional join
+                    // preserves a may_detach call_origin — a
+                    // non-detaching rebind on one path must not
+                    // downgrade the detached origin the other path
+                    // recorded (Mixed-style loss reopens the D5 hole)
+                    let old_detaches = old.call_origin.is_some_and(|o| o.may_detach());
+                    let new_detaches = entry.call_origin.is_some_and(|o| o.may_detach());
+                    if !old_detaches || new_detaches {
+                        old.call_origin = entry.call_origin;
+                    }
                 }
                 None => {
                     scope.insert(name.to_string(), entry);
@@ -1889,6 +2022,20 @@ impl Visitor for FrameBorrowProbe {
         _loc: Loc,
         id: NodeId,
     ) -> Result<(), Self::Break> {
+        // the D5 container guard (Stage 2b-2a review fix 7): the shared
+        // recursive predicate — Call values gated on the unified
+        // compiled∪divergent predicate, identifiers at their ACTUAL
+        // binding depth (find_depth, not the stack length), nested ctor
+        // entries recursed
+        if self.expr_may_be_detached(value) {
+            self.diags.push(Diagnostic::ty(
+                "a compiled fn re-inserts a possibly-detached returned \
+                 row into a container — the runtime detached bit has no \
+                 clear-without-free primitive (D5); bind the return to a \
+                 plain local instead",
+            ));
+            return Ok(());
+        }
         let kspel = Self::key_spelling(key);
         if let Some((base, mut rel_path)) = Self::base_and_path(obj) {
             rel_path.push(kspel.to_string());
@@ -2005,7 +2152,12 @@ impl Visitor for FrameBorrowProbe {
                             FrameKind::Frame(FrameOrigin::Capture)
                                 | FrameKind::FrameRow(FrameOrigin::Capture)
                         )
-                        && hit.iter().all(|(_, n)| !self.returned.contains(n))
+                        && (hit.iter().all(|(_, n)| !self.returned.contains(n))
+                            || matches!(
+                                self.origin,
+                                crate::shape::RetOrigin::LocalHousingTransfer
+                                    | crate::shape::RetOrigin::ParamRowDisplaced
+                            ))
                     {
                         let dedup: BTreeSet<(usize, String)> = hit.into_iter().collect();
                         self.plans.insert(id, dedup.into_iter().collect());

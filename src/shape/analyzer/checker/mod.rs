@@ -156,6 +156,8 @@ pub(super) struct CheckCtx {
     pub fn_key_stores: BTreeMap<(NodeId, String, Option<i64>), BTreeSet<NodeId>>,
     pub addr_taken: BTreeSet<NodeId>,
     pub root_returned: BTreeSet<String>,
+    pub ret_origin: BTreeMap<NodeId, crate::shape::RetOrigin>,
+    pub call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
 }
 
 pub(super) struct CheckFacts {
@@ -250,6 +252,7 @@ pub(super) struct Checker {
     body_checked: BTreeSet<NodeId>,
     fn_summaries: BTreeMap<NodeId, FnSummary>,
     call_result_locals: BTreeSet<(usize, String)>,
+    call_result_origins: BTreeMap<(usize, String), crate::shape::RetOrigin>,
     frame_row_borrows: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
     /// the borrowers a same-scope re-decl shadowed out while a closure
     /// still reads them (F7 P0, W7' face): `track_frame_borrow`'s decl

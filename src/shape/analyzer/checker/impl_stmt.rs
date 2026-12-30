@@ -265,6 +265,23 @@ impl Checker {
 
                 let val_ty = self.check_expr(lat, value)?;
 
+                // the D5 container guard (Stage 2b-2a): a possibly-detached
+                // returned row cannot re-enter a container at a COMPILED
+                // call site — the runtime detached bit has no
+                // clear-without-free primitive, so the re-insertion would
+                // leave two owners on one row. The guard runs AFTER
+                // check_expr: the value's dispatches populate the
+                // divergent registry, so the helper's unified
+                // compiled∪divergent predicate sees them.
+                if self.expr_may_be_detached(value) {
+                    return Err(Diagnostic::ty(
+                        "a compiled call's possibly-detached returned row \
+                         re-enters a container — the runtime detached bit \
+                         has no clear-without-free primitive (D5); bind the \
+                         return to a plain local instead",
+                    ));
+                }
+
                 if matches!(lat.resolve(&val_ty), Ty::Closure(_) | Ty::ClosureSet(_)) {
                     return Err(Diagnostic::ty(
                         "a closure value enters only a record's literal \
@@ -516,6 +533,7 @@ impl Checker {
                     .insert((depth, name.to_string()));
             } else {
                 self.call_result_locals.remove(&(depth, name.to_string()));
+                self.call_result_origins.remove(&(depth, name.to_string()));
                 self.frame_row_borrows.retain(|_, borrowers| {
                     borrowers.remove(&(depth, name.to_string()));
                     !borrowers.is_empty()
@@ -523,6 +541,7 @@ impl Checker {
             }
         } else if self.cond_depth == 0 {
             self.call_result_locals.remove(&(depth, name.to_string()));
+            self.call_result_origins.remove(&(depth, name.to_string()));
             self.frame_row_borrows.retain(|_, borrowers| {
                 borrowers.remove(&(depth, name.to_string()));
                 !borrowers.is_empty()
@@ -566,19 +585,124 @@ impl Checker {
                         .or_default()
                         .insert((depth, name.to_string()));
                 }
+                // the D5 container guard's copy-alias propagation (Stage
+                // 2b-2a review fix 7): `local w = v` inherits v's recorded
+                // return-origin at w's own depth, so a container store of
+                // the COPY is guarded exactly like the original
+                if let Some(o) = self
+                    .call_result_origins
+                    .get(&(src_depth, src.to_string()))
+                    .copied()
+                {
+                    let key = (depth, name.to_string());
+                    // D2.3 (wip5 review fix): the conditional overwrite
+                    // preserves a may_detach origin — `if c then v =
+                    // fresh_local end` must not downgrade a detached
+                    // origin recorded on v
+                    if self.cond_depth > 0
+                        && self
+                            .call_result_origins
+                            .get(&key)
+                            .is_some_and(|old| old.may_detach())
+                        && !o.may_detach()
+                    {
+                        return;
+                    }
+                    self.call_result_origins.insert(key, o);
+                }
             }
             Expr::Call { callee, .. } => {
                 if matches!(ty, Ty::Tbl(_))
                     && let Expr::Identifier { name: cn, .. } = callee.as_ref()
-                    && (self
+                {
+                    let compiled_callee = self
                         .compiled_fn_home(cn)
                         .is_some_and(|ptr| self.ctx.compiled_fns.contains(&ptr))
-                        || self.compiled_fn_aliases.contains(cn))
-                {
-                    self.call_result_locals
-                        .insert((self.bind_depth_of(name), name.to_string()));
+                        || self.compiled_fn_aliases.contains(cn);
+                    if compiled_callee {
+                        self.call_result_locals
+                            .insert((self.bind_depth_of(name), name.to_string()));
+                    } else if self.cond_depth == 0 {
+                        self.compiled_fn_aliases.remove(name);
+                    }
+                    // the D5 container guard's origin record (Stage
+                    // 2b-2a): the binding carries its callee's
+                    // return-origin.
+                    // D2.2 (wip5 review fix): the divergent dispatch
+                    // resolves its targets' ret-origins OUTSIDE the
+                    // compiled_fn_home gate — a divergent target may
+                    // have no compiled home, and the record must still
+                    // reach call_result_origins. Any may_detach target
+                    // detaches the returned row, and a RetOrigin::join
+                    // fold would produce Mixed (whose may_detach() is
+                    // false) and downgrade the D5 guard, so a detaching
+                    // target records as ParamRowDisplaced. The
+                    // non-divergent path is gated on the COMPILED call
+                    // site itself — an inlined --compile=auto call
+                    // never pollutes call_result_origins.
+                    let origin_opt = if let Some(targets) = self.divergent_calls.get(&expr.id()) {
+                        if targets.iter().any(|p| {
+                            self.ctx
+                                .ret_origin
+                                .get(p)
+                                .copied()
+                                .is_some_and(|o| o.may_detach())
+                        }) {
+                            Some(crate::shape::RetOrigin::ParamRowDisplaced)
+                        } else {
+                            let mut acc: Option<crate::shape::RetOrigin> = None;
+                            for p in targets {
+                                let o = self.ctx.ret_origin.get(p).copied();
+                                acc = match (acc, o) {
+                                    (None, Some(x)) => Some(x),
+                                    (Some(a), Some(x)) => Some(a.join(x)),
+                                    (a, None) => a,
+                                };
+                            }
+                            acc
+                        }
+                    } else if self.ctx.compiled_calls.contains(&expr.id()) {
+                        self.compiled_fn_home(cn)
+                            .and_then(|ptr| self.ctx.ret_origin.get(&ptr).copied())
+                    } else {
+                        None
+                    };
+                    if let Some(o) = origin_opt {
+                        let key = (self.bind_depth_of(name), name.to_string());
+                        // D2.3: the conditional overwrite preserves a
+                        // may_detach origin (`if c then v = mkrow() end`
+                        // inside a prior swap's frame must not downgrade
+                        // a detached origin to FreshOwned)
+                        if self.cond_depth > 0
+                            && self
+                                .call_result_origins
+                                .get(&key)
+                                .is_some_and(|old| old.may_detach())
+                            && !o.may_detach()
+                        {
+                            return;
+                        }
+                        self.call_result_origins.insert(key, o);
+                    }
                 } else if self.cond_depth == 0 {
                     self.compiled_fn_aliases.remove(name);
+                }
+            }
+            Expr::TableCtor { entries, .. } => {
+                // the D5 container guard: a ctor init re-inserting a
+                // possibly-detached returned row (the diagnostic is the
+                // refusal — track_frame_borrow cannot return Err); the
+                // recursive helper covers nested ctors
+                for (_, ev) in entries {
+                    if self.expr_may_be_detached(ev) {
+                        self.diagnostics.push(Diagnostic::ty(
+                            "a compiled call's possibly-detached returned \
+                             row re-enters a container — the runtime \
+                             detached bit has no clear-without-free \
+                             primitive (D5); bind the return to a plain \
+                             local instead",
+                        ));
+                    }
                 }
             }
             Expr::Index { obj, .. } | Expr::Field { obj, .. } => {
@@ -612,6 +736,56 @@ impl Checker {
         }
     }
 
+    /// the D5 container guard's shared recursive predicate (Stage 2b-2a
+    /// review fix 7): does this expression carry a possibly-detached
+    /// returned row? A Call value gates on the UNIFIED compiled∪divergent
+    /// predicate (Architecture Invariant #1) and reads the callee's
+    /// ret-origin; an Identifier resolves at its ACTUAL binding depth
+    /// (not the current scope stack length) and reads the recorded
+    /// origin; ctor entries recurse (the nested ctor face).
+    pub(super) fn expr_may_be_detached(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { callee, .. } => {
+                let compiled_site = self.ctx.compiled_calls.contains(&expr.id())
+                    || self.divergent_calls.contains_key(&expr.id());
+                if !compiled_site {
+                    return false;
+                }
+                match callee.as_ref() {
+                    Expr::Identifier { name: cn, .. } => {
+                        // D2.2 (wip5 review fix): the divergent dispatch
+                        // resolves its targets' ret-origins FIRST — any
+                        // may_detach target detaches the returned row;
+                        // the non-divergent path falls back to
+                        // compiled_fn_home
+                        if let Some(targets) = self.divergent_calls.get(&expr.id()) {
+                            return targets.iter().any(|p| {
+                                self.ctx
+                                    .ret_origin
+                                    .get(p)
+                                    .copied()
+                                    .is_some_and(|o| o.may_detach())
+                            });
+                        }
+                        self.compiled_fn_home(cn)
+                            .and_then(|ptr| self.ctx.ret_origin.get(&ptr).copied())
+                            .is_some_and(|o| o.may_detach())
+                    }
+                    _ => false,
+                }
+            }
+            Expr::Identifier { name, .. } => self
+                .call_result_origins
+                .get(&(self.bind_depth_of(name), name.clone()))
+                .copied()
+                .is_some_and(|o| o.may_detach()),
+            Expr::TableCtor { entries, .. } => {
+                entries.iter().any(|(_, ev)| self.expr_may_be_detached(ev))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn compiled_call_result_store_plan(
         &mut self,
         obj: &Expr,
@@ -626,14 +800,44 @@ impl Checker {
         let shadowed_hit = borrowers
             .iter()
             .any(|(d, n)| self.captured_shadowed_borrows.contains(&(*d, n.clone())));
+        // the ret-summary transfer (Stage 2b-2a): a transferring origin
+        // (LocalHousingTransfer / ParamRowDisplaced) owns the returned
+        // row's caller-side death via the `$ret#` contract, so the
+        // compiled-frame rematch check does not govern the plan
+        let ret_origin_transfers = self
+            .checking_compiled
+            .and_then(|f| self.ctx.ret_origin.get(&f).copied())
+            .is_some_and(|o| {
+                matches!(
+                    o,
+                    crate::shape::RetOrigin::LocalHousingTransfer
+                        | crate::shape::RetOrigin::ParamRowDisplaced
+                )
+            });
+        // the shadowing guard (Stage 2b-2a review fix 6): a borrower is
+        // SHADOWED when its binding's CURRENT depth (the `binds` map —
+        // updated by every re-decl) differs from the depth the borrow
+        // was registered under — the arm-scoped re-decl (`local r =
+        // {99}` inside the if arm) bumps the depth away from the
+        // registered one. The root_returned conjunct measured CLEAN for
+        // every trigger (the ReturnedCollector skips fn literals) and
+        // stays unbypassed. The ret_origin bypass is REMOVED: the
+        // shadowing refusal governs every origin — a transferring
+        // summary cannot waive it (an arm-scoped shadow inside a
+        // LocalHousingTransfer body would otherwise mint a keep onto the
+        // shadowing binding and free the row the outer borrower holds).
+        let borrowers_ok = borrowers.iter().all(|(d, n)| {
+            let shadowed = match self.binds.get(n).map(|k| k.depth) {
+                Some(cur) => cur != *d,
+                None => false,
+            };
+            !self.ctx.root_returned.contains(n) && !shadowed
+        });
         if !shadowed_hit
             && self.loop_depth == 0
             && self.inline_stack.is_empty()
-            && self.checking_compiled.is_none()
-            && borrowers.iter().all(|(d, n)| {
-                !self.ctx.root_returned.contains(n)
-                    && !self.frames.iter().skip(*d).any(|f| f.types.contains_key(n))
-            })
+            && (self.checking_compiled.is_none() || ret_origin_transfers)
+            && borrowers_ok
         {
             self.compiled_store_keeps
                 .entry(stmt)

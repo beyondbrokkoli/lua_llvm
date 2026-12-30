@@ -65,6 +65,7 @@ impl Checker {
             body_checked: BTreeSet::new(),
             fn_summaries: BTreeMap::new(),
             call_result_locals: BTreeSet::new(),
+            call_result_origins: BTreeMap::new(),
             frame_row_borrows: BTreeMap::new(),
             captured_shadowed_borrows: BTreeSet::new(),
             compiled_store_keeps: BTreeMap::new(),

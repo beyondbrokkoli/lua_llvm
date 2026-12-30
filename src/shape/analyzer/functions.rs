@@ -447,7 +447,11 @@ impl Analyzer {
         bind.prov.is_none()
     }
 
-    pub(super) fn return_reaches_param(&self, expr: &Expr, params: &[String]) -> BTreeSet<usize> {
+    pub(super) fn return_ident_reaches_param(
+        &self,
+        expr: &Expr,
+        params: &[String],
+    ) -> BTreeSet<usize> {
         match expr {
             Expr::Identifier { name: n, .. } => {
                 params.iter().position(|p| p == n).into_iter().collect()
@@ -463,7 +467,7 @@ impl Analyzer {
                     let mut out = BTreeSet::new();
                     for &j in ret {
                         if let Some(arg) = args.get(j) {
-                            out.extend(self.return_reaches_param(arg, params));
+                            out.extend(self.return_ident_reaches_param(arg, params));
                         }
                     }
                     out

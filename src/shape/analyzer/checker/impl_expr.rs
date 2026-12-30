@@ -103,6 +103,22 @@ impl Checker {
                         }
                     }
                 }
+                // the D5 container guard (Stage 2b-2a review fix wip5):
+                // a ctor in EXPRESSION position re-inserting a
+                // possibly-detached returned row — checked AFTER every
+                // entry expression (so `self.divergent_calls` is
+                // populated by the entries' own checking), covering
+                // top-level `x = { swap(a) }`, `return { swap(a) }` and
+                // every ctor face
+                if entries.iter().any(|(_, ev)| self.expr_may_be_detached(ev)) {
+                    return Err(Diagnostic::ty(
+                        "a compiled call's possibly-detached returned \
+                         row re-enters a container — the runtime \
+                         detached bit has no clear-without-free \
+                         primitive (D5); bind the return to a plain \
+                         local instead",
+                    ));
+                }
                 let has_closure_field = self
                     .ctx
                     .sites
