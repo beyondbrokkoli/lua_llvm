@@ -391,13 +391,34 @@ impl Analyzer {
     }
 
     pub(super) fn ghost_row_elem(&self, ghost: usize) -> Ty {
+        let mut seen = BTreeSet::new();
+        self.ghost_row_elem_seen(ghost, &mut seen)
+    }
+
+    /// cycle-safe twin of `ghost_row_elem`: the `s != g` self-skip in
+    /// the call-arg extension (`infer.rs`) removes only the length-1
+    /// self-edge; length-≥2 ghost cycles — a param-permuting edge
+    /// (`g_a <-> g_b`, the m3b/m7 swap spellings) or child-row
+    /// recursion (`g_param <-> g_read`, m4) — are intentionally
+    /// PRESERVED in `bases` so reachability stays complete (dropping a
+    /// cycle-closing edge leaves one SCC member permanently blind to
+    /// another member's sites — the measured variantC NO-GO). The
+    /// visited set guarantees termination with exact semantics:
+    /// joining each distinct base once is join-idempotent (acyclic
+    /// results unchanged), and for a cycle every member's DFS covers
+    /// the whole SCC plus its downstream — exactly the SCC-collapsed
+    /// join fixpoint.
+    fn ghost_row_elem_seen(&self, ghost: usize, seen: &mut BTreeSet<usize>) -> Ty {
+        if !seen.insert(ghost) {
+            return Pending;
+        }
         let Some(mint) = self.lattice.ghost_mints.get(&ghost) else {
             return Pending;
         };
         let mut r = Pending;
         for &b in &mint.bases {
             if is_ghost(&b) {
-                r = join_ty(&r, &self.ghost_row_elem(b));
+                r = join_ty(&r, &self.ghost_row_elem_seen(b, seen));
             } else if !is_root(&b)
                 && let Tbl(inner) = &self.lattice.site_elem[b]
             {

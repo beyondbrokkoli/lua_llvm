@@ -1077,6 +1077,16 @@ impl Analyzer {
                                 .unwrap_or_default();
                             let p_name = params.get(i).cloned().unwrap_or_default();
                             let g = self.param_cell_ghost(fn_ptr, &p_name);
+                            // the extension never adds the ghost to its own
+                            // bases: on a self-recursive edge the passed
+                            // argument IS the stored param, so its aliases
+                            // contain the callee's param-cell ghost — adding
+                            // it would make the bases graph cyclic and the
+                            // next fixpoint pass loop `ghost_row_elem`
+                            // forever (the §2d stack overflow). The self-base
+                            // is a tautology anyway (elem(g) contributes
+                            // elem(g) to itself), so skipping it drops no
+                            // fact; every other alias still extends.
                             self.lattice
                                 .ghost_mints
                                 .entry(g)
@@ -1085,7 +1095,7 @@ impl Analyzer {
                                     key: None,
                                 })
                                 .bases
-                                .extend(arg_aliases);
+                                .extend(arg_aliases.iter().copied().filter(|&s| s != g));
                         }
                         let moves_it = moved_params
                             .as_ref()
