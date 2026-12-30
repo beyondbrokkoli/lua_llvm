@@ -1530,6 +1530,180 @@ impl FrameBorrowProbe {
             self.borrowed.entry(slot).or_default().insert(dst.clone());
         }
     }
+
+    // === the move-transfer graft (F7 P0c) ===
+    //
+    // Storing a tracked housing (or a ctor that parks one) into a slot
+    // MOVES the housing's borrowers with it: the destination slot's
+    // identity now answers for the row the source name used to answer
+    // for. This mirrors the inline lane's slot-content absorption
+    // (own_solve.rs — the moved allocs join the slot's set, so later
+    // DisplaceSites see them); the probe's equivalent is re-keying the
+    // borrower records onto the destination RootPaths.
+    //
+    // The source identities are KEPT, not vacated: every post-move use
+    // of the moved name is already refused mode-independently by the
+    // lifetime layer ("may be moved here" — reads AND stores), so the
+    // stale entries are unreachable and keeping them is the
+    // conservative side. The graft only ever ADDS identities, and a
+    // keep planned for a row that is not freed is inert — soundness is
+    // monotone in both directions the runtime cares about.
+    fn graft_moved_borrowers(
+        &mut self,
+        value_roots: &BTreeSet<RootPath>,
+        dests: &BTreeSet<RootPath>,
+        moved_ident: Option<(usize, String)>,
+    ) {
+        // phase 1 — the borrower map: collect first, apply after (the
+        // scan must not fight its own mutations)
+        let mut additions: Vec<(RootPath, BTreeSet<(usize, String)>)> = Vec::new();
+        for (bp, borrowers) in self.borrowed.iter() {
+            for vp in value_roots {
+                if vp.root != bp.root
+                    || vp.path.len() > bp.path.len()
+                    || !vp
+                        .path
+                        .iter()
+                        .zip(bp.path.iter())
+                        .all(|(vk, bk)| vk == bk || vk == "?" || bk == "?")
+                {
+                    continue;
+                }
+                let suffix = &bp.path[vp.path.len()..];
+                for dest in dests {
+                    let mut path = dest.path.clone();
+                    path.extend(suffix.iter().cloned());
+                    let new_rp = RootPath {
+                        root: dest.root.clone(),
+                        path,
+                    };
+                    if new_rp == *bp {
+                        continue;
+                    }
+                    // the phantom self-hit skip: the moved binding's own
+                    // borrow of its pre-move slot rides no keep — the
+                    // incoming housing is the store's VALUE, never its
+                    // displaced row, and grafting it would refuse the
+                    // later displaces of the destination slot (the
+                    // q9 face)
+                    let carried: BTreeSet<(usize, String)> = borrowers
+                        .iter()
+                        .filter(|(bd, bn)| {
+                            !(suffix.is_empty()
+                                && moved_ident
+                                    .as_ref()
+                                    .is_some_and(|(md, mn)| *bd == *md && bn == mn))
+                        })
+                        .cloned()
+                        .collect();
+                    if carried.is_empty() {
+                        continue;
+                    }
+                    additions.push((new_rp, carried));
+                }
+            }
+        }
+        for (rp, vs) in additions {
+            self.borrowed.entry(rp).or_default().extend(vs);
+        }
+        // phase 2 — the active bindings' roots: a post-move child
+        // borrow (s = r[0] after the move) resolves through the
+        // BORROWER binding's roots; without the graft onto those roots
+        // the later displace of the destination slot misses it (the
+        // q6 UAF). The moved binding itself is skipped — its own root
+        // rides the empty suffix and it is moved-from.
+        for (scope_idx, scope) in self.scopes.iter_mut().enumerate() {
+            for (bname, binding) in scope.iter_mut() {
+                let mut root_additions: Vec<RootPath> = Vec::new();
+                for bp in binding.roots.iter() {
+                    for vp in value_roots {
+                        if vp.root != bp.root
+                            || vp.path.len() > bp.path.len()
+                            || !vp
+                                .path
+                                .iter()
+                                .zip(bp.path.iter())
+                                .all(|(vk, bk)| vk == bk || vk == "?" || bk == "?")
+                        {
+                            continue;
+                        }
+                        let suffix = &bp.path[vp.path.len()..];
+                        for dest in dests {
+                            let mut path = dest.path.clone();
+                            path.extend(suffix.iter().cloned());
+                            let new_rp = RootPath {
+                                root: dest.root.clone(),
+                                path,
+                            };
+                            if new_rp == *bp {
+                                continue;
+                            }
+                            if suffix.is_empty()
+                                && moved_ident
+                                    .as_ref()
+                                    .is_some_and(|(md, mn)| *md == scope_idx && mn == bname)
+                            {
+                                continue;
+                            }
+                            root_additions.push(new_rp);
+                        }
+                    }
+                }
+                binding.roots.extend(root_additions);
+            }
+        }
+    }
+
+    /// the recursive park/move walk: an identifier value MOVES its
+    /// borrowers into the destination identities; a ctor value's
+    /// entries compose their own child destinations (the inline ctor
+    /// slot store `a[0] = { b }` and the nested park `{ { b } }`);
+    /// anything else owns nothing to graft — `foo({ b })` is the
+    /// callee's park, never this slot's. The key spellings match the
+    /// read side exactly (`key_spelling` for integer/string/expr keys,
+    /// `s:{name}` for record fields) so later reads and displaces hit
+    /// the grafted identities.
+    fn graft_expr_into_dest(&mut self, expr: &Expr, dests: &BTreeSet<RootPath>) {
+        match expr {
+            Expr::Identifier { name, .. } => {
+                if matches!(
+                    self.kind_of(name),
+                    FrameKind::Frame(FrameOrigin::Param | FrameOrigin::Capture)
+                ) {
+                    return;
+                }
+                let Some(binding) = self.binding_of(name) else {
+                    return;
+                };
+                if binding.roots.is_empty() {
+                    return;
+                }
+                let value_roots = binding.roots.clone();
+                let moved_ident = Some((self.depth_of(name), name.clone()));
+                self.graft_moved_borrowers(&value_roots, dests, moved_ident);
+            }
+            Expr::TableCtor { entries, .. } => {
+                for (k, v) in entries {
+                    let kspel = match k {
+                        CtorKey::Const { slot, .. } => format!("{slot}"),
+                        CtorKey::Expr(ke) => Self::key_spelling(ke),
+                        CtorKey::Str(name) => format!("s:{name}"),
+                    };
+                    let mut child_dests: BTreeSet<RootPath> = BTreeSet::new();
+                    for dest in dests {
+                        let mut path = dest.path.clone();
+                        path.push(kspel.clone());
+                        child_dests.insert(RootPath {
+                            root: dest.root.clone(),
+                            path,
+                        });
+                    }
+                    self.graft_expr_into_dest(v, &child_dests);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Visitor for FrameBorrowProbe {
@@ -1573,6 +1747,22 @@ impl Visitor for FrameBorrowProbe {
             {
                 let src_depth = self.depth_of(src);
                 self.propagate_borrow(src, src_depth, (depth, name.clone()));
+            }
+            // the ctor-park graft (F7 P0c): a ctor init parks its entry
+            // values into the fresh housing's slots — the parked
+            // borrowers ride the new identities (the q2/q3/q5 faces).
+            // Lua evaluation order: the RHS is evaluated BEFORE the LHS
+            // binding enters scope, so the graft MUST run before the
+            // insert — a shadowing park (`local b = { b }`) names the
+            // PRE-bind binding, and the graft must find it (wip1's
+            // insert-first order looked up the new binding and grafted
+            // nothing)
+            let ctor_init = match exprs.get(i) {
+                Some(e @ Expr::TableCtor { .. }) => Some((e, roots.clone())),
+                _ => None,
+            };
+            if let Some((e, dests)) = ctor_init {
+                self.graft_expr_into_dest(e, &dests);
             }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.insert(
@@ -1634,6 +1824,22 @@ impl Visitor for FrameBorrowProbe {
         let recorded = self.decl_tys.get(&(id, name.to_string())).cloned();
         let (kind, roots, rhs_ty) =
             self.classify_init(expr, &(depth, name.to_string()), recorded.as_ref());
+        // the ctor-park graft (F7 P0c): the fresh ctor's own roots are
+        // the destinations — never the joined old.roots on a
+        // conditional rebind (the new housing is what the entries park
+        // into). Lua evaluation order: the RHS is evaluated BEFORE the
+        // LHS binding updates, so the graft MUST run before the scope
+        // update — a self-park (`b = { b }`) names the PRE-assign
+        // binding, and the graft must find it (wip1's update-first
+        // order looked up the new binding and grafted nothing)
+        let ctor_dests = if matches!(expr, Expr::TableCtor { .. }) {
+            Some(roots.clone())
+        } else {
+            None
+        };
+        if let Some(dests) = ctor_dests {
+            self.graft_expr_into_dest(expr, &dests);
+        }
         if let Expr::Identifier { name: src, .. } = expr
             && matches!(
                 self.kind_of(src),
@@ -1817,6 +2023,14 @@ impl Visitor for FrameBorrowProbe {
                         return Ok(());
                     }
                 }
+                // the move-transfer graft (F7 P0c): the store carried
+                // the gate; the value's own borrowers now ride the
+                // store's slot identities — a later displacement of
+                // this slot (or of any ancestor of theirs) plans their
+                // keep (the m8 face, all its syntaxes). Refused sites
+                // never reach here; a ctor value recurses its entries
+                // (the inline ctor slot store `a[0] = { b }`).
+                self.graft_expr_into_dest(value, &store_paths);
             }
         }
         walk_expr(self, obj)?;
