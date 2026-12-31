@@ -601,14 +601,26 @@ fn p0b_m6_cond_nil_join_runs() {
     // the conditional nil-release + store join: the join must keep the
     // tracked kind (never downgrade to Other) and union the roots.
     // Pre-fix: printed 2 then rc 134. Post-fix both calls answer.
-    // NOTE: the exe still leaks 1 allocation at exit — the PRE-EXISTING
-    // walk-level join leak (the auto lane leaked identically at
-    // a96ba84, before any P0b change); logged for its own card, so
-    // this pin asserts the leak's exact current face instead of
-    // assert_clean's leak-free bar.
-    let run = build_and_run_compiled(
-        "p0b_m6_cond_nil",
-        "\
+    // Card 2 (the detached-ghost leak genus) flipped this pin from the
+    // 1-alloc leak face to a clean 0-leak bar: the housing release at
+    // `src = nil` now marks the spared borrower ghost into the
+    // detached channel (its death is planned at the return) and the
+    // runtime marks the spared row detached when the housing free
+    // spares it, so the return's free_detached actually frees. Both
+    // lanes, both calls, zero leaks, exact output.
+    for lane in [
+        (
+            "auto",
+            build_and_run_auto as fn(&str, &str) -> Result<Run, String>,
+        ),
+        (
+            "compiled",
+            build_and_run_compiled as fn(&str, &str) -> Result<Run, String>,
+        ),
+    ] {
+        let run = lane.1(
+            &format!("p0b_m6_cond_nil_{}", lane.0),
+            "\
 local f = function(c)
   local src = { {1}, {2} }
   local r = src[1]
@@ -618,16 +630,10 @@ end
 print(f(true))
 print(f(false))
 ",
-    )
-    .expect("the conditional-nil-join face compiles");
-    assert!(run.ok, "the exe exited non-zero: {}", run.stderr);
-    assert_eq!(run.stdout, "2\n2\n", "stdout drifted");
-    assert!(
-        run.stderr.contains("alm leak error: 1 allocation(s)"),
-        "the pre-existing m6 join leak must stay exactly one allocation \
-         until its card lands: {}",
-        run.stderr
-    );
+        )
+        .expect("the conditional-nil-join face compiles");
+        assert_clean(&run, "2\n2\n");
+    }
 }
 
 // --- the over-refusal traps: the accepted surface must NOT tighten ---
@@ -1369,5 +1375,394 @@ print(r[0])
         let compiled = build_and_run_compiled(&format!("p0b_ret_escape_{tag}_compiled"), &program)
             .expect("the return-escape face compiles (compiled)");
         assert_clean(&compiled, "1\n");
+    }
+}
+
+// --- Card 2: the housing-release detached-ghost genus (the m6 family) ---
+//
+// Root cause: displacement spares rode `lattice.detached_ghosts`
+// (rows.rs `plan_displacement_keep`), but housing releases (`rebind.rs`
+// `drop_reference` `!origins_housed` / `rebind_death` `!housed` / the
+// exits.rs do-exit site loop) populated `free_keeps`/`rebind_grants`
+// and never extended the set — so a conditionally spared borrower
+// planned NO death at all and its row leaked. The runtime half:
+// `reclaim_lane` spared kept children without `mark_detached` (the
+// planned free_detached returned inertly), and housing a marked row
+// again never cleared the flag (the Probe C re-house UAF genus).
+//
+// Pins below: every face runs clean (both compile lanes, both boolean
+// arms, zero leaks, exact stdout) unless the D5 container wall refuses
+// the compiled lane by design — the wall stays; those pins lock the
+// auto-lane clean run and the compiled-lane refusal verbatim.
+
+const D5_REHOUSE: &str = "possibly-detached returned row \
+     re-enters a container";
+
+#[test]
+fn p0b_m6a_cond_nil_only_runs() {
+    // m6a: the conditional nil-release with NO else-arm store — the
+    // pure housing-release face. Pre-fix: free_except spared r's row
+    // and planned no death for it (1-alloc leak, both lanes).
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local f = function(c)
+  local src = {{ {{1}}, {{2}} }}
+  local r = src[1]
+  if c then src = nil end
+  return r[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_m6a_{tag}_auto"), &program)
+            .expect("the m6a face compiles (auto)");
+        assert_clean(&auto, "2\n");
+        let compiled = build_and_run_compiled(&format!("p0b_m6a_{tag}_compiled"), &program)
+            .expect("the m6a face compiles (compiled)");
+        assert_clean(&compiled, "2\n");
+    }
+}
+
+#[test]
+fn p0b_m6b_cond_rebind_twin_runs() {
+    // the non-nil rebind twin: `src = { {9} }` rebinds over the housing
+    // — the old housing releases through rebind_grants' free_except,
+    // sparing r's row. Same leak genus, same fix, both arms and lanes.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local f = function(c)
+  local src = {{ {{1}}, {{2}} }}
+  local r = src[1]
+  if c then src = {{ {{9}} }} end
+  return r[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_m6b_{tag}_auto"), &program)
+            .expect("the rebind-twin face compiles (auto)");
+        assert_clean(&auto, "2\n");
+        let compiled = build_and_run_compiled(&format!("p0b_m6b_{tag}_compiled"), &program)
+            .expect("the rebind-twin face compiles (compiled)");
+        assert_clean(&compiled, "2\n");
+    }
+}
+
+#[test]
+fn p0b_nested2_nil_join_both_live_runs() {
+    // nested2: the 3-level housing chain (t -> outer -> inner) with the
+    // conditional `t = nil`. Pre-fix: free_except_n spared BOTH
+    // borrower rows and planned no deaths (2-alloc leak). Post-fix:
+    // outer's detached keep-free frees outer's row and spares inner's,
+    // inner's detached death frees it. Both arms, both lanes.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{ {{1}} }} }}
+  local outer = t[0]
+  local inner = outer[0]
+  if c then t = nil end
+  return inner[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_nested2_{tag}_auto"), &program)
+            .expect("the nested2 face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled = build_and_run_compiled(&format!("p0b_nested2_{tag}_compiled"), &program)
+            .expect("the nested2 face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_nested3a_inner_dies_in_do_runs() {
+    // nested3a: the 3-level housing chain with `t = nil` inside the do
+    // — `inner` dies at the do-exit while `outer` survives to the
+    // return read `outer[0][0]`. The t=nil housing release spares both
+    // borrower rows (free_except_n); outer's detached death at the
+    // return frees its row and spares... inner is already dead, so the
+    // keep list carries no inner and outer's tree death takes the
+    // spared rows with it. Both arms, both lanes, zero leaks.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{ {{1}} }} }}
+  local outer = t[0]
+  do
+    local inner = outer[0]
+    if c then t = nil end
+  end
+  return outer[0][0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_nested3a_{tag}_auto"), &program)
+            .expect("the nested3a face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled = build_and_run_compiled(&format!("p0b_nested3a_{tag}_compiled"), &program)
+            .expect("the nested3a face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_nested3b_outer_nil_in_do_runs() {
+    // nested3b — TRIPWIRE 2, the exact UAF face that blocked Card 2:
+    // after the conditional `t = nil` housing release (which spares
+    // BOTH borrower rows and marks them detached), the unconditional
+    // `outer = nil` must emit `free_detached_keep(outer_row, [inner])`
+    // — outer's row was spared-and-detached, its death frees it while
+    // SPARING inner's row (the keep) — and `inner`'s own detached
+    // death at the return then frees the spared row. Pre-Card 2 the
+    // keep-free was planned with no marking channel and the spared row
+    // leaked (or worse, freed out of order). Both arms, both lanes,
+    // zero leaks, exact output.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{ {{1}} }} }}
+  local outer = t[0]
+  local inner = outer[0]
+  if c then t = nil end
+  outer = nil
+  return inner[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_nested3b_{tag}_auto"), &program)
+            .expect("the nested3b face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled = build_and_run_compiled(&format!("p0b_nested3b_{tag}_compiled"), &program)
+            .expect("the nested3b face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_dolocal_housing_spare_runs() {
+    // the 2-level do-local housing spare: the do-local housing (outer)
+    // conditionally releases while inner (declared outside) survives
+    // the do — the do-exit free_except spares inner's row and inner's
+    // fn-exit death frees it. This is the face that pins the exits.rs
+    // hunk (the do-exit site loop's detached-ghost extend). Both arms,
+    // both lanes, zero leaks.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local inner
+  do
+    local outer = {{ {{1}} }}
+    inner = outer[0]
+    if c then outer = nil end
+  end
+  return inner[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_dolocal_spare_{tag}_auto"), &program)
+            .expect("the do-local housing face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled =
+            build_and_run_compiled(&format!("p0b_dolocal_spare_{tag}_compiled"), &program)
+                .expect("the do-local housing face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_program_b_do_exit_spare_runs() {
+    // the REAL 3-level Program B: the do-local `outer` (a borrower of
+    // t's row) dies at the do-exit through the detached-keep channel
+    // (`DoExitFree::release_with_keeps(outer, [inner])`) while `inner`
+    // — declared outside the do — survives it. On the taken arm the
+    // `t = nil` housing release spared both borrower rows and marked
+    // them detached, so outer's do-exit free_detached_keep actually
+    // frees outer's row and re-marks inner's; inner's fn-exit detached
+    // death then frees it. On the untaken arm t still owns the whole
+    // tree and every detached free is inert by the flag. Both arms,
+    // both lanes, zero leaks, exact output.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{ {{1}} }} }}
+  local inner = {{9}}
+  do
+    local outer = t[0]
+    inner = outer[0]
+    if c then t = nil end
+  end
+  return inner[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_program_b_{tag}_auto"), &program)
+            .expect("the Program B face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled = build_and_run_compiled(&format!("p0b_program_b_{tag}_compiled"), &program)
+            .expect("the Program B face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_multi2_cond_channel_runs() {
+    // multi2: two housing channels joined into one borrower (r = t1[0]
+    // / t2[0]), then the unconditional `t1 = nil`. On the taken arm the
+    // release spares r's row (marked detached); on the other arm r's
+    // reg points at t2's row and the detached release is inert by the
+    // flag. Both arms, both lanes, zero leaks, exact output.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local f = function(cond)
+  local t1 = {{ {{1}} }}
+  local t2 = {{ {{2}} }}
+  local r
+  if cond then r = t1[0] else r = t2[0] end
+  t1 = nil
+  return r[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_multi2_{tag}_auto"), &program)
+            .expect("the multi2 face compiles (auto)");
+        assert_clean(&auto, if tag == "true" { "1\n" } else { "2\n" });
+        let compiled = build_and_run_compiled(&format!("p0b_multi2_{tag}_compiled"), &program)
+            .expect("the multi2 face compiles (compiled)");
+        assert_clean(&compiled, if tag == "true" { "1\n" } else { "2\n" });
+    }
+}
+
+#[test]
+fn p0b_retspare_rehouse_local_runs() {
+    // the return-spared row RE-HOUSED into a container in its own
+    // frame: r's row is spared by the conditional `t = nil` (marked
+    // detached by the runtime's reclaim_lane), then re-housed at
+    // `dst[0] = r` / `dst["k"] = r` / `dst = { r }`. The housing store
+    // must CLEAR the stale detached bit (clear_detached_on_house) —
+    // without the clear the row's death would free a row dst still
+    // owns (the banked Probe C mechanism). All three spellings, both
+    // arms, both lanes, zero leaks.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let index_store = format!(
+            "\
+local function f(c)
+  local dst = {{}}
+  local t = {{ {{1}} }}
+  local r = t[0]
+  if c then t = nil end
+  dst[0] = r
+  local b = dst[0]
+  if false then dst[0] = {{2}} end
+  return b[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_retspare_idx_{tag}_auto"), &index_store)
+            .expect("the index re-house face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled =
+            build_and_run_compiled(&format!("p0b_retspare_idx_{tag}_compiled"), &index_store)
+                .expect("the index re-house face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+
+        let skey_store = format!(
+            "\
+local function f(c)
+  local dst = {{}}
+  local t = {{ {{1}} }}
+  local r = t[0]
+  if c then t = nil end
+  dst[\"k\"] = r
+  local b = dst[\"k\"]
+  if false then dst[\"k\"] = {{2}} end
+  return b[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_retspare_skey_{tag}_auto"), &skey_store)
+            .expect("the skey re-house face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled =
+            build_and_run_compiled(&format!("p0b_retspare_skey_{tag}_compiled"), &skey_store)
+                .expect("the skey re-house face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+
+        let ctor_park = format!(
+            "\
+local function f(c)
+  local dst
+  local t = {{ {{1}} }}
+  local r = t[0]
+  if c then t = nil end
+  dst = {{ r }}
+  local b = dst[0]
+  if false then dst[0] = {{2}} end
+  return b[0]
+end
+print({call})
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_retspare_ctor_{tag}_auto"), &ctor_park)
+            .expect("the ctor re-house face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled =
+            build_and_run_compiled(&format!("p0b_retspare_ctor_{tag}_compiled"), &ctor_park)
+                .expect("the ctor re-house face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
+
+#[test]
+fn p0b_retspare_call_rehouse_wall_and_auto() {
+    // the CROSS-FRAME re-house face (`dst[0] = f()` where f's returned
+    // row was spared inside f): the auto lane runs it clean — the
+    // housing store clears the row's detached bit. The compiled lane
+    // refuses by design: the D5 container wall guards a possibly-
+    // detached returned row re-entering a container, and this card
+    // leaves the wall untouched (the Probe C wall pin stays green).
+    // The self-promotion spelling `dst[0] = dst[0][0]` is invalid in
+    // the dialect outright (a {1}-row cannot ride a cell typed for
+    // { {1} } rows — the scalar-kind wall refuses both lanes).
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{1}} }}
+  local r = t[0]
+  if c then t = nil end
+  return r
+end
+local dst = {{}}
+dst[0] = {call}
+local b = dst[0]
+if false then dst[0] = {{2}} end
+print(b[0])
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_retspare_call_{tag}_auto"), &program)
+            .expect("the cross-frame re-house face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        assert_refuses(
+            &format!("p0b_retspare_call_{tag}_compiled"),
+            &program,
+            D5_REHOUSE,
+        );
     }
 }

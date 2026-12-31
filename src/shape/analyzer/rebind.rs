@@ -326,6 +326,28 @@ impl Analyzer {
                 self.own.free_sites.insert(stmt.id());
                 if !keeps.is_empty() {
                     self.own.free_keeps.insert(stmt.id(), keeps.clone());
+                    // the spared-borrower detached marks: the rows the
+                    // keep list spares lose their housing here, so the
+                    // ghosts riding the kept names (plus the Keep::Ghost
+                    // spares themselves) join the detached channel — the
+                    // same extend `plan_displacement_keep` performs for
+                    // displacement spares. Without it the spared
+                    // borrower's own death plans nothing (the m6/m6a
+                    // leak genus: free_except spares the row and no
+                    // death is ever planned for it).
+                    let names: Vec<String> = keeps
+                        .iter()
+                        .filter_map(|k| match k {
+                            super::facts::Keep::Name(n) => Some(n.clone()),
+                            super::facts::Keep::Ghost(_) => None,
+                        })
+                        .collect();
+                    let mut spared = self.keep_name_borrow_ghosts(&names, &release);
+                    spared.extend(keeps.iter().filter_map(|k| match k {
+                        super::facts::Keep::Ghost(g) => Some(*g),
+                        super::facts::Keep::Name(_) => None,
+                    }));
+                    self.lattice.detached_ghosts.extend(spared);
                 }
                 for &r in &roots {
                     self.mark_claimed(r, &claimed_keeps);
@@ -459,8 +481,10 @@ impl Analyzer {
             return Ok(());
         }
         let mut harm: BTreeSet<usize> = BTreeSet::new();
+        let mut release: BTreeSet<usize> = BTreeSet::new();
         let mut keeps: Vec<super::facts::Keep> = Vec::new();
         for &d in &died {
+            release.extend(self.node_release(d));
             harm.extend(self.node_release(d));
             harm.extend(self.harm_set(d));
         }
@@ -490,6 +514,26 @@ impl Analyzer {
         }
         for &d in &died {
             self.mark_claimed(d, &claimed_keeps);
+        }
+        if !keeps.is_empty() {
+            // the spared-borrower detached marks, mirroring
+            // `drop_reference`'s housing-release extend: the rows the
+            // rebind grant's keep list spares lose their housing, so
+            // the ghosts riding the kept names (plus the Keep::Ghost
+            // spares) join the detached channel for their later deaths.
+            let names: Vec<String> = keeps
+                .iter()
+                .filter_map(|k| match k {
+                    super::facts::Keep::Name(n) => Some(n.clone()),
+                    super::facts::Keep::Ghost(_) => None,
+                })
+                .collect();
+            let mut spared = self.keep_name_borrow_ghosts(&names, &release);
+            spared.extend(keeps.iter().filter_map(|k| match k {
+                super::facts::Keep::Ghost(g) => Some(*g),
+                super::facts::Keep::Name(_) => None,
+            }));
+            self.lattice.detached_ghosts.extend(spared);
         }
         self.own
             .rebind_grants

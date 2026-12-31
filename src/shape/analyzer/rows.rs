@@ -592,6 +592,49 @@ impl Analyzer {
         (borrowers.into_iter().map(|(_, n)| n).collect(), hits)
     }
 
+    /// the kept-borrower twin of the displacement hit set: the ghost ids
+    /// among the KEEP NAMES' alias sets whose BASE CLOSURE reaches the
+    /// dying `release` rows. A housing release spares exactly the rows
+    /// its keep list names, so the ghosts riding those names are the
+    /// spared-borrower genus the detached channel tracks. The test is
+    /// the base-closure intersection (`release_descendant_keeps`' own
+    /// descend view), NOT `ghost_borrows_cell`: a borrower read through
+    /// another borrower (`inner = outer[0]`) mints its ghost with the
+    /// INTERMEDIATE ghost as its base, and `ghost_borrows_cell`'s
+    /// recursion refuses to walk through held bases — the closure view
+    /// is what sees the nested borrower. Restricting the scan to the
+    /// keep names keeps a dying borrower's ghost out of the channel:
+    /// its row's death is planned by its own batch at the same point,
+    /// and a marked ghost over a freed row would fatal on the later
+    /// free_detached.
+    pub(super) fn keep_name_borrow_ghosts(
+        &self,
+        names: &[String],
+        release: &BTreeSet<usize>,
+    ) -> Vec<usize> {
+        if release.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<usize> = Vec::new();
+        for n in names {
+            let Ok((_, ts)) = self.resolve(n) else {
+                continue;
+            };
+            for &g in ts.aliases.iter().filter(|s| is_ghost(s)) {
+                let mut closure = BTreeSet::new();
+                self.ghost_base_closure(g, &mut closure);
+                let descends = closure.iter().any(|b| release.contains(b))
+                    || closure.iter().any(|b| {
+                        is_ghost(b) && release.iter().any(|r| is_ghost(r) && self.same_row(*b, *r))
+                    });
+                if descends {
+                    out.push(g);
+                }
+            }
+        }
+        out
+    }
+
     /// cell_borrowers with each borrower's walk-scope depth carried
     /// alongside its name — the (depth, name) identity the caller-side
     /// borrower plan keys on (F7 Stage 2b-1). The loop is

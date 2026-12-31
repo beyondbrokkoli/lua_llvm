@@ -607,6 +607,9 @@ unsafe fn set_core<C: CellRepr>(
         {
             unsafe { reclaim_displaced_child::<C>(tbl, C::from_lane(old), cell, keeps) };
         }
+        if ownership == CellOwnership::OwnedRow {
+            unsafe { clear_detached_on_house::<C>(ownership, cell) };
+        }
         return;
     }
 
@@ -642,6 +645,13 @@ unsafe fn set_core<C: CellRepr>(
             unsafe { drain_parked_run::<C>(tbl) };
             lift_border_after_drain(tbl);
         }
+    }
+    if ownership == CellOwnership::OwnedRow {
+        // the incoming row is housed now: drop a stale detached mark
+        // AFTER every reclaim in the path (a self-promotion store can
+        // mark the incoming row as a kept descendant of the displaced
+        // one — the clear must win)
+        unsafe { clear_detached_on_house::<C>(ownership, cell) };
     }
 }
 
@@ -752,6 +762,20 @@ pub(crate) unsafe fn lane_child(lane: u64) -> Option<*mut AlmTable> {
 
 pub(crate) unsafe fn reclaim_lane(lane: u64, keeps: &[*mut AlmTable]) {
     if let Some(child) = unsafe { lane_child(lane) } {
+        // a kept child spared by a housing free must carry the detached
+        // bit: its housing died under it, so its borrower's later
+        // free_detached is the only death left. free_tbl's own
+        // keeps.contains guard spared it SILENTLY (the m6 leak genus —
+        // the flag stayed 0 and every later free_detached returned
+        // inertly). Check BEFORE any deref: the pointer compare is all
+        // that runs until the header read proves the child live.
+        if keeps.contains(&child) {
+            let raw = unsafe { child.cast::<RawAlmTable>().read() };
+            if header_is_sane(raw.esize, raw.len, raw.mode) {
+                unsafe { mark_detached(child) };
+            }
+            return;
+        }
         unsafe { free_tbl(child, keeps) };
     }
 }
@@ -821,6 +845,26 @@ unsafe fn mark_detached(child: *mut AlmTable) {
     unsafe { (*child).detached = 1 };
 }
 
+/// a housing store takes ownership of the incoming row: a row a
+/// detached-release plan marked (`detached == 1`) that then re-enters a
+/// container must drop the flag, or its next borrower-death
+/// free_detached frees a row the housing parent still owns (the
+/// return-spared re-house face — the same mechanism banked Probe C
+/// exercises). Borrowed handles park nothing they own, so only the
+/// OwnedRow lane clears.
+unsafe fn clear_detached_on_house<C: CellRepr>(ownership: CellOwnership, cell: C) {
+    if ownership != CellOwnership::OwnedRow || C::ESIZE != 8 {
+        return;
+    }
+    let Some(child) = (unsafe { lane_child(cell.to_lane()) }) else {
+        return;
+    };
+    let raw = unsafe { child.cast::<RawAlmTable>().read() };
+    if header_is_sane(raw.esize, raw.len, raw.mode) {
+        unsafe { (*child).detached = 0 };
+    }
+}
+
 pub(crate) fn valid_slot_addr(addr: usize) -> bool {
     #[cfg(all(target_pointer_width = "64", target_arch = "x86_64"))]
     let (raw, is_user_space) = (addr, addr < (1usize << 56));
@@ -853,10 +897,14 @@ unsafe fn set_skey_core<C: CellRepr>(
 ) {
     debug_assert!(is_str_key(key), "skey store outside the reserved range");
     let tbl = unsafe { &mut *t };
-    if let Some(old) = tbl.string_keys_mut().insert(key, cell.to_lane())
+    let old = tbl.string_keys_mut().insert(key, cell.to_lane());
+    if let Some(old) = old
         && ownership == CellOwnership::OwnedRow
     {
         unsafe { reclaim_displaced_child::<C>(tbl, C::from_lane(old), cell, keeps) };
+    }
+    if ownership == CellOwnership::OwnedRow {
+        unsafe { clear_detached_on_house::<C>(ownership, cell) };
     }
 }
 

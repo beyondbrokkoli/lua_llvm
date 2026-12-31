@@ -3946,13 +3946,15 @@ fn own_p3b_do_closure_escape_no_uaf() {
 /// frames (`reg.id == escape.id`, the `$ret#` key's scope `>=` the
 /// outer frame's base), so the outermost statement's drain owns the
 /// single free. MEASURED POST-FIX VERDICT: rc 0, exact stdout, NO
-/// fatal — and the leak census stays 1 on BOTH arms: the w(false)
-/// chain's returned row is still co-housed in h's `t` slot at the
-/// return (no store ran), so its death stays on the CONDITIONAL
-/// detached free, which the runtime correctly skips for a row its
-/// housing never released — the catalogued P2c co-housed residual
-/// (the w(true) chain frees clean; the leak count is exactly 1 per
-/// run either way).
+/// fatal — and the leak census is 0 on BOTH arms since Card 2 (the
+/// housing-release detached-ghost genus): the w(false) chain's
+/// returned row is co-housed in h's `t` slot at the return (no store
+/// ran), its death rides the CONDITIONAL detached free, and the
+/// runtime's two-sided invariant now makes that free fire exactly
+/// when the row is spared-and-unhoused (`reclaim_lane` marks it at
+/// the spare) and inert when it is re-housed (`clear_detached_on_house`
+/// clears the stale bit) — the P2c co-housed residual leaked 1 before
+/// Card 2, runs clean now.
 #[test]
 fn own_p3b_nested_return_anon_cond_check() {
     let root_src = &format!(
@@ -3964,8 +3966,8 @@ fn own_p3b_nested_return_anon_cond_check() {
     assert_eq!(stdout, "1\n1\n", "p3b_p8_root: stdout {stdout:?}");
     assert_eq!(
         leak_of(&stderr),
-        1,
-        "p3b_p8_root: the catalogued co-housed residual: {stderr}"
+        0,
+        "p3b_p8_root: the co-housed residual healed by Card 2's marking: {stderr}"
     );
     assert!(
         !stderr.contains("alm fatal:"),
@@ -3981,8 +3983,8 @@ fn own_p3b_nested_return_anon_cond_check() {
     assert_eq!(stdout, "1\n1\n", "p3b_p8_do: stdout {stdout:?}");
     assert_eq!(
         leak_of(&stderr),
-        1,
-        "p3b_p8_do: the catalogued co-housed residual: {stderr}"
+        0,
+        "p3b_p8_do: the co-housed residual healed by Card 2's marking: {stderr}"
     );
     assert!(!stderr.contains("alm fatal:"), "p3b_p8_do: fatal: {stderr}");
 }

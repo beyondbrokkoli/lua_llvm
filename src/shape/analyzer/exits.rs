@@ -208,6 +208,32 @@ impl Analyzer {
                 if !spare_scoped.is_empty() {
                     keeps.extend(spare_scoped.iter().map(|&g| super::facts::Keep::Ghost(g)));
                 }
+                if !keeps.is_empty() {
+                    // the spared-borrower detached marks at the do-exit
+                    // housing release (the same extend drop_reference
+                    // performs mid-scope): the rows this free_except
+                    // spares lose their housing, so the ghosts riding
+                    // the surviving keep names (plus the Keep::Ghost
+                    // spares) join the detached channel. The keep names
+                    // come from borrowers_of over the SURVIVING scopes
+                    // only, so a dying borrower's ghost never rides the
+                    // channel — its row's death is planned by its own
+                    // batch at this same exit.
+                    let names: Vec<String> = keeps
+                        .iter()
+                        .filter_map(|k| match k {
+                            super::facts::Keep::Name(n) => Some(n.clone()),
+                            super::facts::Keep::Ghost(_) => None,
+                        })
+                        .collect();
+                    let mut spared =
+                        self.keep_name_borrow_ghosts(&names, &self.node_release(*site));
+                    spared.extend(keeps.iter().filter_map(|k| match k {
+                        super::facts::Keep::Ghost(g) => Some(*g),
+                        super::facts::Keep::Name(_) => None,
+                    }));
+                    self.lattice.detached_ghosts.extend(spared);
+                }
                 frees.push(super::facts::DoExitFree::plain(
                     *site,
                     b.name.clone(),

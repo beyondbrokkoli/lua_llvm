@@ -556,10 +556,14 @@ fn p3f_boxed_return_co_housed_counterfactual() {
 }
 
 /// Pin 12: the `(true, false)` arm's catalogued detached residual —
-/// exact stdout, no fatal, `outer` untouched, and exactly ONE leaked
-/// allocation (the flow-joined row's dying-housing keep is unmarked;
-/// see the source comment). Deliberately NOT `leak == 0`: this pin is
-/// the tripwire for the free_except marking primitive.
+/// exact stdout, no fatal, `outer` untouched, and ZERO leaked
+/// allocations. This pin was the tripwire for the free_except marking
+/// primitive: it asserted exactly ONE leaked allocation while
+/// `free_except` spared kept rows silently, with the comment
+/// instructing the flip to 0 when the marking primitive lands. Card 2
+/// is that card (`reclaim_lane` marks the spared row detached, the
+/// death free fires, and `clear_detached_on_house` keeps a re-housed
+/// row's flag honest) — the residual is gone, the flip is asserted.
 #[test]
 fn p3f_boxed_pick_local_detached_residual() {
     let (build_ok, build_err, code, stdout, stderr) = p3f_run(
@@ -578,10 +582,9 @@ fn p3f_boxed_pick_local_detached_residual() {
     );
     assert_eq!(
         leak_of(&stderr),
-        1,
-        "p3f_boxed_pick_local_detached_residual: the catalogued detached \
-         residual is exactly 1 allocation (flip to 0 when free_except \
-         marks kept rows): {stderr}"
+        0,
+        "p3f_boxed_pick_local_detached_residual: the detached residual \
+         is 0 now that free_except marks kept rows (Card 2): {stderr}"
     );
 }
 
