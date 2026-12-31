@@ -700,14 +700,19 @@ print(f())
 // correctness, not a measured lift:
 // * q11a — the same-scope shadow's self-referential RHS is refused by
 //   the front end's scope law (both lanes);
-// * q11b — the do-scoped shadow park compiles but crashes BOTH lanes
-//   at runtime with the exact face pinned below. The no-shadow twins
-//   (park + displace + do-exit through a fresh name) run clean in
-//   both lanes, so the trigger is the shadowing itself — a
-//   name/generation resolution face in the shared ownership layer,
-//   PRE-EXISTING at 11562c4, banked for its own card (adjacent to the
-//   P0b §4b capture-generation desync). This pin locks its exact
-//   current face so its card flips it loudly.
+// * q11b — the do-scoped shadow park compiled but crashed BOTH lanes
+//   at runtime: the lowerer's move-poison replay ran AFTER the
+//   declare loop, so the bare-name poison nulled the just-bound
+//   shadow instead of the moved OUTER binding, and the store plus
+//   the do-exit free rode a null register. Lifted by Card 3a with
+//   two lines: the poison replay now runs before the declare loop
+//   (impl_stmt.rs), and `binding_key` gained the DECL_PENDING skip
+//   `resolve` already had (infer.rs), so the RHS read keys the
+//   binding it shadows — the auto lane's own solve then tombstones
+//   the moved source and plans the displace keeps (the compiled
+//   lane's probe already planned the store keep). The no-shadow
+//   twins (park + displace + do-exit through a fresh name) were
+//   always clean, so the trigger was the shadowing itself.
 
 #[test]
 fn p0c_q11a_same_scope_shadow_park_scope_law() {
@@ -728,9 +733,9 @@ print(f())
 }
 
 #[test]
-fn p0c_q11b_do_shadow_park_banked_face() {
+fn p0c_q11b_do_shadow_park_lifted_compiled() {
     let run = build_and_run_compiled(
-        "p0c_q11b_do_shadow_park",
+        "p0c_q11b_lifted_compiled",
         "\
 local f = function()
   local b = { {1}, {2} }
@@ -744,16 +749,184 @@ end
 print(f())
 ",
     )
-    .expect("the do-shadow park compiles (the face is at runtime)");
-    assert!(
-        !run.ok,
-        "the banked do-shadow-park face flipped loud — its card landed; \
-         re-adjudicate this pin"
+    .expect("the lifted do-shadow park compiles");
+    assert_clean(&run, "2\n");
+}
+
+#[test]
+fn p0c_q11b_do_shadow_park_lifted_auto() {
+    let run = build_and_run_auto(
+        "p0c_q11b_lifted_auto",
+        "\
+local f = function()
+  local b = { {1}, {2} }
+  local r = b[1]
+  do
+    local b = { b }
+    b[0] = { {9} }
+  end
+  return r[0]
+end
+print(f())
+",
+    )
+    .expect("the lifted do-shadow park compiles");
+    assert_clean(&run, "2\n");
+}
+
+#[test]
+fn p0c_q11b_do_shadow_park_keep_receipt() {
+    let ll = dump_llvm_compiled(
+        "p0c_q11b_keep_receipt",
+        "\
+local f = function()
+  local b = { {1}, {2} }
+  local r = b[1]
+  do
+    local b = { b }
+    b[0] = { {9} }
+  end
+  return r[0]
+end
+print(f())
+",
     );
     assert!(
-        run.stderr
-            .contains("attempt to index a nil value (null table row)"),
-        "the banked face drifted: {}",
-        run.stderr
+        ll.contains(KEEP),
+        "the shadow-park displacement must carry its keep \
+         (alm_tbl_set_row_keep)"
     );
+}
+
+// --- the q11b1 leak faces (the Card 3 recon's measured minimums) ---
+//
+// The do-exit free of the shadow-park wrapper was the moved outer
+// subtree's ONLY death plan (the park transferred ownership), so the
+// null register orphaned the whole function's allocation set. The
+// minimal faces pin the lifted behavior at 0 leaks in both lanes:
+// the park-only minimum, the multi-binding cross-park swap (both
+// poisons must hit the OUTER bindings before the shadowing declares
+// take effect), and the multi-binding swap with a surviving outer
+// borrower across the displace store.
+
+#[test]
+fn p0c_q11b1_min_shadow_park_lifted_compiled() {
+    let run = build_and_run_compiled(
+        "p0c_q11b1_min_compiled",
+        "\
+local f = function()
+  local b = { {1}, {2} }
+  do
+    local b = { b }
+  end
+  return 0
+end
+print(f())
+",
+    )
+    .expect("the minimal shadow park compiles");
+    assert_clean(&run, "0\n");
+}
+
+#[test]
+fn p0c_q11b1_min_shadow_park_lifted_auto() {
+    let run = build_and_run_auto(
+        "p0c_q11b1_min_auto",
+        "\
+local f = function()
+  local b = { {1}, {2} }
+  do
+    local b = { b }
+  end
+  return 0
+end
+print(f())
+",
+    )
+    .expect("the minimal shadow park compiles");
+    assert_clean(&run, "0\n");
+}
+
+#[test]
+fn p0c_q11b1_multibind_swap_lifted_compiled() {
+    let run = build_and_run_compiled(
+        "p0c_q11b1_swap_compiled",
+        "\
+local f = function()
+  local a = { {1} }
+  local b = { {2} }
+  do
+    local a, b = { b }, { a }
+  end
+  return 0
+end
+print(f())
+",
+    )
+    .expect("the multi-binding shadow swap compiles");
+    assert_clean(&run, "0\n");
+}
+
+#[test]
+fn p0c_q11b1_multibind_swap_lifted_auto() {
+    let run = build_and_run_auto(
+        "p0c_q11b1_swap_auto",
+        "\
+local f = function()
+  local a = { {1} }
+  local b = { {2} }
+  do
+    local a, b = { b }, { a }
+  end
+  return 0
+end
+print(f())
+",
+    )
+    .expect("the multi-binding shadow swap compiles");
+    assert_clean(&run, "0\n");
+}
+
+#[test]
+fn p0c_q11b1_shadow_borrower_survives_compiled() {
+    let run = build_and_run_compiled(
+        "p0c_q11b1_borrower_compiled",
+        "\
+local f = function()
+  local a = { {1}, {2} }
+  local b = { {3} }
+  local r = a[1]
+  do
+    local a, b = { b }, { a }
+    a[0] = { {9} }
+  end
+  return r[0]
+end
+print(f())
+",
+    )
+    .expect("the multi-binding swap with a surviving borrower compiles");
+    assert_clean(&run, "2\n");
+}
+
+#[test]
+fn p0c_q11b1_shadow_borrower_survives_auto() {
+    let run = build_and_run_auto(
+        "p0c_q11b1_borrower_auto",
+        "\
+local f = function()
+  local a = { {1}, {2} }
+  local b = { {3} }
+  local r = a[1]
+  do
+    local a, b = { b }, { a }
+    a[0] = { {9} }
+  end
+  return r[0]
+end
+print(f())
+",
+    )
+    .expect("the multi-binding swap with a surviving borrower compiles");
+    assert_clean(&run, "2\n");
 }

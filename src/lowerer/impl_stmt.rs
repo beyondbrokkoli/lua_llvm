@@ -154,11 +154,28 @@ impl<'a> IrLowerer<'a> {
                         }
                     }
                 }
+                // the move poisons replay BEFORE the new bindings enter
+                // scope when a poison targets a name this decl shadows:
+                // the poison must null the moved OUTER binding, not the
+                // just-bound shadow that is about to replace the name
+                // (the q11b/q11b1 shadow-park faces). Poisons that name
+                // no declared binding keep their post-declare replay
+                // position byte-for-byte.
+                let shadow_replays = self
+                    .shape
+                    .move_poisons
+                    .get(&stmt.id())
+                    .is_some_and(|srcs| srcs.iter().any(|src| names.iter().any(|n| n == src)));
+                if shadow_replays {
+                    self.null_moves_of(stmt)?;
+                }
                 for (i, (name, (reg, ty, layout))) in names.iter().zip(bindings).enumerate() {
                     let owns = matches!(exprs.get(i), Some(Expr::TableCtor { .. }));
                     self.declare_var(name.clone(), reg, ty, layout, owns)?;
                 }
-                self.null_moves_of(stmt)?;
+                if !shadow_replays {
+                    self.null_moves_of(stmt)?;
+                }
                 self.emit_stmt_temp_frees(stmt)?;
             }
             Stmt::Assignment { name, expr, .. } => {

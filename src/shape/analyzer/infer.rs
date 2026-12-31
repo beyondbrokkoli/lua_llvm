@@ -1640,10 +1640,22 @@ impl Analyzer {
             .enumerate()
             .rev()
             .find_map(|(depth, s)| {
-                s.get(name).map(|b| BindingKey {
-                    depth,
-                    name: name.into(),
-                    generation: b.binding_gen,
+                s.get(name).and_then(|b| {
+                    // DECL_PENDING parity with resolve (mod.rs): a
+                    // same-statement pre-bind placeholder is not a value,
+                    // so a read inside the RHS keys the binding it
+                    // shadows — keying the placeholder itself makes the
+                    // own solve tombstone the shadow's cell, and the
+                    // real bind erases the tombstone before exit (the
+                    // q11b shadow-park face)
+                    if b.shape.aliases.contains(&DECL_PENDING) {
+                        return None;
+                    }
+                    Some(BindingKey {
+                        depth,
+                        name: name.into(),
+                        generation: b.binding_gen,
+                    })
                 })
             })
     }
