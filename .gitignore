@@ -7,6 +7,7 @@ alm_out
 *.md
 !README.md
 !AGENTS.md
+!GLOSSARY.md
 /benches/
 gauntlet_main.lua
 .alm_fast/
