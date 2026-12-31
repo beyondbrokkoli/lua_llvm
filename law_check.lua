@@ -9,7 +9,7 @@
 --             [REPO_ROOT]
 --
 --   default REPO_ROOT: the directory this script lives in
---   --audit         additionally report COMPILE_DIFF_ALLOWED entries no law claims
+--   --audit         additionally report COMPILE_DIFF_XFAIL entries no law claims
 --   --quiet         only problems and the summary
 --   --facts         EXECUTE the law-linked triggers (see below)
 --   --bin P         binary for --facts (else $ALM_BIN, else target/release/alm)
@@ -39,7 +39,7 @@
 -- Verdicts per law:
 --   OK          every trigger resolved (skips noted)
 --   UNENFORCED  no resolvable harness trigger (non-residual law)
---   ROTTED      a scope path, anchor needle, or trigger no longer exists
+--   DORMANT      a scope path, anchor needle, or trigger no longer exists
 --   RESIDUAL    residual law with no live trigger (by design)
 --   SCHEMA      the record itself is malformed
 --
@@ -222,7 +222,7 @@ if not tests_lua then
   os.exit(2)
 end
 
-local CD_ALLOWED, cd_found = extract_string_table(tests_lua, "COMPILE_DIFF_ALLOWED")
+local CD_ALLOWED, cd_found = extract_string_table(tests_lua, "COMPILE_DIFF_XFAIL")
 local CATALOG_IDS, cat_found = extract_catalog_ids(tests_lua)
 
 local function table_len(t)
@@ -275,10 +275,10 @@ local function resolve_trigger(t)
     if type(v) ~= "table" or not v.case or not v.pattern then
       return "fail", "compile_diff needs { case, pattern }"
     end
-    if not cd_found then return "fail", "COMPILE_DIFF_ALLOWED not found in test.lua" end
+    if not cd_found then return "fail", "COMPILE_DIFF_XFAIL not found in test.lua" end
     local pat = CD_ALLOWED[v.case]
     if pat == nil then
-      return "fail", "no COMPILE_DIFF_ALLOWED entry for case '" .. v.case .. "'"
+      return "fail", "no COMPILE_DIFF_XFAIL entry for case '" .. v.case .. "'"
     end
     if pat ~= v.pattern then
       return "fail", "pattern mismatch for '" .. v.case .. "': law says '"
@@ -287,7 +287,7 @@ local function resolve_trigger(t)
     if not exists(path("want_cases/" .. v.case .. ".lua")) then
       return "fail", "want_cases/" .. v.case .. ".lua missing"
     end
-    return "ok", "allowlist entry matches exactly; case present"
+    return "ok", "xfail entry matches exactly; case present"
 
   elseif kind == "case" then
     if type(v) ~= "table" or not v.name or not v.pin or not v.pattern then
@@ -643,14 +643,14 @@ if not ok_cat or type(catalog) ~= "table" or type(catalog.laws) ~= "table" then
   os.exit(2)
 end
 
-local counts = { ok = 0, unenforced = 0, rotted = 0, residual = 0 }
+local counts = { ok = 0, unenforced = 0, dormant = 0, residual = 0 }
 local schema_errors = 0
 local id_seen = {}
 local claimed_diff_cases = {}
 local out = {}
 local function say(s) out[#out + 1] = s end
 
-say(string.format("alm law_check · repo=%s · laws=%d · allowlist entries=%s · dialect laws=%s",
+say(string.format("alm law_check · repo=%s · laws=%d · xfail entries=%s · dialect laws=%s",
   REPO, #catalog.laws,
   cd_found and tostring(table_len(CD_ALLOWED)) or "NOT FOUND",
   cat_found and tostring(table_len(CATALOG_IDS)) or "NOT FOUND"))
@@ -714,8 +714,8 @@ for _, law in ipairs(catalog.laws) do
   -- ---------- rot: scope paths must exist
   for _, p in ipairs(law.scope) do
     if not exists(path(p)) then
-      say("  ROTTED    " .. label .. " — scope path vanished: " .. p)
-      counts.rotted = counts.rotted + 1
+      say("  DORMANT    " .. label .. " — scope path vanished: " .. p)
+      counts.dormant = counts.dormant + 1
       goto next_law
     end
   end
@@ -723,14 +723,14 @@ for _, law in ipairs(catalog.laws) do
   -- ---------- rot: anchors must resolve
   for _, a in ipairs(law.anchors or {}) do
     if type(a) ~= "table" or type(a.file) ~= "string" or type(a.needle) ~= "string" then
-      say("  ROTTED    " .. label .. " — malformed anchor record")
-      counts.rotted = counts.rotted + 1
+      say("  DORMANT    " .. label .. " — malformed anchor record")
+      counts.dormant = counts.dormant + 1
       goto next_law
     end
     if not contains_needle(a.file, a.needle) then
-      say("  ROTTED    " .. label .. " — anchor gone: " .. a.file
+      say("  DORMANT    " .. label .. " — anchor gone: " .. a.file
         .. " no longer contains '" .. a.needle .. "'")
-      counts.rotted = counts.rotted + 1
+      counts.dormant = counts.dormant + 1
       goto next_law
     end
   end
@@ -773,8 +773,8 @@ for _, law in ipairs(catalog.laws) do
   end
 
   if n_fail > 0 then
-    counts.rotted = counts.rotted + 1
-    say("  ROTTED    " .. label .. " — " .. n_fail .. " of "
+    counts.dormant = counts.dormant + 1
+    say("  DORMANT    " .. label .. " — " .. n_fail .. " of "
       .. #law.enforced_by .. " triggers dead:")
     for _, m in ipairs(fail_msgs) do say("      x " .. m) end
   elseif n_ok == 0 then
@@ -793,29 +793,29 @@ for _, law in ipairs(catalog.laws) do
   ::next_law::
 end
 
--- audit: allowlist coverage — entries no law claims
+-- audit: xfail coverage — entries no law claims
 if AUDIT then
   local unclaimed = {}
   for name in pairs(CD_ALLOWED) do
     if not claimed_diff_cases[name] then unclaimed[#unclaimed + 1] = name end
   end
   table.sort(unclaimed)
-  say(string.format("  AUDIT     allowlist coverage: %d/%d entries claimed by a law · %d unclaimed",
+  say(string.format("  AUDIT     xfail coverage: %d/%d entries claimed by a law · %d unclaimed",
     table_len(claimed_diff_cases), table_len(CD_ALLOWED), #unclaimed))
   for _, name in ipairs(unclaimed) do say("      ? " .. name) end
 end
 
 say(string.format(
-  "summary: ok %d · unenforced %d · rotted %d · residual %d · schema-errors %d",
-  counts.ok, counts.unenforced, counts.rotted, counts.residual, schema_errors))
+  "summary: ok %d · unenforced %d · dormant %d · residual %d · schema-errors %d",
+  counts.ok, counts.unenforced, counts.dormant, counts.residual, schema_errors))
 
 print(table.concat(out, "\n"))
 
-local text_failed = counts.rotted > 0 or counts.unenforced > 0 or schema_errors > 0
+local text_failed = counts.dormant > 0 or counts.unenforced > 0 or schema_errors > 0
 
 if FACTS then
   if text_failed or not cd_found then
-    print("facts: skipped — the text pass must be green first (and the allowlist must load)")
+    print("facts: skipped — the text pass must be green first (and the xfail table must load)")
   else
     local f_ok, f_red, f_skip = facts_run(catalog)
     print(table.concat(FACTS_OUTPUT, "\n"))

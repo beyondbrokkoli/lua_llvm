@@ -11,22 +11,22 @@
 --
 -- Ground rules, honored by every entry below:
 --   * A law of kind REFUSAL-LAW *links* to a corpus trigger (a
---     COMPILE_DIFF_ALLOWED entry, a .want refuse pin, an EXPECT_BUILD_FAIL
+--     COMPILE_DIFF_XFAIL entry, a .want refuse pin, an EXPECT_BUILD_FAIL
 --     pin); it never re-implements the refusal.
 --   * Structural laws whose home IS the catalog (telemetry-free rules, ABI
 --     rules, lifecycle contracts, anti-patterns) cite the census / pin
 --     suite that would notice a violation.
 --   * A pattern never names a catch-all: it names its wall's own wording
---     (test.lua's own allowlist law), and law_check requires EQUALITY with
---     the entry in test.lua's COMPILE_DIFF_ALLOWED table.
---   * `anchors` are rot canaries, not enforcement: code text that must
+--     (test.lua's own xfail law), and law_check requires EQUALITY with
+--     the entry in test.lua's COMPILE_DIFF_XFAIL table.
+--   * `anchors` are canaries, not enforcement: code text that must
 --     still exist for the law's statement to still be about reality.
---     Dead anchor => the law is ROTTED and must be re-derived.
+--     Dead anchor => the law is DORMANT and must be re-derived.
 --
 -- Trigger vocabulary (one key per enforced_by entry):
 --   case         = { name=, pin=, pattern= }   -- cases/<name>.lua pin (conf.lua parse_pins grammar)
 --   want         = { name=, directive=, pattern= } -- want_cases/<name>.want directive
---   compile_diff = { case=, pattern= }         -- test.lua COMPILE_DIFF_ALLOWED[case] == pattern (exact)
+--   compile_diff = { case=, pattern= }         -- test.lua COMPILE_DIFF_XFAIL[case] == pattern (exact)
 --   dialect_law  = { id= }                     -- test.lua CATALOG entry id
 --   pin          = { suite=, mentions= }       -- tests/<suite>.rs exists (and contains `mentions` when given)
 --   census       = { file=, suite= }           -- tests/census/<file> + checking suite names it
@@ -39,7 +39,7 @@
 -- src/diag.rs itself, so the catalog cannot name a diagnostic class
 -- the compiler doesn't have.
 --
--- Status: active | residual | rotted. A residual law is kept on record
+-- Status: active | residual | dormant. A residual law is kept on record
 -- after its wall lifted (see `residual-zero-render-absent` for the shape).
 
 local M = {}
@@ -52,7 +52,7 @@ M.meta = {
 }
 
 M.kinds = { "LAW", "ANTI-PATTERN", "CONTRACT", "REFUSAL-LAW", "RESIDUAL" }
-M.statuses = { "active", "residual", "rotted" }
+M.statuses = { "active", "residual", "dormant" }
 
 M.laws = {
 
@@ -89,7 +89,7 @@ M.laws = {
 
   -- ================================================================
   -- Section F7 — the compiled-frame ownership walls (refusal laws)
-  -- Each entry below links to REAL COMPILE_DIFF_ALLOWED entries
+  -- Each entry below links to REAL COMPILE_DIFF_XFAIL entries
   -- (test.lua:2228-2369); law_check verifies pattern EQUALITY.
   -- ================================================================
 
@@ -121,7 +121,7 @@ M.laws = {
       "The displaced rows are the caller's; the unprovable faces still cannot " ..
       "answer them without the interprocedural ownership summaries. The wording is " ..
       "a published interface: f7_w1_summary_pins.rs keeps 'stores into its " ..
-      "parameter' in the message explicitly so the allowlist entries stay valid.",
+      "parameter' in the message explicitly so the xfail entries stay valid.",
     enforced_by = {
       { compile_diff = { case = "param_displace_cond_dyn_key",
                          pattern = "stores into its parameter" } },
@@ -201,7 +201,7 @@ M.laws = {
     statement =
       "A compiled fn cannot return (or alias-return) an env-borrowed table: the " ..
       "refusal names 'is an env-borrowed table' (checker/impl_stmt.rs " ..
-      "note_env_borrowed_table; the allowlist entry matches it unanchored because " ..
+      "note_env_borrowed_table; the xfail entry matches it unanchored because " ..
       "the checker's secondary recovery diagnostic sits above the wall's own line).",
     rationale =
       "The env housing would cross the compiled frame (F7 Ruling 6). The full-stderr " ..
@@ -641,7 +641,7 @@ M.laws = {
     scope = { "test.lua", "tests/f7_w1_summary_pins.rs" },
     statement =
       "A refusal diagnostic's wording is a published interface: .want refuse " ..
-      "patterns and COMPILE_DIFF_ALLOWED entries match exact wall wording " ..
+      "patterns and COMPILE_DIFF_XFAIL entries match exact wall wording " ..
       "(never a catch-all, validated at load), a pin suite may pin the wording " ..
       "itself, and an entry whose wall no longer fires must be deleted in the " ..
       "same patch (STALE).",
@@ -654,12 +654,12 @@ M.laws = {
     enforced_by = {
       { pin = { suite = "test.lua", mentions = "names its wall's own wording" } },
       { pin = { suite = "tests/f7_w1_summary_pins.rs",
-                mentions = "allowlist entries" } },
+                mentions = "xfail entries" } },
       { compile_diff = { case = "captured_owner_rebound",
                          pattern = "is an env%-borrowed table" } },
     },
     anchors = {
-      { file = "test.lua", needle = "local COMPILE_DIFF_ALLOWED = {" },
+      { file = "test.lua", needle = "local COMPILE_DIFF_XFAIL = {" },
       { file = "test.lua", needle = "function validate_pattern" },
     },
     status = "active",

@@ -719,7 +719,7 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
     let mut ok = 0usize;
     let mut b_resolved = 0usize;
     let mut unenforced = 0usize;
-    let mut rotted = 0usize;
+    let mut dormant = 0usize;
     let mut residual = 0usize;
     let mut b_triggers = 0usize;
     let mut diag_laws = 0usize;
@@ -770,13 +770,13 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
         // ---- rot: scope paths and anchors must exist
         for p in &law.scope {
             if !exists(&repo(p)) {
-                problems.push(format!("ROTTED    {label}: scope path vanished: {p}"));
+                problems.push(format!("DORMANT    {label}: scope path vanished: {p}"));
             }
         }
         for (file, needle) in &law.anchors {
             if !contains(file, needle) {
                 problems.push(format!(
-                    "ROTTED    {label}: anchor gone: {file} no longer contains '{needle}'"
+                    "DORMANT    {label}: anchor gone: {file} no longer contains '{needle}'"
                 ));
             }
         }
@@ -810,14 +810,15 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                         "EXPECT_PANIC" => "panic",
                         other => {
                             n_fail += 1;
-                            problems.push(format!("ROTTED    {label}: unknown pin kind '{other}'"));
+                            problems
+                                .push(format!("DORMANT    {label}: unknown pin kind '{other}'"));
                             continue;
                         }
                     };
                     match read(&repo("cases").join(format!("{name}.lua"))) {
                         None => {
                             n_fail += 1;
-                            problems.push(format!("ROTTED    {label}: cases/{name}.lua missing"));
+                            problems.push(format!("DORMANT    {label}: cases/{name}.lua missing"));
                         }
                         Some(text) => {
                             let pins = case_pins(&text);
@@ -826,7 +827,7 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                             } else {
                                 n_fail += 1;
                                 problems.push(format!(
-                                    "ROTTED    {label}: {pin} pin '{pattern}' not pinned verbatim in cases/{name}.lua"
+                                    "DORMANT    {label}: {pin} pin '{pattern}' not pinned verbatim in cases/{name}.lua"
                                 ));
                             }
                         }
@@ -835,14 +836,14 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                 Trig::Pin { suite, mentions } => {
                     if !exists(&repo(suite)) {
                         n_fail += 1;
-                        problems.push(format!("ROTTED    {label}: suite '{suite}' missing"));
+                        problems.push(format!("DORMANT    {label}: suite '{suite}' missing"));
                     } else if let Some(m) = mentions {
                         if contains(suite, m) {
                             n_ok += 1;
                         } else {
                             n_fail += 1;
                             problems.push(format!(
-                                "ROTTED    {label}: suite '{suite}' no longer mentions '{m}'"
+                                "DORMANT    {label}: suite '{suite}' no longer mentions '{m}'"
                             ));
                         }
                     } else {
@@ -854,11 +855,13 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                     if !exists(&repo(file)) {
                         n_fail += 1;
                         problems.push(format!(
-                            "ROTTED    {label}: census snapshot '{file}' missing"
+                            "DORMANT    {label}: census snapshot '{file}' missing"
                         ));
                     } else if !exists(&repo(suite)) {
                         n_fail += 1;
-                        problems.push(format!("ROTTED    {label}: census suite '{suite}' missing"));
+                        problems.push(format!(
+                            "DORMANT    {label}: census suite '{suite}' missing"
+                        ));
                     } else {
                         let stem = Path::new(file)
                             .file_stem()
@@ -869,7 +872,7 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                         } else {
                             n_fail += 1;
                             problems.push(format!(
-                                "ROTTED    {label}: suite '{suite}' no longer reads census kind '{stem}'"
+                                "DORMANT    {label}: suite '{suite}' no longer reads census kind '{stem}'"
                             ));
                         }
                     }
@@ -882,7 +885,7 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                     } else {
                         n_fail += 1;
                         problems.push(format!(
-                            "ROTTED    {label}: lock/{case}.ll missing (store present)"
+                            "DORMANT    {label}: lock/{case}.ll missing (store present)"
                         ));
                     }
                 }
@@ -894,14 +897,14 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
                     } else {
                         n_fail += 1;
                         problems.push(format!(
-                            "ROTTED    {label}: tests/goldens/{store}/{path} missing"
+                            "DORMANT    {label}: tests/goldens/{store}/{path} missing"
                         ));
                     }
                 }
             }
         }
         if n_fail > 0 {
-            rotted += 1;
+            dormant += 1;
         } else if n_ok == 0 && n_skip > 0 {
             // every System-A trigger skipped and no System-B trigger named
             let any_b = law
@@ -929,7 +932,7 @@ fn law_catalog_is_valid_and_system_a_triggers_resolve() {
         b_triggers
     );
     println!(
-        "law_catalog · ok {ok} · B-resolved {b_resolved} · unenforced {unenforced} · rotted {rotted} · residual {residual}"
+        "law_catalog · ok {ok} · B-resolved {b_resolved} · unenforced {unenforced} · dormant {dormant} · residual {residual}"
     );
     assert!(
         problems.is_empty(),

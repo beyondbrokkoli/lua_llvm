@@ -15,7 +15,7 @@
 //!   capture-channel argument, a dynamic-key wildcard, the nested
 //!   passthrough with a hitting claim, the divergent join with a
 //!   hitting claim — must refuse naming its wall (`"stores into its
-//!   parameter"` stays in the message so the 7 remaining allowlist entries
+//!   parameter"` stays in the message so the 7 remaining xfail entries
 //!   in `test.lua` stay valid);
 //! * the nested / alias / gated / divergent pins prove the transitive
 //!   `FnSummary` propagation: `inner`'s store through a parameter fed
@@ -361,7 +361,7 @@ fn f7_w1_lift_fiction_read_borrower_s2b2b() {
     // so the keep's death is the row's only death). Measured before the
     // lift: the W1 refusal; measured at the seal: both lanes print 1
     // with zero leaks. (fn_read_panic is this same shape in the
-    // corpus — its allowlist entry retired with the lift.)
+    // corpus — its xfail entry retired with the lift.)
     assert_clean_both(
         "f7_w1_lift_fiction_read",
         "\
@@ -383,7 +383,7 @@ fn f7_w1_lift_id_arg_s2b2b() {
     // does, and the hidden tail keeps the row. Measured before the
     // lift: the non-identifier-argument wall; measured at the seal:
     // both lanes print 1 with zero leaks. (f1_id_arg_repro is this
-    // same shape in the corpus — its allowlist entry retired with the
+    // same shape in the corpus — its xfail entry retired with the
     // lift.)
     assert_clean_both(
         "f7_w1_lift_id_arg",

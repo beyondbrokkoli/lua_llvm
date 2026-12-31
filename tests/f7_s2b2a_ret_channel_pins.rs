@@ -16,8 +16,8 @@
 //! The lift receipts (all measured on the `wip5` snapshot before this
 //! suite was written; needles and stdout pinned verbatim from those
 //! runs):
-//! * the four W7 return-channel allowlist faces lifted — the compiled
-//!   lane now runs them sound with zero leaks (the allowlist entries
+//! * the four W7 return-channel xfail faces lifted — the compiled
+//!   lane now runs them sound with zero leaks (the xfail entries
 //!   and the `w7_alias_return` law trigger retired in the same seal);
 //! * the attached param-row double-free family (n3 / s9 / g_ret_row,
 //!   the P0d red-ledger faces) runs sound in both lanes;
@@ -191,7 +191,7 @@ const W4_PARK: &str = "parks 'x' into a record field";
 /// summary refusal, so the grounding refusals below pin it too.
 const DIVERGENT: &str = "return paths disagree on row ownership";
 
-// --- the four W7 return-channel lifts (the retired allowlist faces) ---
+// --- the four W7 return-channel lifts (the retired xfail faces) ---
 
 const F1_SWAP: &str = "\
 local a = { {1} }

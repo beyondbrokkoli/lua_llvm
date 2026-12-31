@@ -2205,16 +2205,16 @@ end
 -- lane and a `--compile=compiled` twin — and the twin must reproduce
 -- the auto lane: same stdout bytes, same exit kind, leak == 0 on
 -- both. A compiled refusal where auto accepts is lawful only through
--- COMPILE_DIFF_ALLOWED (case -> refusal pattern): an F6a residual or
+-- COMPILE_DIFF_XFAIL (case -> refusal pattern): an F6a residual or
 -- Ruling with a name, pinned per case, never a silent pardon — and a
 -- pardon the twin no longer needs is reported STALE so the list
 -- shrinks as the walls lift. An ICE or a timeout on the twin is red
--- through every path: an aborting compiler satisfies no allowlist
+-- through every path: an aborting compiler satisfies no xfail entry
 -- (Card 1a). The lane is opt-in — a default run never enters this
 -- block, the matrix machinery above is untouched, and every workdir
 -- and capture file lives under target/compile_diff/, never target/rig.
 --
--- COMPILE_DIFF_ALLOWED: case -> refusal pattern, populated by the
+-- COMPILE_DIFF_XFAIL: case -> refusal pattern, populated by the
 -- Step-1 triage/Batch-2 rulings. Every entry is an `alm: accept` (or
 -- pinned-fatal) case whose compiled twin refuses cleanly through a
 -- named wall: the F6b horizons (Ruling 4's inner-fn-literal ABI,
@@ -2225,7 +2225,7 @@ end
 -- mint). Each pattern names its wall's own wording, never a
 -- catch-all; a case the twin no longer refuses reports STALE so the
 -- entry dies with the wall that justified it.
-local COMPILE_DIFF_ALLOWED = {
+local COMPILE_DIFF_XFAIL = {
     -- F6b Stage 2b · the Ruling 4 lift retired this section's blanket
     -- wall: inner fn literals are full compiled members now. Four
     -- entries went STALE (the twin passes outright — cap_do_flat,
@@ -2388,27 +2388,27 @@ if compile_diff then
   os.execute("rm -rf " .. shq(FAILROOT))
   os.execute("mkdir -p " .. shq(FAILROOT))
 
-  -- the allowlist loads loudly or not at all: a key naming no
+  -- the xfail table loads loudly or not at all: a key naming no
   -- discovered case could never apply (the alm@ precedent), an empty
   -- pattern would match anything, and a pattern that cannot compile
   -- dies at load (the validator's law, not a grade-time surprise)
   local allow_n = 0
-  for name, pat in pairs(COMPILE_DIFF_ALLOWED) do
+  for name, pat in pairs(COMPILE_DIFF_XFAIL) do
     allow_n = allow_n + 1
     local known = false
     for _, n in ipairs(names) do
       if n == name then known = true break end
     end
     if not known then
-      die("compile-diff: COMPILE_DIFF_ALLOWED names no discovered case: " .. name)
+      die("compile-diff: COMPILE_DIFF_XFAIL names no discovered case: " .. name)
     end
     if pat == "" then
-      die("compile-diff: COMPILE_DIFF_ALLOWED[" .. name
+      die("compile-diff: COMPILE_DIFF_XFAIL[" .. name
         .. "]: empty pattern — it would match anything")
     end
     local ok, verr = validate_pattern(pat)
     if not ok then
-      die("compile-diff: COMPILE_DIFF_ALLOWED[" .. name .. "]: invalid pattern /"
+      die("compile-diff: COMPILE_DIFF_XFAIL[" .. name .. "]: invalid pattern /"
         .. pat .. "/ — " .. (verr or ""))
     end
   end
@@ -2493,7 +2493,7 @@ if compile_diff then
     return (first_line(err):gsub("%s+0x%x+.*$", ""))
   end
 
-  -- the allowlist matches the diagnostic the freeze would pin,
+  -- the xfail entry matches the diagnostic the freeze would pin,
   -- across the FULL refusal stderr: a clean refusal may carry a
   -- secondary recovery diagnostic above the wall's own line (the
   -- checker's error-recovery types the failed call ?), and the law
@@ -2501,7 +2501,7 @@ if compile_diff then
   -- is diag_core-normalized (the Error: prefix stripped) and the
   -- pattern is an unanchored find over the joined text.
   local function allow_refuses(name, err)
-    local pat = COMPILE_DIFF_ALLOWED[name]
+    local pat = COMPILE_DIFF_XFAIL[name]
     if not pat then return false end
     local text = {}
     for line in (err .. "\n"):gmatch("(.-)\n") do
@@ -2540,7 +2540,7 @@ if compile_diff then
     if akind == "ran" then
       if cchk.kind == "refuse" then
         if allow_refuses(name, cchk.err) then return nil end
-        return "RED-refuse", "compiled refuses where auto accepts (no allowlist entry): "
+        return "RED-refuse", "compiled refuses where auto accepts (no xfail entry): "
           .. diag_core(cchk.err)
       elseif cchk.kind == "ice" then
         return "RED-ice", "compiled ICEd where auto accepts (exit "
@@ -2570,7 +2570,7 @@ if compile_diff then
       if cchk.kind == "refuse" then
         -- the S3 walls' lawful face: a compile-time refusal that
         -- PREVENTS the pinned death is the wall doing its job —
-        -- lawful through the allowlist, red otherwise.
+        -- lawful through the xfail entry, red otherwise.
         if allow_refuses(name, cchk.err) then return nil end
         return "RED-fatal", "compiled refuses where auto runs a pinned fatal: "
           .. diag_core(cchk.err)
@@ -2630,7 +2630,7 @@ if compile_diff then
   end
 
   print(string.format(
-    "alm compile-diff · %d cases · allowlist %d · twin = --compile=compiled on the default surface",
+    "alm compile-diff · %d cases · xfail %d · twin = --compile=compiled on the default surface",
     #names, allow_n))
 
   local tallies, order = {}, {}
@@ -2672,20 +2672,20 @@ if compile_diff then
       print(string.format("  RED   %s — %s", n, first_line(reason)))
       -- a red case keeps its workdir for inspection, like the rig's
     else
-      if COMPILE_DIFF_ALLOWED[n] and cchk.kind == "refuse" then
+      if COMPILE_DIFF_XFAIL[n] and cchk.kind == "refuse" then
         -- a lawful pardon did its job
-        tally("PASS-allowlisted")
+        tally("PASS-xfailed")
         allow_passes = allow_passes + 1
-        print(string.format("  PASS  %s (allowlisted refusal: %s)", n, diag_core(cchk.err)))
-      elseif COMPILE_DIFF_ALLOWED[n] then
+        print(string.format("  PASS  %s (xfailed refusal: %s)", n, diag_core(cchk.err)))
+      elseif COMPILE_DIFF_XFAIL[n] then
         tally("STALE")
         stales = stales + 1
         write_receipt(n, "STALE",
-          "STALE — the allowlist entry is unneeded: the compiled twin passes outright",
+          "STALE — the xfail entry is unneeded: the compiled twin passes outright",
           acap, ccap)
         index_lines[#index_lines + 1] = string.format(
-          "STALE %s — allowlist entry unneeded: the twin passes outright", n)
-        print(string.format("  STALE %s — allowlist entry unneeded", n))
+          "STALE %s — xfail entry unneeded: the twin passes outright", n)
+        print(string.format("  STALE %s — xfail entry unneeded", n))
       elseif cchk.kind == "refuse" then
         -- the negative law held: both lanes refuse — no pardon involved
         tally("PASS-negative")
@@ -2705,7 +2705,7 @@ if compile_diff then
     local idx = io.open(FAILROOT .. "/index.txt", "w")
     if idx then
       idx:write(string.format(
-        "compile-diff · %d cases · pass %d (%d negative-law · %d allowlisted) · red %d · stale %d\n\n",
+        "compile-diff · %d cases · pass %d (%d negative-law · %d xfailed) · red %d · stale %d\n\n",
         #names, passes, neg_passes, allow_passes, reds, stales))
       for _, line in ipairs(index_lines) do idx:write(line .. "\n") end
       idx:close()
@@ -2714,12 +2714,12 @@ if compile_diff then
 
   local parts = {}
   for _, b in ipairs(order) do
-    if b ~= "PASS" and b ~= "PASS-allowlisted" and b ~= "PASS-negative" and b ~= "STALE" then
+    if b ~= "PASS" and b ~= "PASS-xfailed" and b ~= "PASS-negative" and b ~= "STALE" then
       parts[#parts + 1] = b .. " " .. tallies[b]
     end
   end
   print(string.format(
-    "compile-diff — %d pass (%d negative-law · %d allowlisted) · %d red · %d stale%s — receipts: %s",
+    "compile-diff — %d pass (%d negative-law · %d xfailed) · %d red · %d stale%s — receipts: %s",
     passes, neg_passes, allow_passes, reds, stales,
     #parts > 0 and (" — " .. table.concat(parts, " · ")) or "",
     FAILROOT .. "/index.txt"))

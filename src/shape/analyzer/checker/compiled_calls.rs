@@ -360,7 +360,7 @@ impl Checker {
         // resolved types the register allocator will see.
         //
         // (Option A, F7 P0b wip2): the probe ALWAYS runs — its walls are
-        // the compiled lane's historical first surface (the allowlisted
+        // the compiled lane's historical first surface (the xfailed
         // compiled-lane divergences were minted by these walls
         // preempting check_block), so a probe wall truncates
         // check_block's latent diagnostics before it returns and the
