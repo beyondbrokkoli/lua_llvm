@@ -1517,7 +1517,11 @@ impl<'a> IrLowerer<'a> {
                         } else {
                             Vec::new()
                         };
-                    for f in &keep_frees {
+                    for f in keep_frees
+                        .iter()
+                        .filter(|f| f.detached)
+                        .chain(keep_frees.iter().filter(|f| !f.detached))
+                    {
                         let table = if f.by_site {
                             let Some(&(reg, _)) = self.handles.site_regs.get(&f.site) else {
                                 continue;
@@ -1543,8 +1547,31 @@ impl<'a> IrLowerer<'a> {
                             {
                                 continue;
                             }
-                            if self.claim_block_free(table.id) {
+                            let facts_keeps = self.resolve_keeps(&f.keeps)?;
+                            escape_facts_kept |= escape
+                                .is_some_and(|e| facts_keeps.iter().any(|k| k.id == e.id))
+                                || escape_binding.as_ref().is_some_and(|(en, _)| {
+                                    f.keeps.iter().any(
+                                        |k| matches!(k, crate::shape::Keep::Name(n) if n == en),
+                                    )
+                                });
+                            let mut keeps: Vec<Reg<Ptr>> = escape.iter().copied().collect();
+                            keeps.extend(facts_keeps);
+                            if !escape_keeps.is_empty() {
+                                keeps.extend(escape_keeps.iter().copied());
+                            }
+                            keeps.sort_unstable_by_key(|k| k.id);
+                            keeps.dedup_by_key(|k| k.id);
+                            if keeps.iter().any(|k| k.id == table.id) {
+                                continue;
+                            }
+                            if !self.claim_block_free(table.id) {
+                                continue;
+                            }
+                            if keeps.is_empty() {
                                 self.emit(bridges::table_free_detached(table));
+                            } else {
+                                self.emit(bridges::table_free_detached_keep(table, keeps));
                             }
                             continue;
                         }

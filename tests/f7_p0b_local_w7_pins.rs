@@ -1336,3 +1336,38 @@ print(f())
     .expect("the sibling-row loop face compiles");
     assert_clean(&run, "11\n");
 }
+
+#[test]
+fn p0b_ret_escape_detached_keep_runs() {
+    // the return-escape face: `return inner` escapes a row whose
+    // housing's borrower (outer) dies at the fn exit as a detached
+    // release. The exit-edge fact plans `keeps: inner` — the return
+    // handler's detached branch must carry it (free_detached_keep),
+    // never a keep-less free_detached: keep-less deep-frees the
+    // returned row's housing (a live UAF the runtime quarantine
+    // catches — "presence test on a released row", rc 134), and in the
+    // undisplaced arm the shared exit sequence freed the housed row
+    // first ("release of an already released row", rc 134). Both
+    // booleans, both compile lanes, zero leaks, exact output.
+    for (tag, call) in [("true", "f(true)"), ("false", "f(false)")] {
+        let program = format!(
+            "\
+local function f(c)
+  local t = {{ {{ {{1}} }} }}
+  local outer = t[0]
+  local inner = outer[0]
+  if c then t[0] = {{ {{2}} }} end
+  return inner
+end
+local r = {call}
+print(r[0])
+"
+        );
+        let auto = build_and_run_auto(&format!("p0b_ret_escape_{tag}_auto"), &program)
+            .expect("the return-escape face compiles (auto)");
+        assert_clean(&auto, "1\n");
+        let compiled = build_and_run_compiled(&format!("p0b_ret_escape_{tag}_compiled"), &program)
+            .expect("the return-escape face compiles (compiled)");
+        assert_clean(&compiled, "1\n");
+    }
+}
