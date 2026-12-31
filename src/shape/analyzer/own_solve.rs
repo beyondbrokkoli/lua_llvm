@@ -85,6 +85,14 @@ pub enum BorrowSource {
     Param(usize),
 }
 
+/// the Stage 2b-2b inline forwarding remap's outcome: the whole-table
+/// alias re-anchors through the forwarded param cell; the slot borrow
+/// re-anchors through a `Slot` source carrying the forwarded lane
+enum ForwardedRet {
+    Alias(CellId),
+    Slot(AllocId, SlotLane),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExprVal {
     pub own: OwnState,
@@ -1083,10 +1091,28 @@ impl<'a> Solver<'a> {
                 if matches!(effects.ret, RetEffect::Fresh(_)) {
                     acc.fresh_allocs.extend(effects.ret_allocs.iter().copied());
                 }
+                // Stage 2b-2b: the inline forwarding remap (the shape
+                // lane's Forwarding/ArgMap twin). A forwarded param-row
+                // summary re-anchors on THIS instance's param when the
+                // forwarded argument is the instance's own param cell —
+                // without it the forwarded borrow degrades to `Unknown`,
+                // the chained summary dies, and the mid(t) -> g(t) keep
+                // never plans.
+                let mut own = effects.ret.own_state();
+                let mut source_cell = None;
+                match self.forwarded_ret_remap(&effects.ret, &arg_vals) {
+                    Some(ForwardedRet::Alias(src)) => source_cell = Some(src),
+                    Some(ForwardedRet::Slot(alloc, lane)) => {
+                        let mut sources = std::collections::BTreeSet::new();
+                        sources.insert(BorrowSource::Slot { alloc, lane });
+                        own = OwnState::Borrowed(sources);
+                    }
+                    None => {}
+                }
                 ExprVal {
-                    own: effects.ret.own_state(),
+                    own,
                     allocs: effects.ret_allocs.clone(),
-                    source_cell: None,
+                    source_cell,
                     closure_faces: effects.ret_closure_faces.clone(),
                 }
             }
@@ -1397,6 +1423,32 @@ impl<'a> Solver<'a> {
             let cval = state.cells.get(cell)?;
             cval.allocs.contains(alloc).then_some(*param)
         })
+    }
+
+    /// the Stage 2b-2b inline forwarding remap: does this call's ret
+    /// effect re-anchor on the CURRENT instance's own param? `AliasOfParam`
+    /// re-anchors through the forwarded argument's param cell (the
+    /// whole-table alias face); `BorrowOfParamSlot` re-anchors through a
+    /// `Slot` borrow source carrying the forwarded lane. Both require the
+    /// forwarded argument's `source_cell` to BE one of this instance's
+    /// param cells — a local or an upval never remaps.
+    fn forwarded_ret_remap(&self, ret: &RetEffect, args: &[ExprVal]) -> Option<ForwardedRet> {
+        match ret {
+            RetEffect::AliasOfParam(p) => {
+                let arg = args.get(*p)?;
+                let src = arg.source_cell?;
+                self.param_cells.get(&src)?;
+                Some(ForwardedRet::Alias(src))
+            }
+            RetEffect::BorrowOfParamSlot { param, lane } => {
+                let arg = args.get(*param)?;
+                let src = arg.source_cell?;
+                self.param_cells.get(&src)?;
+                let alloc = *arg.allocs.iter().next()?;
+                Some(ForwardedRet::Slot(alloc, lane.clone()))
+            }
+            _ => None,
+        }
     }
 
     fn record_point_state(&self, point: PointId, state: &PointState, acc: &mut Acc) {

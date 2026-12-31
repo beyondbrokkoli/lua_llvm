@@ -158,6 +158,18 @@ pub(super) struct CheckCtx {
     pub root_returned: BTreeSet<String>,
     pub ret_origin: BTreeMap<NodeId, crate::shape::RetOrigin>,
     pub call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
+    /// Stage 2b-2b: the pure-passthrough summaries (fn -> the single
+    /// grounded param's index), verified against
+    /// `ret_origin == ParamRowAttached` and empty displace keys
+    pub pure_passthrough: BTreeMap<NodeId, usize>,
+    /// Stage 2b-2b: the pure attached param-row reads (fn -> param
+    /// index -> read keys), verified the same way — the W1
+    /// call-result-borrower lift's and the FrameBorrowProbe's summary
+    pub ret_param_reads: BTreeMap<NodeId, ParamReads>,
+    /// Stage 2b-2b: the walk's chain-resolved call-arg sites
+    /// `(call id, arg position)` — the widened W1 non-identifier-arg
+    /// face requires the marker AND the Checker's own re-verification
+    pub passthrough_claim_sites: BTreeSet<(NodeId, usize)>,
 }
 
 pub(super) struct CheckFacts {
@@ -198,7 +210,15 @@ pub(super) struct CheckFacts {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+use super::RetReadKey;
+
 pub(super) type BindingCoord = (Option<NodeId>, usize, String);
+
+/// the read keys of a verified attached ret summary (Stage 2b-2b):
+/// param index -> the key KINDS (`RetReadKey`) — the own lane emits
+/// the exact `SlotLane` from them and the FrameBorrowProbe spells the
+/// exact key
+pub(super) type ParamReads = BTreeMap<usize, BTreeSet<RetReadKey>>;
 
 /// a call site whose W1 wall was suppressed pending the fold's
 /// component-wide verdict: the borrower backing, the hitting keys, and
@@ -252,6 +272,11 @@ pub(super) struct Checker {
     body_checked: BTreeSet<NodeId>,
     fn_summaries: BTreeMap<NodeId, FnSummary>,
     call_result_locals: BTreeSet<(usize, String)>,
+    /// Stage 2b-2b: the tracked passthrough locals — call results whose
+    /// callee is a verified pure passthrough. The W1 fail-closed guard
+    /// exempts them (their rows answer through the base's effective
+    /// sites); a non-passthrough rebind retires the entry
+    passthrough_locals: BTreeSet<(usize, String)>,
     call_result_origins: BTreeMap<(usize, String), crate::shape::RetOrigin>,
     frame_row_borrows: BTreeMap<(String, String), BTreeSet<(usize, String)>>,
     /// the borrowers a same-scope re-decl shadowed out while a closure

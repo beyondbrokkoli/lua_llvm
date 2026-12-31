@@ -1,6 +1,7 @@
+use super::super::RetReadKey;
 use super::super::constraints::UnknownStore;
 use super::type_helpers::{body_has_valued_return, key_spelling};
-use super::{Checker, FnSummary, ParamFate, ReturnCtx, W1LiftCandidate};
+use super::{Checker, FnSummary, ParamFate, ParamReads, ReturnCtx, W1LiftCandidate};
 use crate::ast::{CtorKey, Expr, Loc, NodeId, Stmt};
 use crate::diag::Diagnostic;
 use crate::shape::join_ty;
@@ -170,9 +171,52 @@ impl Checker {
                 {
                     self.merge_param_fate(cfn, k, fn_ptr, i);
                 }
-                let Expr::Identifier { name: aname, .. } = arg else {
+                // Stage 2b-2b: the argument face accepts a plain
+                // identifier AND a verified pure-passthrough chain
+                // (`f(id(a))`, `f(id(id(a)))`) — root callers only (the
+                // 2b-1 gate keeps compiled bodies walled), the walk's
+                // chain marker AND this Checker's own per-hop
+                // re-verification must both hold
+                let arg_is_identifier = matches!(arg, Expr::Identifier { .. });
+                let arg_ident: Option<String> = match arg {
+                    Expr::Identifier { name, .. } => Some(name.clone()),
+                    _ => {
+                        if self.checking_compiled.is_none()
+                            && self.ctx.passthrough_claim_sites.contains(&(expr.id(), i))
+                            && let Some(base) = self.verified_passthrough_base(arg)
+                        {
+                            Some(base)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let Some(aname) = arg_ident.as_deref() else {
                     return Err(w1_refusal(name, p));
                 };
+                // the fail-closed guard (F7 Stage 2b-2b, the P-multi-id
+                // defense): a call-result argument whose origin is
+                // neither FreshOwned nor a tracked passthrough local is
+                // a displacement the plan cannot name — refuse
+                // unconditionally (Oversight fix 1e: the claim-maps
+                // conjunct is GONE — a conditional merge of FreshOwned +
+                // pick must not slip through on make_fresh's claims; the
+                // pre-patch face stayed silent and lowered keepless)
+                let arg_depth = self.bind_depth_of(aname);
+                if arg_is_identifier
+                    && self
+                        .call_result_locals
+                        .contains(&(arg_depth, aname.to_string()))
+                    && !self
+                        .call_result_origins
+                        .get(&(arg_depth, aname.to_string()))
+                        .is_some_and(|o| *o == crate::shape::RetOrigin::FreshOwned)
+                    && !self
+                        .passthrough_locals
+                        .contains(&(arg_depth, aname.to_string()))
+                {
+                    return Err(w1_refusal(name, p));
+                }
                 if let Some(cfn) = self.checking_compiled
                     && self
                         .ctx
@@ -355,6 +399,11 @@ impl Checker {
                 .copied()
                 .unwrap_or(crate::shape::RetOrigin::Mixed),
             call_origins,
+            self.ctx.pure_passthrough.clone(),
+            self.ctx.ret_param_reads.clone(),
+            self.call_fns.clone(),
+            self.divergent_calls.clone(),
+            self.ctx.index_base,
         );
         for stmt in body {
             let _ = walk_stmts(&mut borrow_probe, std::slice::from_ref(stmt));
@@ -888,6 +937,44 @@ impl Checker {
         hits
     }
 
+    /// the Checker-side re-verification of a pure-passthrough chain
+    /// argument (F7 Stage 2b-2b): every hop's callee is a
+    /// summary-verified pure passthrough (`ret_origin ==
+    /// ParamRowAttached`, empty displace/may-displace keys for the
+    /// grounded param, a single returned param — `pure_passthrough`)
+    /// with a compiled home, and the chain terminates on a plain
+    /// identifier. Returns the base identifier's name.
+    fn verified_passthrough_base(&self, arg: &Expr) -> Option<String> {
+        let Expr::Call { callee, args, .. } = arg else {
+            return None;
+        };
+        let Expr::Identifier { name: cname, .. } = callee.as_ref() else {
+            return None;
+        };
+        let ptr = self.compiled_fn_home(cname)?;
+        let i = *self.ctx.pure_passthrough.get(&ptr)?;
+        if self.ctx.ret_origin.get(&ptr) != Some(&crate::shape::RetOrigin::ParamRowAttached) {
+            return None;
+        }
+        let params = self.fn_defs.get(&ptr)?.params.clone();
+        let p = params.get(i)?;
+        let displace_empty = |m: Option<&BTreeSet<Option<i64>>>| m.is_none_or(|ks| ks.is_empty());
+        if !displace_empty(self.ctx.fn_displace_params.get(&ptr).and_then(|m| m.get(p)))
+            || !displace_empty(
+                self.ctx
+                    .fn_may_displace_params
+                    .get(&ptr)
+                    .and_then(|m| m.get(p)),
+            )
+        {
+            return None;
+        }
+        match args.get(i)? {
+            Expr::Identifier { name, .. } => Some(name.clone()),
+            nested => self.verified_passthrough_base(nested),
+        }
+    }
+
     /// the local lift predicate for one call site (F7 Stage 2b-1). Every
     /// condition here is site-local; the component-wide verdict (no
     /// addr-taken / divergent callee anywhere in the dispatch relation)
@@ -1028,11 +1115,20 @@ impl Checker {
         {
             return false;
         }
-        // the borrower is not a call-result binding (a returned row,
-        // `r = g(a)`): the return channel is 2b-2's ret-summary work —
-        // fn_read_panic and its fiction-read twin stay walled this arc
-        // (the sealed 15-cluster split)
-        if self.call_result_locals.contains(&(*depth, bname.clone())) {
+        // the call-result borrower face (F7 Stage 2b-2b): a returned
+        // row lifts ONLY when its origin is `ParamRowAttached` — the
+        // caller mints NO death for it (the ret-death contract's None
+        // arm, impl_compiled.rs), so the keep's death is the row's
+        // ONLY death. FreshOwned/LocalHousingTransfer carry a plain-free
+        // death, ParamRowDisplaced a detached one, Mixed is
+        // unverifiable — all stay walled (the swap idiom's double-free
+        // face)
+        if self.call_result_locals.contains(&(*depth, bname.clone()))
+            && !self
+                .call_result_origins
+                .get(&(*depth, bname.clone()))
+                .is_some_and(|o| *o == crate::shape::RetOrigin::ParamRowAttached)
+        {
             return false;
         }
         // the borrower is not returned from the enclosing body (the
@@ -1203,6 +1299,19 @@ struct FrameBorrowProbe {
     /// call expr id -> the callee's return-origin classification: the
     /// D5 container guard reads it for direct call values
     call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
+    /// Stage 2b-2b: the verified pure-passthrough summaries (fn -> the
+    /// grounded param index) and pure attached param-row reads (fn ->
+    /// param index -> shifted read keys) — the compiled∪divergent
+    /// unified predicate's summaries
+    passthrough: BTreeMap<NodeId, usize>,
+    param_reads: BTreeMap<NodeId, ParamReads>,
+    /// the call-site -> single-callee map and the divergent dispatches
+    /// (the Checker's own registries at probe-build time)
+    probe_call_fns: BTreeMap<NodeId, BTreeSet<NodeId>>,
+    probe_divergent: BTreeMap<NodeId, Vec<NodeId>>,
+    /// the surface's index base — the summaries' shifted keys map back
+    /// to the probe's AST key spellings through it
+    index_base: i64,
 }
 
 impl FrameBorrowProbe {
@@ -1217,6 +1326,11 @@ impl FrameBorrowProbe {
         decl_tys: BTreeMap<(NodeId, String), Ty>,
         origin: crate::shape::RetOrigin,
         call_origins: BTreeMap<NodeId, crate::shape::RetOrigin>,
+        passthrough: BTreeMap<NodeId, usize>,
+        param_reads: BTreeMap<NodeId, ParamReads>,
+        probe_call_fns: BTreeMap<NodeId, BTreeSet<NodeId>>,
+        probe_divergent: BTreeMap<NodeId, Vec<NodeId>>,
+        index_base: i64,
     ) -> Self {
         let mut seed = BTreeMap::new();
         for (p, ty) in params.iter().zip(arg_tys.iter()) {
@@ -1271,6 +1385,11 @@ impl FrameBorrowProbe {
             decl_tys,
             origin,
             call_origins,
+            passthrough,
+            param_reads,
+            probe_call_fns,
+            probe_divergent,
+            index_base,
         }
     }
 
@@ -1483,7 +1602,88 @@ impl FrameBorrowProbe {
                     self.note_borrow(obj, &format!("s:{name}"), borrower, borrower_ty);
                 (kind, roots, None, None)
             }
-            Expr::Call { .. } => {
+            Expr::Call { args, .. } => {
+                // Stage 2b-2b: the compiled∪divergent unified predicate.
+                // A pure passthrough SHARES the grounded argument's
+                // identity (no move, no graft — both names stay live and
+                // answer through the same RootPaths); a pure attached
+                // param-row read records the result binding as a
+                // borrower of the argument's slot, so a later
+                // displacement of that slot plans its keep (Hazard #20).
+                // Everything else keeps the isolated call-root face.
+                let targets: Option<Vec<NodeId>> =
+                    if let Some(ts) = self.probe_divergent.get(&expr.id()) {
+                        Some(ts.clone())
+                    } else {
+                        self.probe_call_fns.get(&expr.id()).and_then(|ts| {
+                            if ts.len() == 1 {
+                                Some(ts.iter().copied().collect())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                if let Some(targets) = targets
+                    && !targets.is_empty()
+                {
+                    // the passthrough face: every target passes through
+                    // the SAME arg position
+                    let pass: Option<Vec<usize>> = targets
+                        .iter()
+                        .map(|t| self.passthrough.get(t).copied())
+                        .collect();
+                    if let Some(idx) = pass
+                        && let Some(&first) = idx.first()
+                        && idx.iter().all(|&x| x == first)
+                        && let Some(arg) = args.get(first)
+                    {
+                        let (kind, roots, init_ty, _src_origin) =
+                            self.classify_init(arg, borrower, borrower_ty);
+                        let call_origin = self.call_origins.get(&expr.id()).copied();
+                        return (kind, roots, init_ty, call_origin);
+                    }
+                    // the attached param-row read face: every target
+                    // reads the SAME param position; the keys join
+                    // (singleton concrete, otherwise the "?" wildcard)
+                    let reads: Option<Vec<&ParamReads>> =
+                        targets.iter().map(|t| self.param_reads.get(t)).collect();
+                    if let Some(rs) = reads
+                        && !rs.is_empty()
+                    {
+                        let param = rs[0].keys().next().copied();
+                        if let Some(p) = param
+                            && rs.iter().all(|m| m.len() == 1 && m.contains_key(&p))
+                            && let Some(arg) = args.get(p)
+                        {
+                            let mut keys: BTreeSet<RetReadKey> = BTreeSet::new();
+                            for m in &rs {
+                                keys.extend(m[&p].iter().cloned());
+                            }
+                            // Oversight fix 5: the summaries carry the
+                            // SHIFTED key (`const_key_value` = raw −
+                            // index_base), so the probe's AST spelling
+                            // (what key_spelling produces on the store
+                            // side) is shifted + index_base — the old
+                            // `k - index_base` was sign-inverted and
+                            // only matched at the default base 0
+                            let kspel = match keys.iter().next() {
+                                Some(RetReadKey::Int(k)) if keys.len() == 1 => {
+                                    format!("{}", k + self.index_base)
+                                }
+                                Some(RetReadKey::Str(s)) if keys.len() == 1 => {
+                                    format!("s:{s}")
+                                }
+                                _ => "?".to_string(),
+                            };
+                            let (kind, roots) =
+                                self.note_borrow(arg, &kspel, borrower, borrower_ty);
+                            if !matches!(kind, FrameKind::Other) {
+                                let call_origin = self.call_origins.get(&expr.id()).copied();
+                                return (kind, roots, None, call_origin);
+                            }
+                        }
+                    }
+                }
                 let mut roots = BTreeSet::new();
                 roots.insert(RootPath {
                     root: self.alloc_call_root(),

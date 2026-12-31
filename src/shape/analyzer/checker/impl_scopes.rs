@@ -83,6 +83,11 @@ impl Checker {
         // same-named borrower is a fresh, uncaptured binding
         self.captured_shadowed_borrows.retain(|(d, _)| *d < closed);
         self.call_result_locals.retain(|(d, _)| *d < closed);
+        // Oversight fix 1c: the passthrough exemption dies with its
+        // scope too — a closed inner block's tracked passthrough local
+        // must not exempt a sibling block's same-named binding from the
+        // fail-closed guard
+        self.passthrough_locals.retain(|(d, _)| *d < closed);
     }
 
     pub(super) fn flow_coord_read(&self, name: &str) -> BindingCoord {

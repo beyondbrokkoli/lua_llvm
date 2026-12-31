@@ -936,6 +936,27 @@ impl Analyzer {
                 };
                 let params = self.fn_params.get(&fn_ptr).cloned().unwrap_or_default();
                 let stored_params = self.fn_store_params.get(&fn_ptr).cloned();
+                // Stage 2b-2b: the param-cell-ghost base extension is
+                // gated on stored ∪ forwarded (the Finding-2 ghost set's
+                // exact population, functions.rs:298-303) — a
+                // forwarded-only param's cell ghost must feed its real
+                // bases at the call site or the chained ret-read fiction
+                // resolves to nothing
+                let forwarded_params = self.fn_forwarded_params.get(&fn_ptr).cloned();
+                let ghost_params = {
+                    let mut g = stored_params.clone().unwrap_or_default();
+                    g.extend(forwarded_params.iter().flatten().cloned());
+                    if g.is_empty() { None } else { Some(g) }
+                };
+                // Stage 2b-2b: a pure-passthrough call's result answers
+                // through its grounded argument's effective sites —
+                // recorded for the let-bound spellings (`local x =
+                // id(a)`) and the chain resolution
+                if let Some(i) = self.pure_passthrough_param(fn_ptr)
+                    && let Some(sites) = args.get(i).and_then(|a| self.effective_arg_sites(a))
+                {
+                    self.call_passthrough_sites.insert(expr.id(), sites);
+                }
                 let moved_params = self.fn_moved_params.get(&fn_ptr).cloned();
                 let displaced_params = self.fn_displace_params.get(&fn_ptr).cloned();
                 let may_displace_params = self.fn_may_displace_params.get(&fn_ptr).cloned();
@@ -1064,15 +1085,38 @@ impl Analyzer {
                     }
                 }
                 for (i, a) in args.iter().enumerate() {
-                    if let Expr::Identifier { name: n, .. } = a {
-                        if stored_params
+                    // Stage 2b-2b: the claim face accepts a plain
+                    // identifier argument AND a verified pure-passthrough
+                    // chain (`f(id(a))`, `f(id(id(a)))`) — the chain
+                    // resolves to its underlying identifier, the claim
+                    // records against the base's effective sites, and the
+                    // (call, pos) marker tells the Checker the face was
+                    // chain-verified
+                    let arg_ident: Option<String> = match a {
+                        Expr::Identifier { name, .. } => Some(name.clone()),
+                        _ => {
+                            let chain = self.passthrough_chain_of(a);
+                            if chain.is_some() {
+                                self.passthrough_claim_sites.insert((expr.id(), i));
+                            }
+                            chain.map(|(base, _)| base)
+                        }
+                    };
+                    if let Some(arg_ident) = arg_ident {
+                        let n: &str = arg_ident.as_str();
+                        if ghost_params
                             .as_ref()
                             .is_some_and(|s| params.get(i).is_some_and(|p| s.contains(p)))
                         {
                             let arg_aliases: BTreeSet<usize> = self
-                                .resolve(n)
+                                .walk
+                                .resolve_binding(n)
                                 .map(|(_, b)| {
-                                    b.aliases.iter().copied().filter(|s| !is_root(s)).collect()
+                                    let mut s: BTreeSet<usize> =
+                                        b.shape.aliases.iter().copied().collect();
+                                    s.extend(b.passthrough_sites.iter().copied());
+                                    s.retain(|site| !is_root(site));
+                                    s
                                 })
                                 .unwrap_or_default();
                             let p_name = params.get(i).cloned().unwrap_or_default();
@@ -1111,7 +1155,7 @@ impl Analyzer {
                                 self.fn_moved_params
                                     .entry(cur_fn)
                                     .or_default()
-                                    .insert(n.clone());
+                                    .insert(n.to_string());
                             }
                             if let Ok((_, bind)) = self.resolve(n)
                                 && bind.aliases.contains(&BOUNDARY_ROOT)
@@ -1139,8 +1183,16 @@ impl Analyzer {
                             claim_keys.extend(keys.iter().copied());
                         }
                         if !claim_keys.is_empty()
-                            && let Ok((_, arg_bind)) = self.resolve(n)
+                            && let Ok((_, arg_bind_full)) = self.walk.resolve_binding(n)
                         {
+                            // the claim reads the argument's EFFECTIVE
+                            // sites: `aliases ∪ passthrough_sites` — a
+                            // let-bound passthrough local (`local x =
+                            // id(a); f(x)`) answers through its base
+                            let mut arg_bind = arg_bind_full.shape;
+                            arg_bind
+                                .aliases
+                                .extend(arg_bind_full.passthrough_sites.iter().copied());
                             let p_name = params.get(i).cloned().unwrap_or_default();
                             // the shadowed-out registry's backing (F7 P0
                             // Finding 1): keys a captured shadowed binding
@@ -1439,12 +1491,28 @@ impl Analyzer {
                             let Some(pos) = params.iter().position(|x| x == p) else {
                                 continue;
                             };
-                            let Some(Expr::Identifier { name: n, .. }) = args.get(pos) else {
+                            let ret_arg: Option<String> = match args.get(pos) {
+                                Some(Expr::Identifier { name, .. }) => Some(name.clone()),
+                                Some(a) => {
+                                    // Stage 2b-2b: the fiction-read mint
+                                    // accepts a pure-passthrough chain
+                                    // argument (`r = g(id(a))`) — the
+                                    // ghost grounds in the chain-resolved
+                                    // base's effective sites
+                                    self.passthrough_chain_of(a).map(|(base, _)| base)
+                                }
+                                None => None,
+                            };
+                            let Some(n) = ret_arg else {
                                 continue;
                             };
-                            let Ok((_, arg_bind)) = self.resolve(n) else {
+                            let Ok((_, arg_bind_full)) = self.walk.resolve_binding(&n) else {
                                 continue;
                             };
+                            let mut arg_bind = arg_bind_full.shape;
+                            arg_bind
+                                .aliases
+                                .extend(arg_bind_full.passthrough_sites.iter().copied());
                             let bases: BTreeSet<usize> = arg_bind
                                 .aliases
                                 .iter()
@@ -1452,6 +1520,21 @@ impl Analyzer {
                                 .filter(|s| !is_root(s))
                                 .collect();
                             if bases.is_empty() {
+                                continue;
+                            }
+                            // Stage 2b-2b: the fiction mint grounds only
+                            // when the bases reach REAL sites. An
+                            // all-ghost bases set (a forwarded param's
+                            // cell ghost with no birth) has no birth site
+                            // to register — the minted ghost would present
+                            // the result as a row the lattice cannot see,
+                            // and parking it trips the unproven-key wall
+                            // ahead of the ret-summary verdict. The
+                            // chain's precision is not lost: the
+                            // forwarding-propagated read keys re-ground
+                            // the mint at the ROOT call, where the bases
+                            // are the caller's real sites.
+                            if bases.iter().all(is_ghost) {
                                 continue;
                             }
                             let mut row_ty = Pending;
@@ -1472,8 +1555,20 @@ impl Analyzer {
                                     }
                                 });
                                 for &s in &bases {
-                                    row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
-                                    self.lattice.needed[s] = true;
+                                    // Stage 2b-2b (the 2^63 walk panic):
+                                    // a forwarded param's binding aliases
+                                    // carry its param-cell GHOST — the
+                                    // ghost routes through
+                                    // `ghost_row_elem` (the read path's
+                                    // own pattern, infer.rs:421-428),
+                                    // never `site_elem`/`needed` (both
+                                    // are real-site Vecs)
+                                    if is_ghost(&s) {
+                                        row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
+                                    } else {
+                                        row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
+                                        self.lattice.needed[s] = true;
+                                    }
                                     lineage.entry(s).or_insert((n.clone(), 1));
                                 }
                                 if let Some(kk) = k {
@@ -1884,4 +1979,51 @@ pub(super) fn body_has_call(stmts: &[Stmt]) -> bool {
     let mut v = HasCall(false);
     let _ = crate::visit::walk_stmts(&mut v, stmts);
     v.0
+}
+
+impl Analyzer {
+    /// the effective sites an argument answers through (Stage 2b-2b):
+    /// an identifier contributes `aliases ∪ passthrough_sites`, a pure
+    /// passthrough call chain contributes its chain-resolved sites,
+    /// root-filtered. Anything else resolves to nothing.
+    pub(super) fn effective_arg_sites(&self, arg: &Expr) -> Option<BTreeSet<usize>> {
+        match arg {
+            Expr::Identifier { name, .. } => {
+                let (_, bind) = self.walk.resolve_binding(name).ok()?;
+                let mut sites: BTreeSet<usize> = bind.shape.aliases.iter().copied().collect();
+                sites.extend(bind.passthrough_sites.iter().copied());
+                sites.retain(|s| !is_root(s));
+                Some(sites)
+            }
+            call => self.passthrough_chain_of(call).map(|(_, s)| s),
+        }
+    }
+
+    /// the pure-passthrough chain resolution (F7 Stage 2b-2b):
+    /// `id(a)` and `id(id(a))` resolve to the underlying identifier
+    /// plus its effective sites. Cycle-safe by construction: every hop
+    /// must be a call whose callee passes `pure_passthrough_param`, and
+    /// the recursion follows the expression tree downward (bounded by
+    /// the AST itself).
+    pub(super) fn passthrough_chain_of(&self, arg: &Expr) -> Option<(String, BTreeSet<usize>)> {
+        let Expr::Call { callee, args, .. } = arg else {
+            return None;
+        };
+        let Expr::Identifier { name: cname, .. } = callee.as_ref() else {
+            return None;
+        };
+        let fn_ptr = self.resolve_fn(cname)?;
+        let i = self.pure_passthrough_param(fn_ptr)?;
+        let inner = args.get(i)?;
+        match inner {
+            Expr::Identifier { name, .. } => {
+                let (_, bind) = self.walk.resolve_binding(name).ok()?;
+                let mut sites: BTreeSet<usize> = bind.shape.aliases.iter().copied().collect();
+                sites.extend(bind.passthrough_sites.iter().copied());
+                sites.retain(|s| !is_root(s));
+                Some((name.clone(), sites))
+            }
+            nested => self.passthrough_chain_of(nested),
+        }
+    }
 }

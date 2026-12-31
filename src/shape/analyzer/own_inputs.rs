@@ -31,6 +31,19 @@ pub struct OwnInputs<'a> {
     pub step4_deferrals: &'a [super::own_facts::Step4Deferral],
     pub ghost_site: &'a BTreeMap<usize, usize>,
     pub self_rebinds: &'a BTreeMap<NodeId, BTreeSet<String>>,
+    /// the compiled-callee ret effects (F7 Stage 2b-2b): per call site
+    /// in `compiled_calls ∪ divergent_calls`, the `RetEffect` the
+    /// callee's summary licenses — `AliasOfParam` for a pure
+    /// passthrough, `BorrowOfParamSlot` for a pure attached param-row
+    /// read. A compiled callee has no inline instance, so without this
+    /// map the oracle answers `NonTable` and every call result binds
+    /// `Uninit` — the accept-then-crash face the patch closes.
+    /// Oversight fix 3: `all_lanes` marks a read-key set the single
+    /// `SlotLane` cannot represent (mixed int/string keys) — the
+    /// oracle then borrows EVERY slot of the argument's allocs
+    /// (lane-agnostic), which is the only sound over-approximation
+    /// (a missing `ConstStr` slot starved the keep and rc-134'd).
+    pub compiled_ret_effects: &'a BTreeMap<NodeId, super::own_build::CompiledRetEffect>,
 }
 
 impl<'a> OwnInputs<'a> {
@@ -39,12 +52,15 @@ impl<'a> OwnInputs<'a> {
     }
 }
 
+pub(super) type RetEffects = BTreeMap<NodeId, super::own_build::CompiledRetEffect>;
+
 impl<'a> OwnInputs<'a> {
     pub(super) fn gather(
         ctx: &'a AnalysisContext<'a>,
         a: &'a super::Analyzer,
         chk: &'a super::checker::CheckFacts,
         call_callee: &'a BTreeMap<NodeId, String>,
+        compiled_ret_effects: &'a RetEffects,
     ) -> OwnInputs<'a> {
         OwnInputs {
             ast: ctx.ast,
@@ -70,6 +86,7 @@ impl<'a> OwnInputs<'a> {
             step4_deferrals: &a.step4_deferrals,
             ghost_site: &a.lattice.ghost_site,
             self_rebinds: &a.own.self_rebinds,
+            compiled_ret_effects,
         }
     }
 }

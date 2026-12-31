@@ -415,14 +415,43 @@ impl Analyzer {
         let Some(mint) = self.lattice.ghost_mints.get(&ghost) else {
             return Pending;
         };
+        // Stage 2b-2b: the mint's GRAIN decides the peel — discriminated
+        // by PROVENANCE, not by the key's shape: a keyed mint is
+        // ROW-grain (its bases are the row's sites — the elem is the
+        // base's element), and a key-None mint is TABLE-grain ONLY when
+        // it is a param-cell ghost (their bases are the ARGUMENT's table
+        // sites, so the elem is the base's FULL element, exactly the
+        // canonical param-cell read typing at infer.rs' param_cell_of
+        // block). A DYNAMIC-KEY row read ALSO mints `key: None` (the
+        // key is not a compile-time constant) but stays ROW-grain —
+        // `is_param_cell_ghost` is the only sound discriminator.
+        // Peeling a table-grain base typed the fed forwarded param's
+        // row reads as the row's ELEMENT (a scalar), which
+        // value_kind'ed the read's own ghost away and starved the W1
+        // claim (the f2_param_caller family's silent face).
+        let table_grain = mint.key.is_none() && self.is_param_cell_ghost(ghost);
         let mut r = Pending;
         for &b in &mint.bases {
             if is_ghost(&b) {
-                r = join_ty(&r, &self.ghost_row_elem_seen(b, seen));
-            } else if !is_root(&b)
-                && let Tbl(inner) = &self.lattice.site_elem[b]
-            {
-                r = join_ty(&r, inner.as_ref());
+                // Oversight fix 2 (the inductive peel): a row-grain
+                // ghost reading through a TABLE-grain ghost base peels
+                // ONE level off the base's full elem — `g_r` represents
+                // the base table's slot content, so reading through it
+                // yields the slot type's element. Without the peel the
+                // read-through typed `Tbl(Int)` over a runtime `Int`
+                // and the repr law ICEd the lowerer (the H1 face).
+                let base_elem = self.ghost_row_elem_seen(b, seen);
+                if table_grain {
+                    r = join_ty(&r, &base_elem);
+                } else if let Tbl(inner) = &base_elem {
+                    r = join_ty(&r, inner.as_ref());
+                }
+            } else if !is_root(&b) {
+                if table_grain {
+                    r = join_ty(&r, &self.lattice.site_elem[b]);
+                } else if let Tbl(inner) = &self.lattice.site_elem[b] {
+                    r = join_ty(&r, inner.as_ref());
+                }
             }
         }
         r

@@ -510,6 +510,14 @@ impl Checker {
 
     pub(super) fn track_frame_borrow(&mut self, name: &str, expr: &Expr, ty: &Ty, decl: bool) {
         let depth = self.bind_depth_of(name);
+        // Oversight fix 1b: the passthrough exemption is a MUST-BE
+        // fact — ANY non-passthrough bind retires it unconditionally,
+        // regardless of cond_depth and capture/shadow status (a
+        // conditional reassignment must not leave a stale exemption the
+        // fail-closed guard would honor). The passthrough insert (the
+        // Call arm below) re-registers after this retire, so a
+        // passthrough rebind keeps its own exemption.
+        self.passthrough_locals.remove(&(depth, name.to_string()));
         if decl {
             // the same-scope-shadow guard runs on EVERY decl path (F7 P0
             // Bug C): an arm- or block-nested re-decl must retire-or-mark
@@ -595,20 +603,24 @@ impl Checker {
                     .copied()
                 {
                     let key = (depth, name.to_string());
-                    // D2.3 (wip5 review fix): the conditional overwrite
-                    // preserves a may_detach origin — `if c then v =
-                    // fresh_local end` must not downgrade a detached
-                    // origin recorded on v
-                    if self.cond_depth > 0
-                        && self
-                            .call_result_origins
-                            .get(&key)
-                            .is_some_and(|old| old.may_detach())
-                        && !o.may_detach()
-                    {
-                        return;
-                    }
-                    self.call_result_origins.insert(key, o);
+                    // Stage 2b-2b (hardened D2.3): the copy arm combines
+                    // under cond_depth exactly like the call arm — the
+                    // may-detach bit never downgrades
+                    let combined = if self.cond_depth > 0 {
+                        match self.call_result_origins.get(&key) {
+                            Some(prev) => {
+                                if prev.may_detach() || o.may_detach() {
+                                    crate::shape::RetOrigin::ParamRowDisplaced
+                                } else {
+                                    prev.join(o)
+                                }
+                            }
+                            None => o,
+                        }
+                    } else {
+                        o
+                    };
+                    self.call_result_origins.insert(key, combined);
                 }
             }
             Expr::Call { callee, .. } => {
@@ -622,6 +634,27 @@ impl Checker {
                     if compiled_callee {
                         self.call_result_locals
                             .insert((self.bind_depth_of(name), name.to_string()));
+                        // Stage 2b-2b: a call result whose callee is a
+                        // verified pure passthrough is a tracked
+                        // passthrough local — the W1 fail-closed guard
+                        // exempts it (its rows answer through the base's
+                        // effective sites, chain-verified walk-side).
+                        // Oversight fix 1a: the exemption is a MUST-BE
+                        // fact, so it only registers on an UNCONDITIONAL
+                        // path (a conditional arm's passthrough bind
+                        // would leave the exemption on the binding the
+                        // other arm rebinding to a non-passthrough call
+                        // result cannot revoke), and a divergent
+                        // dispatch has no single summary to verify.
+                        if self.cond_depth == 0
+                            && !self.divergent_calls.contains_key(&expr.id())
+                            && self
+                                .compiled_fn_home(cn)
+                                .is_some_and(|ptr| self.ctx.pure_passthrough.contains_key(&ptr))
+                        {
+                            self.passthrough_locals
+                                .insert((self.bind_depth_of(name), name.to_string()));
+                        }
                     } else if self.cond_depth == 0 {
                         self.compiled_fn_aliases.remove(name);
                     }
@@ -669,20 +702,29 @@ impl Checker {
                     };
                     if let Some(o) = origin_opt {
                         let key = (self.bind_depth_of(name), name.to_string());
-                        // D2.3: the conditional overwrite preserves a
-                        // may_detach origin (`if c then v = mkrow() end`
-                        // inside a prior swap's frame must not downgrade
-                        // a detached origin to FreshOwned)
-                        if self.cond_depth > 0
-                            && self
-                                .call_result_origins
-                                .get(&key)
-                                .is_some_and(|old| old.may_detach())
-                            && !o.may_detach()
-                        {
-                            return;
-                        }
-                        self.call_result_origins.insert(key, o);
+                        // Stage 2b-2b (hardened D2.3): a conditional
+                        // overwrite COMBINES with the recorded origin
+                        // instead of overwriting — `FreshOwned` +
+                        // `ParamRowAttached` lands `Mixed` and the W1
+                        // call-result lift refuses. The may-detach bit
+                        // never downgrades: either side detaching keeps
+                        // the detaching record (the D2.2 convention), so
+                        // the D5 container guard stays exact.
+                        let combined = if self.cond_depth > 0 {
+                            match self.call_result_origins.get(&key) {
+                                Some(prev) => {
+                                    if prev.may_detach() || o.may_detach() {
+                                        crate::shape::RetOrigin::ParamRowDisplaced
+                                    } else {
+                                        prev.join(o)
+                                    }
+                                }
+                                None => o,
+                            }
+                        } else {
+                            o
+                        };
+                        self.call_result_origins.insert(key, combined);
                     }
                 } else if self.cond_depth == 0 {
                     self.compiled_fn_aliases.remove(name);

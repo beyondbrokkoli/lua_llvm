@@ -1,7 +1,7 @@
 # alm — Table of Contents
 
 Laws: `laws.lua` · Check: `lua law_check.lua` (`--facts` runs the triggers) · Rust audit: `tests/law_catalog.rs` (in every `cargo test`) · fast lane: `alm_fast.lua`
-Manual: the Verification Manual — v2 below in this file (pre-relief text, updated to the law suite; the standalone `docs/VERIFICATION_MANUAL.txt` is retired)
+Manual: the Verification Manual — v2 below in this file
 
 ## Comment reduction `b9d52b1` — one line per file
 
@@ -67,9 +67,7 @@ Manual: the Verification Manual — v2 below in this file (pre-relief text, upda
 - `src/shape/ty.rs` — `Ty`: the type lattices
 - `src/surface.rs` — surface flags and presets
 
-# The Verification Manual — v2, post-comment-relief
-
-Provenance: the pre-relief README (`1d3ce9e`), written before the law suite; integrated below the Table of Contents and updated to the law suite in the same patch that retired its standalone `docs/` copy.
+# The Verification Manual — v2
 
 Operational reference for building `alm`, running its verification suites, initializing a fresh clone, updating baselines after intentional output changes — and for the law constitution (`laws.lua`) that binds them.
 

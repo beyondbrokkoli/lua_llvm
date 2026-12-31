@@ -6,6 +6,7 @@ alm_out
 .alm_rt_trace.bin
 *.md
 !README.md
+!AGENTS.md
 /benches/
 gauntlet_main.lua
 .alm_fast/

@@ -1,6 +1,210 @@
 use super::own::ArmTag;
 use super::*;
+
+/// the ret-read face a `return` grounds in (Stage 2b-2b): a direct or
+/// indirect param-row read, a forwarding to a clean callee, or an alien
+/// shape (which keeps the impure mark)
+enum RetReadFace {
+    Direct,
+    Forward,
+    Alien,
+}
+
+/// the forwarding face's outcome: `Propagated` carries the grounded
+/// (param, key) pairs, `Defer` waits for the callee's summary to settle
+/// (no impure mark — the fixpoint retries), `Decline` is final
+enum ForwardFace {
+    Propagated(Vec<(String, RetReadKey)>),
+    Defer,
+    Decline,
+}
+
 impl Analyzer {
+    /// the ret-read key KIND of one index key expression (Stage 2b-2b,
+    /// Oversight fix 3): an Integer literal carries its SHIFTED
+    /// `const_key_value`, a String literal its exact string, anything
+    /// else (a dynamic key) stays `Dyn` — the walk cannot distinguish
+    /// the runtime lane (`index_key_lanes` is checker-side), so `Dyn`
+    /// keeps the conservative own-lane face.
+    fn ret_read_key(key: &Expr, index_base: i64) -> RetReadKey {
+        match key {
+            Expr::Integer { .. } => const_key_value(key, index_base)
+                .map(RetReadKey::Int)
+                .unwrap_or(RetReadKey::Dyn),
+            Expr::String { value, .. } => RetReadKey::Str(value.clone()),
+            _ => RetReadKey::Dyn,
+        }
+    }
+
+    /// the ghost machinery's `Option<i64>` projection of a ret-read key
+    /// — the fiction ghost's key stays int-keyed exactly as before
+    /// (string and dynamic keys mint key-`None` ghosts)
+    fn ret_read_slot_key(k: &RetReadKey) -> Option<i64> {
+        match k {
+            RetReadKey::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// the chained-forwarding ret-read face (Stage 2b-2b): `return
+    /// g(p)` / `local r = g(p); return r` propagates the clean callee's
+    /// read keys onto `f` for every grounding that maps to one of `f`'s
+    /// own params. Gates: the callee resolves to a walked fn literal
+    /// that is not `fn_ret_read_impure`, the grounded `f` param is
+    /// store-free (the swap idiom stays excluded), and the callee does
+    /// not store into the forwarded param either. A callee whose body
+    /// has not been walked yet defers to the next fixpoint pass.
+    /// Oversight fix 7 (the Bug-7 partial-param leak): once a param's
+    /// read keys are in play, its argument MUST ground in one of `f`'s
+    /// own params — a missing, non-identifier, or foreign argument
+    /// declines the whole face (a partial forwarding would ground half
+    /// the summary and lie about the other half).
+    fn forwarded_ret_reads(
+        &self,
+        fn_ptr: NodeId,
+        params: &[String],
+        callee_name: &str,
+        args: &[Expr],
+    ) -> ForwardFace {
+        let Some(callee) = self.resolve_fn(callee_name) else {
+            return ForwardFace::Decline;
+        };
+        if callee == fn_ptr {
+            return ForwardFace::Decline;
+        }
+        let Some(g_params) = self.fn_params.get(&callee) else {
+            // the callee's body has not been walked yet — its summary
+            // is unsettled; the fixpoint's next pass retries
+            return ForwardFace::Defer;
+        };
+        if self.fn_ret_read_impure.contains(&callee) {
+            return ForwardFace::Decline;
+        }
+        let mut grounded: Vec<(String, RetReadKey)> = Vec::new();
+        let mut any_param = false;
+        for (j, g_p) in g_params.iter().enumerate() {
+            let Some(keys) = self
+                .fn_ret_read_keys
+                .get(&callee)
+                .and_then(|m| m.get(g_p))
+                .cloned()
+            else {
+                continue;
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            let Some(arg) = args.get(j) else {
+                return ForwardFace::Decline;
+            };
+            let Expr::Identifier { name: an, .. } = arg else {
+                return ForwardFace::Decline;
+            };
+            if !params.iter().any(|p| p == an) {
+                return ForwardFace::Decline;
+            }
+            any_param = true;
+            if self
+                .fn_store_params
+                .get(&fn_ptr)
+                .is_some_and(|s| s.contains(an))
+                || self
+                    .fn_store_params
+                    .get(&callee)
+                    .is_some_and(|s| s.contains(g_p))
+            {
+                return ForwardFace::Decline;
+            }
+            for k in keys {
+                grounded.push((an.clone(), k));
+            }
+        }
+        if !any_param {
+            return ForwardFace::Decline;
+        }
+        ForwardFace::Propagated(grounded)
+    }
+
+    /// the Stage 2b-2b per-binding bookkeeping, run at every bind site
+    /// (LocalDecl and Assignment): the NON-OWNING passthrough identities
+    /// a pure-passthrough call initializer grants (cleared on any other
+    /// initializer — a non-passthrough reassignment must not keep the
+    /// old identity), and the ret-read faces (the indirect `local x =
+    /// t[0]` and chained `local r = g(t)` spellings), carried ON THE
+    /// BINDING (Oversight fix 4) so an inner-block shadow can never
+    /// clobber an outer binding's record and a branch write never
+    /// bleeds across scopes. `passthrough_sites` is invisible to the
+    /// exit-free planner (`exits.rs` reads `shape` only), so a
+    /// passthrough local never frees nor double-frees its base.
+    /// Oversight fix 1d: a conditional/loop arm reassigning an OUTER
+    /// binding conservatively clears every face — the arm-merge cannot
+    /// prove the other arm produced the same identity.
+    fn note_binding_faces(&mut self, name: &str, expr: Option<&Expr>) {
+        let sites: BTreeSet<usize> = match expr {
+            Some(Expr::Call { id, .. }) => self
+                .call_passthrough_sites
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        };
+        let row_read: Option<(String, RetReadKey)> = match expr {
+            Some(Expr::Index { obj, key, .. }) => match obj.as_ref() {
+                Expr::Identifier { name: p, .. } => {
+                    let in_params = self
+                        .fn_walk
+                        .last()
+                        .is_some_and(|(_, ps)| ps.iter().any(|q| q == p));
+                    if in_params {
+                        Some((
+                            p.clone(),
+                            Self::ret_read_key(key, self.surface.index_base()),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let call_record: Option<GroundedReads> = match expr {
+            Some(Expr::Call { callee, args, .. }) => match callee.as_ref() {
+                Expr::Identifier { name: cname, .. } => {
+                    let face = self
+                        .fn_walk
+                        .last()
+                        .map(|(fp, ps)| self.forwarded_ret_reads(*fp, ps, cname, args));
+                    match face {
+                        Some(ForwardFace::Propagated(pairs)) => Some(pairs),
+                        Some(ForwardFace::Defer) => Some(Vec::new()),
+                        // a declined initializer records nothing: the
+                        // later `return r` falls to the alien face and
+                        // keeps the impure mark
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let in_arm = self.walk.arm_depth > 0;
+        let top_scope = self.walk.scopes.len() - 1;
+        if let Some((depth, target)) = self.walk.binding_at_mut(name) {
+            if in_arm && depth < top_scope {
+                // the conservative conditional/loop clear (Oversight
+                // fix 1d): the other arm's identity is unprovable
+                target.passthrough_sites = BTreeSet::new();
+                target.row_read_face = None;
+                target.call_read_face = None;
+            } else {
+                target.passthrough_sites = sites;
+                target.row_read_face = row_read;
+                target.call_read_face = call_record;
+            }
+        }
+    }
+
     pub(super) fn poison_moved(&mut self, depth: usize, name: &str) {
         let Some(slot) = self.walk.scopes[depth].get_mut(name) else {
             return;
@@ -508,6 +712,7 @@ impl Analyzer {
                     slot.shape = set;
                     slot.prov = prov;
                     slot.key_const = key_const;
+                    self.note_binding_faces(name, exprs.get(idx));
                     written.insert(name.clone(), twin);
                 }
                 for (d, src) in &moved_srcs {
@@ -704,6 +909,7 @@ impl Analyzer {
                     };
                     slot.prov = None;
                     slot.key_const = None;
+                    self.note_binding_faces(name, Some(expr));
                     return Ok(());
                 }
                 let target = self.walk.scopes.iter().rposition(|s| s.contains_key(name));
@@ -781,6 +987,7 @@ impl Analyzer {
                     for (d, src) in &moved_srcs {
                         self.poison_moved(*d, src);
                     }
+                    self.note_binding_faces(name, Some(expr));
                     if rec.on() {
                         let entry = self.own.move_poisons.entry(stmt.id()).or_default();
                         for (_, src) in &moved_srcs {
@@ -1200,6 +1407,26 @@ impl Analyzer {
                     let latch = self.walk.scopes.clone();
                     let mut merged = entry.clone();
                     merge_table_scopes(&mut merged, &head, &latch);
+                    // Oversight fix 1d: the faces join conservatively
+                    // across the loop head and the body latch — a body
+                    // that rebinding an outer binding's faces clears
+                    // them for the merged state (the conditional-merge
+                    // bypass's loop face)
+                    for (depth, merged_scope) in merged.iter_mut().enumerate() {
+                        let (Some(head_scope), Some(latch_scope)) =
+                            (head.get(depth), latch.get(depth))
+                        else {
+                            continue;
+                        };
+                        for (name, bind) in merged_scope.iter_mut() {
+                            let (Some(hb), Some(lb)) =
+                                (head_scope.get(name), latch_scope.get(name))
+                            else {
+                                continue;
+                            };
+                            join_arms_faces(bind, hb, lb);
+                        }
+                    }
                     if merged == head {
                         break;
                     }
@@ -1250,6 +1477,25 @@ impl Analyzer {
                 self.walk.arm_depth -= 1;
                 let else_exit = self.walk.scopes.clone();
                 merge_table_scopes(&mut self.walk.scopes, &then_exit, &else_exit);
+                // Oversight fix 1d: the faces join conservatively across
+                // the arms — any disagreement clears (the H2 conditional
+                // bypass: the pre-arm passthrough identity must not
+                // survive an arm that rebound the name to a
+                // non-passthrough call result)
+                for depth in 0..self.walk.scopes.len() {
+                    let (Some(then_scope), Some(else_scope)) =
+                        (then_exit.get(depth), else_exit.get(depth))
+                    else {
+                        continue;
+                    };
+                    for (name, bind) in self.walk.scopes[depth].iter_mut() {
+                        let (Some(tb), Some(eb)) = (then_scope.get(name), else_scope.get(name))
+                        else {
+                            continue;
+                        };
+                        join_arms_faces(bind, tb, eb);
+                    }
+                }
                 for depth in 0..self.walk.scopes.len() {
                     let Some(then_scope) = then_exit.get(depth) else {
                         continue;
@@ -1359,25 +1605,109 @@ impl Analyzer {
                 if let Some((fn_ptr, params)) =
                     self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()))
                 {
-                    let param_read = match value {
-                        Some(Expr::Index { obj, .. }) => matches!(
-                            obj.as_ref(),
-                            Expr::Identifier { name, .. } if params.iter().any(|p| p == name)
-                        ),
-                        _ => false,
-                    };
-                    if param_read
-                        && let Some(Expr::Index { obj, key, .. }) = value
-                        && let Expr::Identifier { name, .. } = obj.as_ref()
-                    {
-                        self.fn_ret_reads
-                            .entry(fn_ptr)
-                            .or_default()
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(const_key_value(key, self.surface.index_base()));
+                    // the ret-read face (Stage 2b-2b): the direct
+                    // `return p[k]` spelling, the indirect
+                    // `local x = p[k]; return x` spelling (gated on the
+                    // param being store-free, so the swap idiom stays
+                    // excluded), and the chained-forwarding
+                    // `return g(p)` / `local r = g(p); return r`
+                    // spelling (g clean, f store-free on the grounded
+                    // param). Every other shape keeps the impure mark.
+                    // The key carries its KIND (`RetReadKey`) for the
+                    // own lane's exact `SlotLane` (Oversight fix 3).
+                    let mut grounded: Vec<(String, RetReadKey)> = Vec::new();
+                    let mut face = RetReadFace::Alien;
+                    match value {
+                        Some(Expr::Index { obj, key, .. }) => {
+                            if let Expr::Identifier { name, .. } = obj.as_ref()
+                                && params.iter().any(|p| p == name)
+                            {
+                                grounded.push((
+                                    name.clone(),
+                                    Self::ret_read_key(key, self.surface.index_base()),
+                                ));
+                                face = RetReadFace::Direct;
+                            }
+                        }
+                        Some(Expr::Identifier { name, .. }) => {
+                            let bind = self.walk.resolve_binding(name).ok();
+                            // the faces ride the binding they were
+                            // recorded on, but only the CURRENT fn's own
+                            // bindings may ground them: a binding below
+                            // the fn's scope entry is a captured
+                            // outer-function local, never a same-named
+                            // parameter of this fn — its faces name the
+                            // outer fn's params
+                            let fn_scope_floor = self.fn_scope_entries.last().copied().unwrap_or(0);
+                            if let Some((depth, ref b)) = bind
+                                && depth >= fn_scope_floor
+                                && let Some((p, k)) = b.row_read_face.clone()
+                            {
+                                // the indirect read-then-return face: a
+                                // stored param keeps the impure mark (the
+                                // swap idiom)
+                                if self
+                                    .fn_store_params
+                                    .get(&fn_ptr)
+                                    .is_some_and(|s| s.contains(&p))
+                                {
+                                    face = RetReadFace::Alien;
+                                } else {
+                                    grounded.push((p, k));
+                                    face = RetReadFace::Direct;
+                                }
+                            } else if let Some((depth, ref b)) = bind
+                                && depth >= fn_scope_floor
+                                && let Some(fwd) = b.call_read_face.clone()
+                            {
+                                // the chained-forwarding face: the
+                                // initializer's grounded pairs were
+                                // recorded at the local's own walk (an
+                                // empty record is a call whose face
+                                // grounds no keys — read-free, not alien)
+                                grounded = fwd;
+                                face = RetReadFace::Forward;
+                            }
+                        }
+                        Some(Expr::Call { callee, args, .. }) => {
+                            face = RetReadFace::Forward;
+                            match callee.as_ref() {
+                                Expr::Identifier { name: cname, .. } => {
+                                    match self.forwarded_ret_reads(fn_ptr, &params, cname, args) {
+                                        ForwardFace::Propagated(fwd) => grounded = fwd,
+                                        ForwardFace::Defer => {}
+                                        ForwardFace::Decline => face = RetReadFace::Alien,
+                                    }
+                                }
+                                _ => face = RetReadFace::Alien,
+                            }
+                        }
+                        _ => {}
+                    }
+                    if grounded.is_empty() {
+                        if let RetReadFace::Alien = face {
+                            self.fn_ret_read_impure.insert(fn_ptr);
+                        }
+                        // a known forwarding face whose callee's summary
+                        // has not settled yet (Defer) retries on the
+                        // next fixpoint pass; an empty propagation (the
+                        // callee reads nothing) stays read-free
                     } else {
-                        self.fn_ret_read_impure.insert(fn_ptr);
+                        for (p, k) in grounded {
+                            let slot_key = Self::ret_read_slot_key(&k);
+                            self.fn_ret_reads
+                                .entry(fn_ptr)
+                                .or_default()
+                                .entry(p.clone())
+                                .or_default()
+                                .insert(slot_key);
+                            self.fn_ret_read_keys
+                                .entry(fn_ptr)
+                                .or_default()
+                                .entry(p)
+                                .or_default()
+                                .insert(k);
+                        }
                     }
                 }
                 if let Some(v) = value {
@@ -1654,5 +1984,28 @@ fn merge_table_scopes(into: &mut [Scope], a: &[Scope], b: &[Scope]) {
                 join_key_const(&mut val.key_const, &x.key_const);
             }
         }
+    }
+}
+
+/// the conservative face join for an arm/loop merge (Oversight fix
+/// 1d): the passthrough identities and the ret-read faces are MUST-BE
+/// facts — when the two merge sides disagree, the merged binding
+/// carries NONE of them (a conditional reassignment must not leave a
+/// stale identity the claim machinery would answer through)
+fn join_arms_faces(into: &mut Binding, a: &Binding, b: &Binding) {
+    if a.passthrough_sites == b.passthrough_sites {
+        into.passthrough_sites = a.passthrough_sites.clone();
+    } else {
+        into.passthrough_sites = BTreeSet::new();
+    }
+    if a.row_read_face == b.row_read_face {
+        into.row_read_face = a.row_read_face.clone();
+    } else {
+        into.row_read_face = None;
+    }
+    if a.call_read_face == b.call_read_face {
+        into.call_read_face = a.call_read_face.clone();
+    } else {
+        into.call_read_face = None;
     }
 }

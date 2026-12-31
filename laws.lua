@@ -108,18 +108,22 @@ M.laws = {
       "faces: a claim backed by concrete keys of the callee's OWN stores, backed by " ..
       "exactly one live unshadowed non-returned borrower, on a callee with no local " ..
       "W7 co-owner of the row and no addr-taken/divergent escape, rides the hidden " ..
-      "read-only caller-pointer tail instead of refusing.",
+      "read-only caller-pointer tail instead of refusing. Stage 2b-2b lifted the " ..
+      "ret-summary faces: a verified pure-passthrough chain argument " ..
+      "(`f(id(a))` — every hop `ParamRowAttached`, store-free, single returned " ..
+      "param, walk-marker plus Checker re-verification, root callers only) answers " ..
+      "through its base's effective sites, and a `ParamRowAttached` call-result " ..
+      "borrower (`r = g(a)` — the ret-death contract mints no caller death, so the " ..
+      "keep's death is the row's only death) rides the refined call-result gate; " ..
+      "non-pure call-result arguments (a multi-param conditional pick, a swap) " ..
+      "refuse fail-closed even when the claim maps are silent.",
     rationale =
       "The displaced rows are the caller's; the unprovable faces still cannot " ..
       "answer them without the interprocedural ownership summaries. The wording is " ..
       "a published interface: f7_w1_summary_pins.rs keeps 'stores into its " ..
       "parameter' in the message explicitly so the allowlist entries stay valid.",
     enforced_by = {
-      { compile_diff = { case = "f1_id_arg_repro",
-                         pattern = "stores into its parameter" } },
       { compile_diff = { case = "param_displace_cond_dyn_key",
-                         pattern = "stores into its parameter" } },
-      { compile_diff = { case = "fn_read_panic",
                          pattern = "stores into its parameter" } },
       { pin = { suite = "tests/f7_w1_summary_pins.rs",
                 mentions = "stores into its parameter" } },

@@ -864,12 +864,12 @@ fn w2b2a_housing_via_param_content_refuses() {
 }
 
 const CHAINED_PARAM_FORWARDING: &str = "\
-local function id(t) return t end
-local function mid(t) return id(t) end
+local function g(t) return t[0] end
+local function mid(t) return g(t) end
 local function outer(t) return mid(t) end
 local a = { {1} }
 local r = outer(a)
-print(r[0][0])
+print(r[0])
 ";
 
 #[test]
@@ -878,31 +878,31 @@ fn w2b2a_chained_param_forwarding_sound() {
     // table directly, so the grounding remaps hop by hop and the
     // ParamRowAttached summary survives to the root caller (the row is
     // the caller's own argument's slot content — no death is minted).
-    // DEVIATION (Patch 1): the chartered `g` returning `t[0]` at the
-    // chain's end trips a PRE-EXISTING walk panic (infer.rs:1475,
-    // index 2^63 — the fiction-read ghost mint over a param-fed
-    // ret-read call, both lanes, measured) — banked; the passthrough
-    // chain exercises the same remap panic-free.
+    // RESOLVED (Stage 2b-2b): the chartered `g` returning `t[0]` at the
+    // chain's end — the walk panic the Patch-1 DEVIATION banked
+    // (infer.rs:1475, index 2^63) is fixed by the ghost-safe ret-read
+    // mint, and the own lane's inline forwarding remap carries the
+    // slot-borrow summary hop by hop. The chartered spelling is the
+    // pin now; the passthrough spelling lives in the W1 suite.
     assert_clean_both_lanes("w2b2a_chain_fwd", CHAINED_PARAM_FORWARDING, "1\n");
 }
 
 const SCALAR_ARG_COMPANION: &str = "\
-local function g(t, c) return t end
+local function g(t, c) return t[0] end
 local function outer(t) return g(t, 7) end
 local a = { {1} }
 local r = outer(a)
-print(r[0][0])
+print(r[0])
 ";
 
 #[test]
 fn w2b2a_scalar_arg_companion_sound() {
     // the scalar-arg companion: position 1's literal never maps (and
     // never needs to — the summary grounds only param 0), so the lift
-    // survives with an unmapped position. DEVIATION (Patch 1): the
-    // chartered `g` returning `t[0]` trips the same pre-existing
-    // param-fed ret-read walk panic (infer.rs:1475) — banked; the
-    // passthrough spelling proves the unmapped-position property
-    // panic-free.
+    // survives with an unmapped position. RESOLVED (Stage 2b-2b): the
+    // chartered `g` returning `t[0]` — the param-fed ret-read walk
+    // panic (infer.rs:1475) the Patch-1 DEVIATION banked is fixed; the
+    // chartered spelling proves the unmapped-position property.
     assert_clean_both_lanes("w2b2a_scalar_companion", SCALAR_ARG_COMPANION, "1\n");
 }
 
@@ -1044,10 +1044,20 @@ fn w2b2a_hole2_let_fwd_post_displacement_refuses() {
     // that slot AFTER the call — the housing_maps entry now carries the
     // call's walk-seq, and a strictly-later store record erases the
     // mapped slot, so the ParamRow forward lands Mixed.
+    // Stage 2b-2b: the refusal now fires EARLIER, at the exact offending
+    // store — the FrameBorrowProbe records the verified param-row read's
+    // borrower (`r` borrows p's slot 0 through the compiled callee's
+    // summary), so `p[0] = {9}` hits a live RETURNED borrower and the W7
+    // wall refuses the body before the return channel is ever reached.
+    // The verdict is unchanged (a clean named refusal on both faces of
+    // the summary), and the wall is strictly more precise: it names the
+    // store, not the return. The ret-summary Mixed classification this
+    // pin protected stays covered by hole1a (the whitelist face) and the
+    // fresh-forward pin below.
     assert_refuses(
         "w2b2a_hole2_let_fwd_displacement",
         HOLE2_LET_FWD_POST_DISPLACEMENT,
-        DIVERGENT,
+        "while a local of this frame still borrows the row it held",
     );
 }
 

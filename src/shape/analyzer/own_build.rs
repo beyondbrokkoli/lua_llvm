@@ -1,4 +1,5 @@
 use super::BindingKey;
+use super::RetReadKey;
 use super::own::{AllocId, CellId, CellKey, OwnArena, OwnUniverse, SlotLane};
 use super::own_cfg::OwnCfg;
 use super::own_cfg::build_cfgs;
@@ -18,6 +19,7 @@ use crate::diag::Diagnostic;
 use crate::shape::facts::{InstanceId, InstanceInfo, KeyLane};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Pending {
@@ -398,6 +400,55 @@ impl CalleeOracle for Oracle<'_, '_> {
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default();
         if children.is_empty() {
+            // Stage 2b-2b: a COMPILED callee has no inline instance —
+            // the summary rides `compiled_ret_effects` (the unified
+            // `compiled_calls ∪ divergent_calls` predicate). The effect
+            // mirrors the inline summary's exact vocabulary:
+            // `AliasOfParam` seeds the result's allocs from the
+            // argument's (a NON-OWNING `Borrowed` state, matching the
+            // auto lane's inline instance), `BorrowOfParamSlot` borrows
+            // the argument's matching slots.
+            if let Some(compiled) = self.inputs.compiled_ret_effects.get(&call_id) {
+                let effect = &compiled.effect;
+                let mut ret_allocs: BTreeSet<AllocId> = BTreeSet::new();
+                match effect {
+                    RetEffect::AliasOfParam(p) => {
+                        if let Some(arg) = args.get(*p) {
+                            ret_allocs.extend(arg.allocs.iter().copied());
+                        }
+                    }
+                    RetEffect::BorrowOfParamSlot { param, lane } => {
+                        if let Some(arg) = args.get(*param) {
+                            if compiled.all_lanes {
+                                // the lane-agnostic over-approximation
+                                // (Oversight fix 3): the read keys mix
+                                // incompatible slot families — borrow
+                                // EVERY slot of the argument's allocs
+                                for (k, v) in &state.slots {
+                                    if arg.allocs.contains(&k.0) {
+                                        ret_allocs.extend(v.allocs.iter().copied());
+                                    }
+                                }
+                            } else {
+                                for (k, v) in &state.slots {
+                                    if arg.allocs.contains(&k.0) && k.1.may_alias(lane) {
+                                        ret_allocs.extend(v.allocs.iter().copied());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return CallEffects {
+                    param_effects: Vec::new(),
+                    ret: effect.clone(),
+                    ret_allocs,
+                    exit_slots: BTreeMap::new(),
+                    upval_displaced: BTreeMap::new(),
+                    ret_closure_faces: BTreeMap::new(),
+                };
+            }
             return CallEffects {
                 param_effects: Vec::new(),
                 ret: RetEffect::NonTable,
@@ -522,6 +573,122 @@ impl CalleeOracle for Oracle<'_, '_> {
             ret_closure_faces,
         }
     }
+}
+
+/// Stage 2b-2b (Oversight fix 3): one compiled-callee ret effect plus
+/// its borrow granularity — `all_lanes` marks a read-key set the
+/// single `SlotLane` cannot represent (mixed int/string keys), and the
+/// oracle then borrows every slot of the argument's allocs
+/// (lane-agnostic — the only sound over-approximation, since a missing
+/// `ConstStr` slot starved the keep and rc-134'd).
+#[derive(Clone, Debug)]
+pub struct CompiledRetEffect {
+    pub effect: RetEffect,
+    pub all_lanes: bool,
+}
+
+/// Stage 2b-2b: the compiled-callee ret effects. One entry per call
+/// site in `compiled_calls ∪ divergent_calls` (Invariant #1's unified
+/// predicate) whose every target's summary licenses it:
+/// - a pure passthrough (`return p`) at the SAME arg position across
+///   targets → `AliasOfParam(p)`;
+/// - a pure `ParamRowAttached` param-row read at the SAME param
+///   position → `BorrowOfParamSlot` with the exact `SlotLane` the
+///   read keys carry (`ConstInt` / `ConstStr` / the `Dyn` family), or
+///   the lane-agnostic over-approximation when the keys mix
+///   incompatible lanes;
+/// - any target that is neither (displaced, fresh, mixed, differing
+///   param positions) → no entry (today's `NonTable` answer).
+pub(super) fn build_compiled_ret_effects(
+    compiled_calls: &BTreeSet<NodeId>,
+    divergent_calls: &BTreeMap<NodeId, Vec<NodeId>>,
+    call_fns: &BTreeMap<NodeId, BTreeSet<NodeId>>,
+    pure_passthrough: &BTreeMap<NodeId, usize>,
+    ret_param_reads: &BTreeMap<NodeId, BTreeMap<usize, BTreeSet<RetReadKey>>>,
+) -> BTreeMap<NodeId, CompiledRetEffect> {
+    let mut out: BTreeMap<NodeId, CompiledRetEffect> = BTreeMap::new();
+    let mut sites: BTreeSet<NodeId> = compiled_calls.iter().copied().collect();
+    sites.extend(divergent_calls.keys().copied());
+    for call in sites {
+        let targets: Vec<NodeId> = match divergent_calls.get(&call) {
+            Some(ts) if !ts.is_empty() => ts.clone(),
+            _ => match call_fns.get(&call) {
+                Some(ts) if ts.len() == 1 => ts.iter().copied().collect(),
+                _ => continue,
+            },
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        let pass: Option<Vec<usize>> = targets
+            .iter()
+            .map(|t| pure_passthrough.get(t).copied())
+            .collect();
+        if let Some(idx) = pass
+            && let Some(&first) = idx.first()
+            && idx.iter().all(|&x| x == first)
+        {
+            out.insert(
+                call,
+                CompiledRetEffect {
+                    effect: RetEffect::AliasOfParam(first),
+                    all_lanes: false,
+                },
+            );
+            continue;
+        }
+        let reads: Option<Vec<&BTreeMap<usize, BTreeSet<RetReadKey>>>> =
+            targets.iter().map(|t| ret_param_reads.get(t)).collect();
+        if let Some(rs) = reads
+            && !rs.is_empty()
+        {
+            let param = rs[0].keys().next().copied();
+            if let Some(p) = param
+                && rs.iter().all(|m| m.len() == 1 && m.contains_key(&p))
+            {
+                let mut keys: BTreeSet<RetReadKey> = BTreeSet::new();
+                for m in &rs {
+                    keys.extend(m[&p].iter().cloned());
+                }
+                // the exact lane when the read keys agree; the
+                // lane-agnostic over-approximation when they mix
+                // incompatible families (no `Any` lane exists)
+                let single = keys.iter().next().cloned();
+                let (lane, all_lanes) = match single {
+                    Some(k) if keys.len() == 1 => match k {
+                        RetReadKey::Int(i) => (SlotLane::ConstInt(i), false),
+                        RetReadKey::Str(s) => (SlotLane::ConstStr(Arc::from(s.as_str())), false),
+                        // a Dyn key's runtime lane is unknowable
+                        // walk-side — borrow every slot (all_lanes)
+                        RetReadKey::Dyn => (SlotLane::Dyn(KeyLane::Int), true),
+                    },
+                    _ => {
+                        // a Dyn key is not an Int key — any Dyn in the
+                        // mix falls through to all_lanes (a dynamic
+                        // string-key read `t[k]` must not ride the
+                        // Dyn(Int) lane)
+                        let all_int = keys.iter().all(|k| matches!(k, RetReadKey::Int(_)));
+                        let all_str = keys.iter().all(|k| matches!(k, RetReadKey::Str(_)));
+                        if all_int {
+                            (SlotLane::Dyn(KeyLane::Int), false)
+                        } else if all_str {
+                            (SlotLane::Dyn(KeyLane::Str), false)
+                        } else {
+                            (SlotLane::Dyn(KeyLane::Int), true)
+                        }
+                    }
+                };
+                out.insert(
+                    call,
+                    CompiledRetEffect {
+                        effect: RetEffect::BorrowOfParamSlot { param: p, lane },
+                        all_lanes,
+                    },
+                );
+            }
+        }
+    }
+    out
 }
 
 pub fn run(inputs: &OwnInputs<'_>) -> OwnFacts {

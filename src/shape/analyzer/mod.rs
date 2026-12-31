@@ -81,6 +81,23 @@ struct Binding {
     scalar_node: Option<usize>,
     binding_gen: u64,
     key_const: Option<GhostKey>,
+    /// the non-owning passthrough identities (F7 Stage 2b-2b): the
+    /// effective sites a pure-passthrough call result (`local x =
+    /// id(a)`) answers through, `aliases ∪ passthrough_sites` of the
+    /// chain-resolved base. Completely invisible to the exit-free
+    /// planner (`exits.rs` reads `shape` only) — the passthrough local
+    /// is a BORROWER-style share, never an owner, so `do local x =
+    /// id(a) end` frees nothing and `a` stays live.
+    passthrough_sites: BTreeSet<usize>,
+    /// the indirect ret-read face (`local x = t[0]`): the grounding
+    /// (param, key-kind) pair, carried ON THE BINDING (Oversight fix 4)
+    /// so an inner-block shadow can never clobber an outer binding's
+    /// record and a branch write never bleeds across scopes
+    row_read_face: Option<(String, RetReadKey)>,
+    /// the chained-forwarding ret-read face (`local r = g(t)`): the
+    /// callee's grounded (param, key-kind) pairs, on the binding for
+    /// the same scope-correctness reasons
+    call_read_face: Option<GroundedReads>,
 }
 
 impl Binding {
@@ -93,6 +110,9 @@ impl Binding {
             scalar_node: None,
             binding_gen: 0,
             key_const: None,
+            passthrough_sites: BTreeSet::new(),
+            row_read_face: None,
+            call_read_face: None,
         }
     }
 
@@ -105,6 +125,9 @@ impl Binding {
             scalar_node: None,
             binding_gen: 0,
             key_const: None,
+            passthrough_sites: BTreeSet::new(),
+            row_read_face: None,
+            call_read_face: None,
         }
     }
 }
@@ -121,6 +144,26 @@ type CallSiteKeyBorrowers = BTreeMap<(NodeId, usize, Option<i64>), BTreeSet<(usi
 /// exited scope replaced) — refusal-only evidence: a lift may never act
 /// on them, and any hitting key here refuses the site outright (F7 P0)
 type CallSiteShadowedClaims = BTreeSet<(NodeId, usize, Option<i64>)>;
+
+/// the grounded (param, key) pairs a ret-read face records (Stage
+/// 2b-2b) — the forwarding locals' record type. The key carries its
+/// KIND (`RetReadKey`) so the own lane can emit the exact `SlotLane`
+/// (the Oversight's fix 3): `const_key_value`'s `Option<i64>` loses
+/// string keys entirely.
+type GroundedReads = Vec<(String, RetReadKey)>;
+
+/// the kind of one ret-read key (Stage 2b-2b, Oversight fix 3):
+/// `Int` carries the SHIFTED concrete key (`const_key_value`),
+/// `Str` the concrete string key (an `Expr::String` index), `Dyn` a
+/// dynamic key — whose runtime lane the WALK cannot distinguish (the
+/// `index_key_lanes` facts are checker-side), so `Dyn` keeps today's
+/// conservative `Dyn(KeyLane::Int)` own-lane face.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RetReadKey {
+    Int(i64),
+    Str(String),
+    Dyn,
+}
 
 struct WalkState {
     scopes: Vec<Scope>,
@@ -188,6 +231,24 @@ impl WalkState {
                     continue;
                 }
                 return Ok((depth, bind.shape.clone()));
+            }
+        }
+        Err(ShapeError(Diagnostic::scope(format!(
+            "reference to undeclared variable '{}'",
+            name
+        ))))
+    }
+
+    /// the full binding (shape + the passthrough identities) — the
+    /// Stage 2b-2b chain resolution reads `passthrough_sites` alongside
+    /// `shape.aliases`
+    fn resolve_binding(&self, name: &str) -> Result<(usize, Binding), ShapeError> {
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(bind) = scope.get(name) {
+                if bind.shape.aliases.contains(&DECL_PENDING) {
+                    continue;
+                }
+                return Ok((depth, bind.clone()));
             }
         }
         Err(ShapeError(Diagnostic::scope(format!(
@@ -711,6 +772,29 @@ struct Analyzer {
     ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_nonparam_table: BTreeSet<NodeId>,
+    /// fns whose body ends in a valued `return` — the Stage 2b-2b
+    /// pure-passthrough predicate's totality face (a fall-through or a
+    /// bare `return` can hand back nil, so the passthrough identity
+    /// would be a lie)
+    fn_ret_valued: BTreeSet<NodeId>,
+    /// per fn: the params the body FORWARDS as call arguments (the
+    /// Finding-2 ghost set's forwarded half) — the call-site
+    /// param-cell-ghost base extension is gated on stored ∪ forwarded
+    fn_forwarded_params: BTreeMap<NodeId, BTreeSet<String>>,
+    /// per fn: the read-key KINDS of every ret-read face (Stage 2b-2b,
+    /// Oversight fix 3) — param name -> the read keys with their lanes,
+    /// so the own lane emits the exact `SlotLane` (a string-keyed read
+    /// must borrow the `ConstStr` slot, not the `Dyn(Int)`
+    /// approximation) and the FrameBorrowProbe spells the exact key
+    fn_ret_read_keys: BTreeMap<NodeId, BTreeMap<String, BTreeSet<RetReadKey>>>,
+    /// call expr id -> the effective sites a pure-passthrough call's
+    /// result answers through (the base's `aliases ∪ passthrough_sites`,
+    /// root-filtered) — recorded during the walk, read by the claim loop
+    /// and the fiction-read mint
+    call_passthrough_sites: BTreeMap<NodeId, BTreeSet<usize>>,
+    /// chain-resolved call-arg sites `(call id, arg position)` — the
+    /// Checker's marker for the widened W1 non-identifier-arg face
+    passthrough_claim_sites: BTreeSet<(NodeId, usize)>,
     ret_origin: BTreeMap<NodeId, crate::shape::RetOrigin>,
     fn_ret_reach: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_reaches: Vec<BTreeSet<usize>>,
@@ -914,6 +998,11 @@ pub fn analyze_with_own_plan(
         ret_read_ghosts: BTreeMap::new(),
         fn_ret_params: BTreeMap::new(),
         fn_ret_nonparam_table: BTreeSet::new(),
+        fn_ret_valued: BTreeSet::new(),
+        fn_forwarded_params: BTreeMap::new(),
+        fn_ret_read_keys: BTreeMap::new(),
+        call_passthrough_sites: BTreeMap::new(),
+        passthrough_claim_sites: BTreeSet::new(),
         ret_origin: BTreeMap::new(),
         fn_ret_reach: BTreeMap::new(),
         fn_ret_reaches: Vec::new(),
@@ -942,6 +1031,11 @@ pub fn analyze_with_own_plan(
         a.walk.scope_housed_ghosts = vec![BTreeSet::new()];
         a.walk.owner_fn_stack = vec![None];
         a.walk.shadowed_borrows.clear();
+        // Stage 2b-2b: the per-pass passthrough maps are re-derived —
+        // stale entries from an earlier (less-settled) pass must not
+        // survive a predicate that no longer holds
+        a.call_passthrough_sites.clear();
+        a.passthrough_claim_sites.clear();
         a.fn_def_sites.clear();
         a.fn_captures.clear();
         a.step4_deferrals.clear();
@@ -1037,6 +1131,60 @@ pub fn analyze_with_own_plan(
     let (ret_origin, call_origins_raw) =
         ret_origin::classify(ctx.ast, &a.fn_displace_params, &a.fn_may_displace_params);
     a.ret_origin = ret_origin.clone();
+    // Stage 2b-2b: the pure-passthrough and pure-param-row-read
+    // summaries. This only READS the classified ret-origin map (the
+    // Patch-1 invariants are untouched): a summary survives only when
+    // the fn's every return grounds in a still-attached param row
+    // (`ParamRowAttached`) and the grounding param carries no
+    // displace/may-displace keys — the swapped/stored faces never
+    // summarize.
+    let mut pure_passthrough: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut ret_param_reads: BTreeMap<NodeId, BTreeMap<usize, BTreeSet<RetReadKey>>> =
+        BTreeMap::new();
+    for (fn_ptr, params) in &a.fn_params {
+        if a.ret_origin.get(fn_ptr) != Some(&crate::shape::RetOrigin::ParamRowAttached) {
+            continue;
+        }
+        let displace_ok = |p: &str| {
+            a.fn_displace_params
+                .get(fn_ptr)
+                .and_then(|m| m.get(p))
+                .is_none_or(|ks| ks.is_empty())
+                && a.fn_may_displace_params
+                    .get(fn_ptr)
+                    .and_then(|m| m.get(p))
+                    .is_none_or(|ks| ks.is_empty())
+        };
+        // Oversight fix 8 (the Bug-8 gate): an impure ret-read face
+        // (mixed return shapes) must never summarize its READS — the
+        // reads the walk recorded belong to paths the summary cannot
+        // vouch for. The gate applies to the READ summaries ONLY: a
+        // pure passthrough's `return t` is ret-read-"impure" by shape
+        // (the param itself is not a row read) yet IS a verified pure
+        // passthrough, so `pure_passthrough` stays gated on its own
+        // predicate alone.
+        let ret_read_impure = a.fn_ret_read_impure.contains(fn_ptr);
+        if let Some(i) = a.pure_passthrough_param(*fn_ptr)
+            && params.get(i).is_some_and(|p| displace_ok(p))
+        {
+            pure_passthrough.insert(*fn_ptr, i);
+        }
+        if !ret_read_impure && let Some(reads) = a.fn_ret_read_keys.get(fn_ptr) {
+            let mut by_idx: BTreeMap<usize, BTreeSet<RetReadKey>> = BTreeMap::new();
+            for (p, keys) in reads {
+                let Some(pos) = params.iter().position(|x| x == p) else {
+                    continue;
+                };
+                if !displace_ok(p) {
+                    continue;
+                }
+                by_idx.insert(pos, keys.clone());
+            }
+            if !by_idx.is_empty() {
+                ret_param_reads.insert(*fn_ptr, by_idx);
+            }
+        }
+    }
     // Architecture Invariant #1 (the unified gating predicate): the D5
     // container guard's call_origins map contains ONLY the call sites
     // the marks compiled — every consumer (the checker's guard, the
@@ -1077,6 +1225,9 @@ pub fn analyze_with_own_plan(
         addr_taken: a.addr_taken.clone(),
         root_returned,
         ret_origin: ret_origin.clone(),
+        pure_passthrough: pure_passthrough.clone(),
+        ret_param_reads: ret_param_reads.clone(),
+        passthrough_claim_sites: a.passthrough_claim_sites.clone(),
         call_origins,
     });
     let mut checker_ran = elems_diags.is_empty() && !dynamic_refused;
@@ -1089,6 +1240,8 @@ pub fn analyze_with_own_plan(
         a.walk.shadowed_borrows.clear();
         a.pin_derived_exprs.clear();
         a.pin_justified_names.clear();
+        a.call_passthrough_sites.clear();
+        a.passthrough_claim_sites.clear();
         omni::begin_pass(0, "interleave");
         for stmt in ctx.ast {
             if let Some(post) = &last_post {
@@ -1173,7 +1326,24 @@ pub fn analyze_with_own_plan(
     let own_facts = if checker_ran && a.ledger.diagnostics.is_empty() && elems_diags.is_empty() {
         let param_seeds = {
             let call_callee = own_build::index_call_callees_root(ctx.ast);
-            let inputs = own_build::OwnInputs::gather(ctx, &a, &chk_facts, &call_callee);
+            // Stage 2b-2b: the compiled-callee ret effects (the unified
+            // `compiled_calls ∪ divergent_calls` predicate — Invariant
+            // #1), built AFTER the checker (its call/divergent maps are
+            // final) and BEFORE the own solve consumes them.
+            let compiled_ret_effects = own_build::build_compiled_ret_effects(
+                &a.compiled_calls,
+                &chk_facts.divergent_calls,
+                &chk_facts.call_fns,
+                &pure_passthrough,
+                &ret_param_reads,
+            );
+            let inputs = own_build::OwnInputs::gather(
+                ctx,
+                &a,
+                &chk_facts,
+                &call_callee,
+                &compiled_ret_effects,
+            );
             let facts = own_build::run(&inputs);
             let seeds = own_build::param_seed_allocs(&facts, &inputs);
             (facts, seeds)

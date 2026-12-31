@@ -2271,15 +2271,13 @@ local COMPILE_DIFF_ALLOWED = {
     -- constructed table — the displaced rows are the caller's. Stage
     -- 2b-1 lifted the eight straight-keep faces (the constant-key,
     -- single-borrower class now rides the hidden read-only caller
-    -- pointer tail); the wall keeps the unprovable-argument faces
-    -- below (the id-arg family, the dynamic-key wildcard, the
-    -- ret-summary family).
-    f1_id_arg_repro = "stores into its parameter",
-    ffi_mixed_row_freed_fill = "stores into its parameter",
-    ffi_mixed_row_freed_zero_iter = "stores into its parameter",
-    fn_read_panic = "stores into its parameter",
-    freed_header_has_read = "stores into its parameter",
-    freed_header_len_read = "stores into its parameter",
+    -- pointer tail) and Stage 2b-2b lifted the six ret-summary faces
+    -- (the id-arg family and the fiction-read twin: the verified pure
+    -- passthrough answers through its base's effective sites, and a
+    -- `ParamRowAttached` call-result borrower rides the refined
+    -- call-result gate — tests/f7_w1_summary_pins.rs pins the lifts);
+    -- the wall keeps the unprovable-argument faces below (the
+    -- dynamic-key wildcard).
     param_displace_cond_dyn_key = "stores into its parameter",
     -- F7 · W2 (FrameBorrowProbe): a fresh row stored into a
     -- caller-owned capture or its alias displaces the occupant the

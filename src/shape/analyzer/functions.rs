@@ -258,6 +258,13 @@ impl Analyzer {
         self.lattice.unknowns.ensure_fn_ret(fn_ptr);
         collect_body_sites(body, &self.lattice.sites, &mut self.fn_body_sites);
         self.fn_params.insert(fn_ptr, params.to_vec());
+        // Stage 2b-2b: the passthrough predicate's totality face and the
+        // forwarded-param set (the Finding-2 ghost set's other half —
+        // the call-site param-cell-ghost base extension is gated on
+        // stored ∪ forwarded)
+        if matches!(body.last(), Some(Stmt::Return { value: Some(_), .. })) {
+            self.fn_ret_valued.insert(fn_ptr);
+        }
         let stored: BTreeSet<String> = collect_stored_bases(body, params)
             .into_iter()
             .filter(|n| params.contains(n))
@@ -285,6 +292,7 @@ impl Analyzer {
             .flat_map(|m| m.values().flatten().cloned())
             .collect();
         self.fn_passthrough_sites.extend(own_passthrough);
+        self.fn_forwarded_params.insert(fn_ptr, forwarded.clone());
         self.fn_rets.push(None);
         self.fn_edge_frames.push(Vec::new());
         self.fn_ret_reaches.push(BTreeSet::new());
@@ -476,6 +484,44 @@ impl Analyzer {
             },
             _ => BTreeSet::new(),
         }
+    }
+
+    /// the walk-side pure-passthrough predicate (F7 Stage 2b-2b): the
+    /// fn's every return grounds in exactly ONE parameter index, the
+    /// body reads no param row (`fn_ret_reads` empty), every table
+    /// return reaches a param, the body stores into nothing, and the
+    /// body ends in a valued `return`. Returns the grounded param's
+    /// INDEX — the call `id(args)` passes its result through
+    /// `args[index]`.
+    pub(super) fn pure_passthrough_param(&self, fn_ptr: NodeId) -> Option<usize> {
+        let rets = self.fn_ret_params.get(&fn_ptr)?;
+        if rets.len() != 1 {
+            return None;
+        }
+        let i = *rets.iter().next()?;
+        let params = self.fn_params.get(&fn_ptr)?;
+        let p = params.get(i)?;
+        if self
+            .fn_ret_reads
+            .get(&fn_ptr)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return None;
+        }
+        if self.fn_ret_nonparam_table.contains(&fn_ptr) {
+            return None;
+        }
+        if self
+            .fn_store_params
+            .get(&fn_ptr)
+            .is_some_and(|s| s.contains(p))
+        {
+            return None;
+        }
+        if !self.fn_ret_valued.contains(&fn_ptr) {
+            return None;
+        }
+        Some(i)
     }
 
     pub(super) fn multi_param_self_returning_call(&self, expr: &Expr, name: &str) -> bool {
