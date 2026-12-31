@@ -1,2 +1,4 @@
 # AGENTS.md
-NEVER run `git checkout` or `git stash`.
+Never run `git checkout`.
+Never run `git stash`.
+Never edit `README.md`.
