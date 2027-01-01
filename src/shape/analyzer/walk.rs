@@ -11,10 +11,10 @@ enum RetReadFace {
 }
 
 /// the forwarding face's outcome: `Propagated` carries the grounded
-/// (param, key) pairs, `Defer` waits for the callee's summary to settle
-/// (no impure mark — the fixpoint retries), `Decline` is final
+/// (param, read-path) pairs, `Defer` waits for the callee's summary to
+/// settle (no impure mark — the fixpoint retries), `Decline` is final
 enum ForwardFace {
-    Propagated(Vec<(String, RetReadKey)>),
+    Propagated(Vec<(String, RetReadPath)>),
     Defer,
     Decline,
 }
@@ -36,29 +36,122 @@ impl Analyzer {
         }
     }
 
-    /// the ghost machinery's `Option<i64>` projection of a ret-read key
-    /// — the fiction ghost's key stays int-keyed exactly as before
-    /// (string and dynamic keys mint key-`None` ghosts)
-    fn ret_read_slot_key(k: &RetReadKey) -> Option<i64> {
-        match k {
-            RetReadKey::Int(i) => Some(*i),
-            _ => None,
+    /// Card 3d: the unified param-rooted path resolver — an expression
+    /// resolves to the (param, read PATH) pairs its value grounds in,
+    /// where a bare parameter or a direct param alias yields the EMPTY
+    /// path (the caller appends hops). The walk descends index/field
+    /// chains (each hop appends its `RetReadKey`, capped at 16 hops),
+    /// threads through bindings' recorded read faces (with the
+    /// store-param gate — a param the fn stores into never grounds a
+    /// read, the swap idiom stays excluded) and through forwarding
+    /// calls (`forwarded_ret_reads`). Everything else declines.
+    fn resolve_param_path(&self, fn_ptr: NodeId, params: &[String], expr: &Expr) -> ForwardFace {
+        const MAX_PATH_HOPS: usize = 16;
+        match expr {
+            Expr::Identifier { name, .. } => {
+                if params.iter().any(|p| p == name) {
+                    return ForwardFace::Propagated(vec![(name.clone(), Vec::new())]);
+                }
+                // the faces ride the binding they were recorded on, but
+                // only the CURRENT fn's own bindings may ground them: a
+                // binding below the fn's scope entry is a captured
+                // outer-function local, never a same-named parameter of
+                // this fn — its faces name the outer fn's params
+                let fn_scope_floor = self.fn_scope_entries.last().copied().unwrap_or(0);
+                if let Ok((depth, b)) = self.walk.resolve_binding(name)
+                    && depth >= fn_scope_floor
+                {
+                    if let Some(idx) = b.param_alias_face
+                        && let Some(p) = params.get(idx)
+                    {
+                        return ForwardFace::Propagated(vec![(p.clone(), Vec::new())]);
+                    }
+                    if let Some((p, path)) = &b.row_read_face {
+                        // the stored param keeps the impure mark (the
+                        // swap idiom)
+                        if self
+                            .fn_store_params
+                            .get(&fn_ptr)
+                            .is_some_and(|s| s.contains(p))
+                        {
+                            return ForwardFace::Decline;
+                        }
+                        return ForwardFace::Propagated(vec![(p.clone(), path.clone())]);
+                    }
+                    if let Some(fwd) = &b.call_read_face {
+                        // the initializer's grounded pairs were recorded
+                        // at the local's own walk (an empty record is a
+                        // call whose face grounds no keys — the unsettled
+                        // callee's Defer marker, retried on the next
+                        // fixpoint pass)
+                        if fwd.is_empty() {
+                            return ForwardFace::Defer;
+                        }
+                        if fwd.iter().any(|(p, _)| {
+                            self.fn_store_params
+                                .get(&fn_ptr)
+                                .is_some_and(|s| s.contains(p))
+                        }) {
+                            return ForwardFace::Decline;
+                        }
+                        return ForwardFace::Propagated(fwd.clone());
+                    }
+                }
+                ForwardFace::Decline
+            }
+            Expr::Index { obj, key, .. } => match self.resolve_param_path(fn_ptr, params, obj) {
+                ForwardFace::Propagated(mut pairs) => {
+                    let k = Self::ret_read_key(key, self.surface.index_base());
+                    if pairs.iter().any(|(_, path)| path.len() >= MAX_PATH_HOPS) {
+                        return ForwardFace::Decline;
+                    }
+                    for (_, path) in pairs.iter_mut() {
+                        path.push(k.clone());
+                    }
+                    ForwardFace::Propagated(pairs)
+                }
+                other => other,
+            },
+            Expr::Field { obj, name, .. } => match self.resolve_param_path(fn_ptr, params, obj) {
+                ForwardFace::Propagated(mut pairs) => {
+                    let k = RetReadKey::Str(name.clone());
+                    if pairs.iter().any(|(_, path)| path.len() >= MAX_PATH_HOPS) {
+                        return ForwardFace::Decline;
+                    }
+                    for (_, path) in pairs.iter_mut() {
+                        path.push(k.clone());
+                    }
+                    ForwardFace::Propagated(pairs)
+                }
+                other => other,
+            },
+            Expr::Call { callee, args, .. } => match callee.as_ref() {
+                Expr::Identifier { name: cname, .. } => {
+                    self.forwarded_ret_reads(fn_ptr, params, cname, args)
+                }
+                _ => ForwardFace::Decline,
+            },
+            _ => ForwardFace::Decline,
         }
     }
 
     /// the chained-forwarding ret-read face (Stage 2b-2b): `return
     /// g(p)` / `local r = g(p); return r` propagates the clean callee's
-    /// read keys onto `f` for every grounding that maps to one of `f`'s
+    /// read paths onto `f` for every grounding that maps to one of `f`'s
     /// own params. Gates: the callee resolves to a walked fn literal
     /// that is not `fn_ret_read_impure`, the grounded `f` param is
     /// store-free (the swap idiom stays excluded), and the callee does
     /// not store into the forwarded param either. A callee whose body
     /// has not been walked yet defers to the next fixpoint pass.
     /// Oversight fix 7 (the Bug-7 partial-param leak): once a param's
-    /// read keys are in play, its argument MUST ground in one of `f`'s
+    /// read paths are in play, its argument MUST ground in one of `f`'s
     /// own params — a missing, non-identifier, or foreign argument
     /// declines the whole face (a partial forwarding would ground half
-    /// the summary and lie about the other half).
+    /// the summary and lie about the other half). Card 3d: the callee's
+    /// FULL `RetReadPath`s forward (read from `fn_ret_reads`, not the
+    /// 1-hop `fn_ret_read_keys`), and each grounded argument's resolved
+    /// prefix concatenates onto every callee path — `return h(t[0])`
+    /// against `h(u) return u[0]` grounds `f` at `t[0][0]`.
     fn forwarded_ret_reads(
         &self,
         fn_ptr: NodeId,
@@ -66,7 +159,14 @@ impl Analyzer {
         callee_name: &str,
         args: &[Expr],
     ) -> ForwardFace {
+        const MAX_PATH_HOPS: usize = 16;
         let Some(callee) = self.resolve_fn(callee_name) else {
+            // an unresolvable callee (a closure param, a builtin, an
+            // unhoisted forward decl) NEVER resolves on later passes —
+            // the walk scopes reset per pass — so declining (not
+            // deferring) keeps the impure mark: a mixed return whose
+            // other arm grounds a real read must never publish a pure
+            // borrow summary through the unresolvable arm
             return ForwardFace::Decline;
         };
         if callee == fn_ptr {
@@ -80,43 +180,49 @@ impl Analyzer {
         if self.fn_ret_read_impure.contains(&callee) {
             return ForwardFace::Decline;
         }
-        let mut grounded: Vec<(String, RetReadKey)> = Vec::new();
+        let mut grounded: Vec<(String, RetReadPath)> = Vec::new();
         let mut any_param = false;
         for (j, g_p) in g_params.iter().enumerate() {
-            let Some(keys) = self
-                .fn_ret_read_keys
+            let Some(callee_paths) = self
+                .fn_ret_reads
                 .get(&callee)
                 .and_then(|m| m.get(g_p))
                 .cloned()
             else {
                 continue;
             };
-            if keys.is_empty() {
+            if callee_paths.is_empty() {
                 continue;
             }
             let Some(arg) = args.get(j) else {
                 return ForwardFace::Decline;
             };
-            let Expr::Identifier { name: an, .. } = arg else {
-                return ForwardFace::Decline;
+            let resolved = match self.resolve_param_path(fn_ptr, params, arg) {
+                ForwardFace::Propagated(pairs) => pairs,
+                ForwardFace::Defer => return ForwardFace::Defer,
+                ForwardFace::Decline => return ForwardFace::Decline,
             };
-            if !params.iter().any(|p| p == an) {
-                return ForwardFace::Decline;
-            }
-            any_param = true;
-            if self
-                .fn_store_params
-                .get(&fn_ptr)
-                .is_some_and(|s| s.contains(an))
-                || self
+            for (an, prefix) in resolved {
+                any_param = true;
+                if self
                     .fn_store_params
-                    .get(&callee)
-                    .is_some_and(|s| s.contains(g_p))
-            {
-                return ForwardFace::Decline;
-            }
-            for k in keys {
-                grounded.push((an.clone(), k));
+                    .get(&fn_ptr)
+                    .is_some_and(|s| s.contains(&an))
+                    || self
+                        .fn_store_params
+                        .get(&callee)
+                        .is_some_and(|s| s.contains(g_p))
+                {
+                    return ForwardFace::Decline;
+                }
+                for cpath in &callee_paths {
+                    let mut combined = prefix.clone();
+                    combined.extend(cpath.iter().cloned());
+                    if combined.len() > MAX_PATH_HOPS {
+                        return ForwardFace::Decline;
+                    }
+                    grounded.push((an.clone(), combined));
+                }
             }
         }
         if !any_param {
@@ -148,45 +254,52 @@ impl Analyzer {
                 .unwrap_or_default(),
             _ => BTreeSet::new(),
         };
-        let row_read: Option<(String, RetReadKey)> = match expr {
-            Some(Expr::Index { obj, key, .. }) => match obj.as_ref() {
-                Expr::Identifier { name: p, .. } => {
-                    let in_params = self
-                        .fn_walk
-                        .last()
-                        .is_some_and(|(_, ps)| ps.iter().any(|q| q == p));
-                    if in_params {
-                        Some((
-                            p.clone(),
-                            Self::ret_read_key(key, self.surface.index_base()),
-                        ))
-                    } else {
-                        None
+        // Card 3d: index/field initializers resolve through the unified
+        // path resolver — a single non-empty path grounds the direct
+        // read face, several (all non-empty — every hop appends a key)
+        // ride the forwarding-local record, and a Defer (an unsettled
+        // forwarding callee inside the chain) stores the empty record
+        // the fixpoint's next pass replaces.
+        let mut row_read: Option<(String, RetReadPath)> = None;
+        let mut call_record: Option<GroundedReads> = None;
+        match expr {
+            Some(e @ (Expr::Index { .. } | Expr::Field { .. })) => {
+                if let Some((fn_ptr, params)) =
+                    self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()))
+                {
+                    match self.resolve_param_path(fn_ptr, &params, e) {
+                        ForwardFace::Propagated(pairs) => {
+                            if pairs.len() == 1 && !pairs[0].1.is_empty() {
+                                row_read = pairs.into_iter().next();
+                            } else if pairs.len() > 1 && pairs.iter().all(|(_, p)| !p.is_empty()) {
+                                call_record = Some(pairs);
+                            }
+                        }
+                        ForwardFace::Defer => call_record = Some(Vec::new()),
+                        // a declined initializer records nothing: the
+                        // later `return r` falls to the alien face and
+                        // keeps the impure mark
+                        ForwardFace::Decline => {}
                     }
                 }
-                _ => None,
-            },
-            _ => None,
-        };
-        let call_record: Option<GroundedReads> = match expr {
-            Some(Expr::Call { callee, args, .. }) => match callee.as_ref() {
-                Expr::Identifier { name: cname, .. } => {
+            }
+            Some(Expr::Call { callee, args, .. }) => {
+                if let Expr::Identifier { name: cname, .. } = callee.as_ref() {
                     let face = self
                         .fn_walk
                         .last()
                         .map(|(fp, ps)| self.forwarded_ret_reads(*fp, ps, cname, args));
                     match face {
-                        Some(ForwardFace::Propagated(pairs)) => Some(pairs),
-                        Some(ForwardFace::Defer) => Some(Vec::new()),
+                        Some(ForwardFace::Propagated(pairs)) => call_record = Some(pairs),
+                        Some(ForwardFace::Defer) => call_record = Some(Vec::new()),
                         // a declined initializer records nothing: the
                         // later `return r` falls to the alien face and
                         // keeps the impure mark
-                        _ => None,
+                        _ => {}
                     }
                 }
-                _ => None,
-            },
-            _ => None,
+            }
+            _ => {}
         };
         // Card 3c: the direct param-alias face (`local u = t`) — the
         // parameter POSITION the binding aliases. A param-rooted
@@ -1712,20 +1825,33 @@ impl Analyzer {
                     // `return g(p)` / `local r = g(p); return r`
                     // spelling (g clean, f store-free on the grounded
                     // param). Every other shape keeps the impure mark.
-                    // The key carries its KIND (`RetReadKey`) for the
+                    // The hops carry their KIND (`RetReadKey`) for the
                     // own lane's exact `SlotLane` (Oversight fix 3).
-                    let mut grounded: Vec<(String, RetReadKey)> = Vec::new();
+                    // Card 3d: the direct and indirect spellings resolve
+                    // through the unified path resolver, so multi-hop
+                    // chains (`return t[0][0]`, `local x = t; return
+                    // x[0][0]`, `local u = t[0]; return u[0]`) ground the
+                    // full `RetReadPath`; a bare `local x = t; return x`
+                    // stays the pure passthrough's business (no path, no
+                    // read face).
+                    let mut grounded: Vec<(String, RetReadPath)> = Vec::new();
                     let mut face = RetReadFace::Alien;
                     match value {
-                        Some(Expr::Index { obj, key, .. }) => {
-                            if let Expr::Identifier { name, .. } = obj.as_ref()
-                                && params.iter().any(|p| p == name)
-                            {
-                                grounded.push((
-                                    name.clone(),
-                                    Self::ret_read_key(key, self.surface.index_base()),
-                                ));
-                                face = RetReadFace::Direct;
+                        Some(e @ (Expr::Index { .. } | Expr::Field { .. })) => {
+                            match self.resolve_param_path(fn_ptr, &params, e) {
+                                ForwardFace::Propagated(pairs)
+                                    if pairs.iter().all(|(_, path)| !path.is_empty()) =>
+                                {
+                                    grounded = pairs;
+                                    face = RetReadFace::Direct;
+                                }
+                                // an unsettled forwarding callee inside
+                                // the chain retries on the next fixpoint
+                                // pass (no impure mark)
+                                ForwardFace::Defer => {
+                                    face = RetReadFace::Forward;
+                                }
+                                _ => {}
                             }
                         }
                         Some(Expr::Identifier { name, .. }) => {
@@ -1740,7 +1866,7 @@ impl Analyzer {
                             let fn_scope_floor = self.fn_scope_entries.last().copied().unwrap_or(0);
                             if let Some((depth, ref b)) = bind
                                 && depth >= fn_scope_floor
-                                && let Some((p, k)) = b.row_read_face.clone()
+                                && let Some((p, path)) = b.row_read_face.clone()
                             {
                                 // the indirect read-then-return face: a
                                 // stored param keeps the impure mark (the
@@ -1751,8 +1877,8 @@ impl Analyzer {
                                     .is_some_and(|s| s.contains(&p))
                                 {
                                     face = RetReadFace::Alien;
-                                } else {
-                                    grounded.push((p, k));
+                                } else if !path.is_empty() {
+                                    grounded.push((p, path));
                                     face = RetReadFace::Direct;
                                 }
                             } else if let Some((depth, ref b)) = bind
@@ -1763,9 +1889,22 @@ impl Analyzer {
                                 // initializer's grounded pairs were
                                 // recorded at the local's own walk (an
                                 // empty record is a call whose face
-                                // grounds no keys — read-free, not alien)
-                                grounded = fwd;
-                                face = RetReadFace::Forward;
+                                // grounds no keys — read-free, not alien).
+                                // Oversight audit (Card 3d): a non-empty
+                                // record naming a param the fn stores
+                                // into keeps the impure mark — the
+                                // forwarding spelling of the swap idiom,
+                                // matching `resolve_param_path`'s gate.
+                                if fwd.iter().any(|(p, _)| {
+                                    self.fn_store_params
+                                        .get(&fn_ptr)
+                                        .is_some_and(|s| s.contains(p))
+                                }) {
+                                    face = RetReadFace::Alien;
+                                } else {
+                                    grounded = fwd;
+                                    face = RetReadFace::Forward;
+                                }
                             }
                         }
                         Some(Expr::Call { callee, args, .. }) => {
@@ -1792,20 +1931,32 @@ impl Analyzer {
                         // next fixpoint pass; an empty propagation (the
                         // callee reads nothing) stays read-free
                     } else {
-                        for (p, k) in grounded {
-                            let slot_key = Self::ret_read_slot_key(&k);
+                        for (p, path) in grounded {
+                            // Card 3d: only real read paths record — a
+                            // bare param/alias grounding (empty path) is
+                            // the passthrough vocabulary's business. The
+                            // 1-hop `fn_ret_read_keys` lane keeps its
+                            // exact-`SlotLane` contract; multi-hop paths
+                            // live in `fn_ret_reads` alone.
+                            if path.is_empty() {
+                                continue;
+                            }
                             self.fn_ret_reads
                                 .entry(fn_ptr)
                                 .or_default()
                                 .entry(p.clone())
                                 .or_default()
-                                .insert(slot_key);
-                            self.fn_ret_read_keys
-                                .entry(fn_ptr)
-                                .or_default()
-                                .entry(p)
-                                .or_default()
-                                .insert(k);
+                                .insert(path.clone());
+                            if path.len() == 1
+                                && let Some(k) = path.first()
+                            {
+                                self.fn_ret_read_keys
+                                    .entry(fn_ptr)
+                                    .or_default()
+                                    .entry(p)
+                                    .or_default()
+                                    .insert(k.clone());
+                            }
                         }
                     }
                 }

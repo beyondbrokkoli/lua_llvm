@@ -626,6 +626,151 @@ impl Analyzer {
         Ok((r, aliases, lineage))
     }
 
+    /// Card 3d: the multi-hop fiction mint — one ghost per hop of one
+    /// `RetReadPath`, chained exactly like `infer_cell_read`'s reads
+    /// (the PR3 `({ { b } })[0][0]` shape): hop 0 grounds in the
+    /// argument's real sites (the `site_slots` birth registration),
+    /// every later hop grounds in the previous hop's ghost (its `real`
+    /// filter is empty — no birth, the same shape). `scalar_gate` is
+    /// the Card 3c branch split: a dying-ctor argument gates scalar
+    /// results at EVERY depth (the row joins `fiction_ty` only — no
+    /// ghost, no lineage), while the identifier/passthrough argument
+    /// keeps its unconditional 1-hop mint and only gates multi-hop
+    /// scalars. `identifier_name` names the lineage's origin (`None`
+    /// keeps the ctor branch's `anon$<site>` spelling). The peeled
+    /// `hop_ty` joins `fiction_ty` either way — the call's return type.
+    #[allow(clippy::too_many_arguments)]
+    fn mint_ret_read_path_fiction(
+        &mut self,
+        expr_id: NodeId,
+        pos: usize,
+        bases: &BTreeSet<usize>,
+        path: &RetReadPath,
+        scalar_gate: bool,
+        identifier_name: Option<&str>,
+        fiction_ty: &mut Option<Ty>,
+        aliases: &mut BTreeSet<usize>,
+        lineage: &mut RowLineage,
+    ) {
+        // an empty path grounds nothing — the bare param/alias case is
+        // the passthrough vocabulary's business, and the mint below
+        // must never run zero hops (its `leaf_ghost` seed would leak
+        // site 0 into `aliases`)
+        if path.is_empty() {
+            return;
+        }
+        // the peeled type of the path's final hop: hop 0 joins the
+        // bases' element types (ghost bases route through
+        // `ghost_row_elem` — real sites are marked needed), every
+        // later hop peels one `Tbl` off
+        let mut hop_ty = Pending;
+        for &s in bases {
+            if is_ghost(&s) {
+                hop_ty = join_ty(&hop_ty, &self.ghost_row_elem(s));
+            } else {
+                hop_ty = join_ty(&hop_ty, &self.lattice.site_elem[s]);
+                self.lattice.needed[s] = true;
+            }
+        }
+        for _ in 1..path.len() {
+            hop_ty = match hop_ty {
+                Tbl(inner) => *inner,
+                Pending => Pending,
+                _ => Conflict,
+            };
+        }
+        if (value_kind(&hop_ty) || matches!(hop_ty, Conflict)) && (scalar_gate || path.len() >= 2) {
+            *fiction_ty = Some(match fiction_ty.take() {
+                None => hop_ty,
+                Some(t) => join_ty(&t, &hop_ty),
+            });
+            return;
+        }
+        let mut cur_bases = bases.clone();
+        let mut prefix: RetReadPath = Vec::with_capacity(path.len());
+        let mut leaf_ghost = 0usize;
+        for k in path {
+            prefix.push(k.clone());
+            let ghost = match self.ret_read_ghosts.entry((expr_id, pos, prefix.clone())) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let g = self.lattice.row_ghost_next;
+                    self.lattice.row_ghost_next += 1;
+                    e.insert(g);
+                    g
+                }
+            };
+            let ghost_key = match k {
+                RetReadKey::Int(i) => Some(GhostKey::Int(*i)),
+                RetReadKey::Str(s) => Some(GhostKey::Str(s.clone())),
+                RetReadKey::Dyn => None,
+            };
+            match self.lattice.ghost_mints.entry(ghost) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(GhostMint {
+                        bases: cur_bases.clone(),
+                        key: ghost_key,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    // the fixpoint's later passes re-mint with the same
+                    // prefix — the bases only ever grow (a set union)
+                    let mint = e.get_mut();
+                    mint.bases.extend(cur_bases.iter().copied());
+                }
+            }
+            if let RetReadKey::Int(kk) = k {
+                let real: Vec<usize> = cur_bases
+                    .iter()
+                    .copied()
+                    .filter(|s| !is_root(s) && !is_ghost(s))
+                    .collect();
+                if let [real_site] = real.as_slice()
+                    && let Some(&slot) = self
+                        .lattice
+                        .site_slots
+                        .get(real_site)
+                        .and_then(|m| m.get(kk))
+                {
+                    let birth = if is_ghost(&slot) {
+                        self.lattice.ghost_site.get(&slot).copied()
+                    } else {
+                        Some(slot)
+                    };
+                    if let Some(b) = birth {
+                        self.lattice.ghost_site.insert(ghost, b);
+                    }
+                }
+            }
+            cur_bases = BTreeSet::from([ghost]);
+            leaf_ghost = ghost;
+        }
+        aliases.insert(leaf_ghost);
+        for &s in bases {
+            let depth = path.len();
+            let name = match identifier_name {
+                Some(n) => n.to_string(),
+                None => format!("anon${s}"),
+            };
+            match lineage.entry(s) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert((name, depth));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    // never lower an existing depth — the deepest read
+                    // through the base wins
+                    if depth > o.get().1 {
+                        o.get_mut().1 = depth;
+                    }
+                }
+            }
+        }
+        *fiction_ty = Some(match fiction_ty.take() {
+            None => hop_ty,
+            Some(t) => join_ty(&t, &hop_ty),
+        });
+    }
+
     pub(super) fn infer_expr(
         &mut self,
         rec: Gate,
@@ -1565,7 +1710,7 @@ impl Analyzer {
                         }
                     }
                 }
-                if let Some(shape) = self.fn_ret_shapes.get(&fn_ptr) {
+                if let Some(shape) = self.fn_ret_shapes.get(&fn_ptr).cloned() {
                     let mut aliases = shape.aliases.clone();
                     aliases.extend(ret_arg_sites);
                     if ret_pinned {
@@ -1585,10 +1730,14 @@ impl Analyzer {
                         }
                     }
                     let mut fiction_ty: Option<Ty> = None;
-                    if let Some(ret_reads) = self.fn_ret_reads.get(&fn_ptr)
-                        && !self.fn_ret_read_impure.contains(&fn_ptr)
+                    if !self.fn_ret_read_impure.contains(&fn_ptr)
+                        && let Some(ret_reads) = self.fn_ret_reads.get(&fn_ptr).cloned()
                     {
-                        for (p, keys) in ret_reads {
+                        // Card 3d: the reads clone out of `self` so the
+                        // mint helper can take `&mut self` (the lattice,
+                        // the ghost registries, the aliases and the
+                        // lineage all mutate per path)
+                        for (p, paths) in &ret_reads {
                             let Some(pos) = params.iter().position(|x| x == p) else {
                                 continue;
                             };
@@ -1614,79 +1763,19 @@ impl Analyzer {
                                 if bases.is_empty() || bases.iter().all(is_ghost) {
                                     continue;
                                 }
-                                let mut row_ty = Pending;
-                                for &s in &bases {
-                                    if is_ghost(&s) {
-                                        row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
-                                    } else {
-                                        row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
-                                        self.lattice.needed[s] = true;
-                                    }
+                                for path in paths {
+                                    self.mint_ret_read_path_fiction(
+                                        expr.id(),
+                                        pos,
+                                        &bases,
+                                        path,
+                                        true,
+                                        None,
+                                        &mut fiction_ty,
+                                        &mut aliases,
+                                        &mut lineage,
+                                    );
                                 }
-                                if value_kind(&row_ty) {
-                                    fiction_ty = Some(match fiction_ty {
-                                        None => row_ty,
-                                        Some(t) => join_ty(&t, &row_ty),
-                                    });
-                                    continue;
-                                }
-                                for k in keys {
-                                    let ghost =
-                                        match self.ret_read_ghosts.entry((expr.id(), pos, *k)) {
-                                            std::collections::btree_map::Entry::Occupied(e) => {
-                                                *e.get()
-                                            }
-                                            std::collections::btree_map::Entry::Vacant(e) => {
-                                                let g = self.lattice.row_ghost_next;
-                                                self.lattice.row_ghost_next += 1;
-                                                e.insert(g);
-                                                g
-                                            }
-                                        };
-                                    self.lattice.ghost_mints.entry(ghost).or_insert_with(|| {
-                                        GhostMint {
-                                            bases: bases.clone(),
-                                            key: k.map(GhostKey::Int),
-                                        }
-                                    });
-                                    for &s in &bases {
-                                        if is_ghost(&s) {
-                                            row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
-                                        } else {
-                                            row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
-                                            self.lattice.needed[s] = true;
-                                        }
-                                        lineage.entry(s).or_insert((format!("anon${s}"), 1));
-                                    }
-                                    if let Some(kk) = k {
-                                        let real: Vec<usize> = bases
-                                            .iter()
-                                            .copied()
-                                            .filter(|s| !is_root(s) && !is_ghost(s))
-                                            .collect();
-                                        if let [real_site] = real.as_slice()
-                                            && let Some(&slot) = self
-                                                .lattice
-                                                .site_slots
-                                                .get(real_site)
-                                                .and_then(|m| m.get(kk))
-                                        {
-                                            let birth = if is_ghost(&slot) {
-                                                self.lattice.ghost_site.get(&slot).copied()
-                                            } else {
-                                                Some(slot)
-                                            };
-                                            if let Some(b) = birth {
-                                                self.lattice.ghost_site.insert(ghost, b);
-                                            }
-                                        }
-                                    }
-                                    aliases.insert(ghost);
-                                }
-                                fiction_ty = Some(match fiction_ty {
-                                    None => row_ty,
-                                    Some(t) => join_ty(&t, &row_ty),
-                                });
                                 continue;
                             }
                             let ret_arg: Option<String> = match args.get(pos) {
@@ -1729,75 +1818,25 @@ impl Analyzer {
                             // and parking it trips the unproven-key wall
                             // ahead of the ret-summary verdict. The
                             // chain's precision is not lost: the
-                            // forwarding-propagated read keys re-ground
+                            // forwarding-propagated read paths re-ground
                             // the mint at the ROOT call, where the bases
                             // are the caller's real sites.
                             if bases.iter().all(is_ghost) {
                                 continue;
                             }
-                            let mut row_ty = Pending;
-                            for k in keys {
-                                let ghost = match self.ret_read_ghosts.entry((expr.id(), pos, *k)) {
-                                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                                    std::collections::btree_map::Entry::Vacant(e) => {
-                                        let g = self.lattice.row_ghost_next;
-                                        self.lattice.row_ghost_next += 1;
-                                        e.insert(g);
-                                        g
-                                    }
-                                };
-                                self.lattice.ghost_mints.entry(ghost).or_insert_with(|| {
-                                    GhostMint {
-                                        bases: bases.clone(),
-                                        key: k.map(GhostKey::Int),
-                                    }
-                                });
-                                for &s in &bases {
-                                    // Stage 2b-2b (the 2^63 walk panic):
-                                    // a forwarded param's binding aliases
-                                    // carry its param-cell GHOST — the
-                                    // ghost routes through
-                                    // `ghost_row_elem` (the read path's
-                                    // own pattern, infer.rs:421-428),
-                                    // never `site_elem`/`needed` (both
-                                    // are real-site Vecs)
-                                    if is_ghost(&s) {
-                                        row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
-                                    } else {
-                                        row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
-                                        self.lattice.needed[s] = true;
-                                    }
-                                    lineage.entry(s).or_insert((n.clone(), 1));
-                                }
-                                if let Some(kk) = k {
-                                    let real: Vec<usize> = bases
-                                        .iter()
-                                        .copied()
-                                        .filter(|s| !is_root(s) && !is_ghost(s))
-                                        .collect();
-                                    if let [real_site] = real.as_slice()
-                                        && let Some(&slot) = self
-                                            .lattice
-                                            .site_slots
-                                            .get(real_site)
-                                            .and_then(|m| m.get(kk))
-                                    {
-                                        let birth = if is_ghost(&slot) {
-                                            self.lattice.ghost_site.get(&slot).copied()
-                                        } else {
-                                            Some(slot)
-                                        };
-                                        if let Some(b) = birth {
-                                            self.lattice.ghost_site.insert(ghost, b);
-                                        }
-                                    }
-                                }
-                                aliases.insert(ghost);
+                            for path in paths {
+                                self.mint_ret_read_path_fiction(
+                                    expr.id(),
+                                    pos,
+                                    &bases,
+                                    path,
+                                    false,
+                                    Some(&n),
+                                    &mut fiction_ty,
+                                    &mut aliases,
+                                    &mut lineage,
+                                );
                             }
-                            fiction_ty = Some(match fiction_ty {
-                                None => row_ty,
-                                Some(t) => join_ty(&t, &row_ty),
-                            });
                         }
                     }
                     let ty = fiction_ty.unwrap_or_else(|| shape.ty.clone());

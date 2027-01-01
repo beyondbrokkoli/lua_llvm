@@ -89,11 +89,16 @@ struct Binding {
     /// is a BORROWER-style share, never an owner, so `do local x =
     /// id(a) end` frees nothing and `a` stays live.
     passthrough_sites: BTreeSet<usize>,
-    /// the indirect ret-read face (`local x = t[0]`): the grounding
-    /// (param, key-kind) pair, carried ON THE BINDING (Oversight fix 4)
-    /// so an inner-block shadow can never clobber an outer binding's
-    /// record and a branch write never bleeds across scopes
-    row_read_face: Option<(String, RetReadKey)>,
+    /// the indirect ret-read face (`local x = t[0]`; Card 3d generalizes
+    /// the single key to a full multi-hop `RetReadPath`, so
+    /// `local u = t[0]` feeding `u[0]` and `local x = t` feeding
+    /// `x[0][0]` record the whole chain): the grounding (param, read
+    /// path) pair, carried ON THE BINDING (Oversight fix 4) so an
+    /// inner-block shadow can never clobber an outer binding's record
+    /// and a branch write never bleeds across scopes. The path is never
+    /// empty when present — a bare parameter or a direct param alias is
+    /// the `param_alias_face` vocabulary, not a row read.
+    row_read_face: Option<(String, RetReadPath)>,
     /// the chained-forwarding ret-read face (`local r = g(t)`): the
     /// callee's grounded (param, key-kind) pairs, on the binding for
     /// the same scope-correctness reasons
@@ -154,12 +159,19 @@ type CallSiteKeyBorrowers = BTreeMap<(NodeId, usize, Option<i64>), BTreeSet<(usi
 /// on them, and any hitting key here refuses the site outright (F7 P0)
 type CallSiteShadowedClaims = BTreeSet<(NodeId, usize, Option<i64>)>;
 
-/// the grounded (param, key) pairs a ret-read face records (Stage
-/// 2b-2b) — the forwarding locals' record type. The key carries its
-/// KIND (`RetReadKey`) so the own lane can emit the exact `SlotLane`
-/// (the Oversight's fix 3): `const_key_value`'s `Option<i64>` loses
-/// string keys entirely.
-type GroundedReads = Vec<(String, RetReadKey)>;
+/// the grounded (param, read-path) pairs a ret-read face records (Stage
+/// 2b-2b) — the forwarding locals' record type. The path's hops carry
+/// their KIND (`RetReadKey`) so the own lane can emit the exact
+/// `SlotLane` (the Oversight's fix 3): `const_key_value`'s
+/// `Option<i64>` loses string keys entirely.
+type GroundedReads = Vec<(String, RetReadPath)>;
+
+/// Card 3d: one ret-read PATH — the hops of a param-row read chain,
+/// outermost first (`t[0][0]` is `[Int(0), Int(0)]`, `t.a.b` is
+/// `[Str("a"), Str("b")]`). Paths are never empty when recorded: a bare
+/// parameter or a direct param alias grounds through
+/// `param_alias_face` / `fn_ret_params`, not through a row read.
+pub(super) type RetReadPath = Vec<RetReadKey>;
 
 /// the kind of one ret-read key (Stage 2b-2b, Oversight fix 3):
 /// `Int` carries the SHIFTED concrete key (`const_key_value`),
@@ -809,9 +821,9 @@ struct Analyzer {
     /// fn's symbol escapes as an address, so it can never gain hidden
     /// borrower arguments (F7 Stage 2b-1)
     addr_taken: BTreeSet<NodeId>,
-    fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
+    fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<RetReadPath>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
-    ret_read_ghosts: BTreeMap<(NodeId, usize, Option<i64>), usize>,
+    ret_read_ghosts: BTreeMap<(NodeId, usize, RetReadPath), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_nonparam_table: BTreeSet<NodeId>,
     /// fns whose body ends in a valued `return` — the Stage 2b-2b
@@ -1216,7 +1228,19 @@ pub fn analyze_with_own_plan(
         {
             pure_passthrough.insert(*fn_ptr, i);
         }
-        if !ret_read_impure && let Some(reads) = a.fn_ret_read_keys.get(fn_ptr) {
+        // Card 3d belt-and-suspenders: a fn with any multi-hop ret-read
+        // path never summarizes its reads — a 1-hop `SlotLane` contract
+        // would vouch for only part of the fn's return-channel reads
+        // (the compiled lane's `BorrowOfParamSlot` must never see a
+        // partial multi-level contract)
+        let multi_hop = a
+            .fn_ret_reads
+            .get(fn_ptr)
+            .is_some_and(|m| m.values().any(|paths| paths.iter().any(|p| p.len() > 1)));
+        if !ret_read_impure
+            && !multi_hop
+            && let Some(reads) = a.fn_ret_read_keys.get(fn_ptr)
+        {
             let mut by_idx: BTreeMap<usize, BTreeSet<RetReadKey>> = BTreeMap::new();
             for (p, keys) in reads {
                 let Some(pos) = params.iter().position(|x| x == p) else {
