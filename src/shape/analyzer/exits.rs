@@ -299,16 +299,62 @@ impl Analyzer {
         let boundary = self.fn_scope_entries.is_empty();
         let mut plain: Vec<super::facts::DoExitFree> = Vec::new();
         let mut keeps: Vec<super::facts::DoExitFree> = Vec::new();
+        // Card 3e Family C: the return edge carries the `ArmSplit`
+        // frees too — a mixed binding outliving the return dies under
+        // its tag on this edge, not only on the unwind/root paths.
+        let mut arm_frees: Vec<super::facts::ArmFreeEntry> = Vec::new();
         for depth in (entry..self.walk.scopes.len()).rev() {
-            if let Ok((frees, _)) = self.compute_scope_frees(depth, false) {
+            if let Ok((frees, arms)) = self.compute_scope_frees(depth, true) {
                 for mut f in frees {
                     if boundary {
-                        f.keeps.clear();
+                        // Card 3e Family B: the boundary clear exists to
+                        // drop NAME keeps (their borrowers die with the
+                        // frame), but it also wiped the `Keep::Ghost`
+                        // spares — a donor whose row a sibling housing
+                        // still owns lost its keep on the taken return
+                        // path and the row died twice (the W1-local-lit
+                        // / IA-local-lit DOUBLE FREE). Ghost keeps ride
+                        // the mint-time registry, never a frame local,
+                        // so they survive the boundary like the
+                        // root-exit plan's spares always have.
+                        f.keeps
+                            .retain(|k| matches!(k, super::facts::Keep::Ghost(_)));
                     }
                     if reach.contains(&f.site) {
                         keeps.push(f);
                     } else {
                         plain.push(f);
+                    }
+                }
+                for mut arm in arms {
+                    // the returned value's sites escape with the return
+                    // — the caller owns their death contract, so an arm
+                    // free for the same carrier would race it
+                    let escapes = self
+                        .walk
+                        .scopes
+                        .get(depth)
+                        .and_then(|scope| scope.get(&arm.carrier))
+                        .is_some_and(|bind| {
+                            bind.shape
+                                .aliases
+                                .iter()
+                                .copied()
+                                .filter(|s| !is_root(s))
+                                .any(|s| reach.contains(&s))
+                        });
+                    if escapes {
+                        continue;
+                    }
+                    if boundary {
+                        arm.keeps
+                            .retain(|k| matches!(k, super::facts::Keep::Ghost(_)));
+                    }
+                    if !arm_frees
+                        .iter()
+                        .any(|e| e.carrier == arm.carrier && e.tag == arm.tag)
+                    {
+                        arm_frees.push(arm);
                     }
                 }
             }
@@ -322,6 +368,13 @@ impl Analyzer {
         keeps.dedup_by_key(|f| (f.site, f.carrier.clone()));
         if !keeps.is_empty() {
             self.own.ret_path_keep_frees.insert(stmt, keeps);
+        }
+        if arm_frees.is_empty() {
+            // Card 3e: a return edge that stopped planning arm frees in
+            // this (more-settled) pass must drop its stale entry.
+            self.own.arm_exit_edge_frees.remove(&stmt);
+        } else {
+            self.own.arm_exit_edge_frees.insert(stmt, arm_frees);
         }
         if let Some((v, ty)) = value
             && !matches!(ty, Tbl(_) | Pending)

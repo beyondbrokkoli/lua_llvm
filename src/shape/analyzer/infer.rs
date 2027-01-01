@@ -1730,9 +1730,16 @@ impl Analyzer {
                         }
                     }
                     let mut fiction_ty: Option<Ty> = None;
-                    if !self.fn_ret_read_impure.contains(&fn_ptr)
-                        && let Some(ret_reads) = self.fn_ret_reads.get(&fn_ptr).cloned()
-                    {
+                    // Card 3e Family C: the `fn_ret_read_impure` gate is
+                    // gone here — a mixed-return callee with at least
+                    // one param-read path still mints its fiction ghosts
+                    // at the call site, and the caller's death contract
+                    // for the call result comes from the per-edge
+                    // `ArmSplit` (the call join tag), not from skipping
+                    // the mint. `ret_origin.rs` is untouched: the
+                    // compiled lane keeps its exact `W_RET_PATHS`
+                    // refusals.
+                    if let Some(ret_reads) = self.fn_ret_reads.get(&fn_ptr).cloned() {
                         // Card 3d: the reads clone out of `self` so the
                         // mint helper can take `&mut self` (the lattice,
                         // the ghost registries, the aliases and the
@@ -1838,6 +1845,51 @@ impl Analyzer {
                                 );
                             }
                         }
+                    }
+                    // Card 3e Family C: materialize the call site's
+                    // return edges — a param-read edge's aliases become
+                    // the caller's minted fiction ghost(s) (the callee's
+                    // own read never ghosted: its param carries no cell
+                    // ghost) and its lineage carries the call's arg
+                    // grounding (`arm_defers` reads it: a live-local
+                    // arg's origin is still housed by the donor — defer;
+                    // a dying temp arg's origin is housed by nobody —
+                    // Fire), a fresh edge keeps its raw shape — so
+                    // `plan_mixed`'s `Prov::Call` union check matches
+                    // the caller's aliases.
+                    if let Some(details) = self.fn_ret_edge_detail_map.get(&fn_ptr) {
+                        let mut edges: Vec<(NodeId, TableShape)> = Vec::new();
+                        for (ret_stmt, edge_shape, reads) in details {
+                            // the raw edge's own aliases ride along (a
+                            // fresh edge keeps its ctor site; a read edge
+                            // whose param carries a cell ghost keeps it)
+                            let mut aliases = edge_shape.aliases.clone();
+                            let mut edge_lineage = BTreeMap::new();
+                            if let Some(reads) = reads {
+                                for (p, path) in reads {
+                                    if let Some(pos) = params.iter().position(|x| x == p)
+                                        && let Some(&g) = self.ret_read_ghosts.get(&(
+                                            expr.id(),
+                                            pos,
+                                            path.clone(),
+                                        ))
+                                    {
+                                        aliases.insert(g);
+                                    }
+                                }
+                                edge_lineage = lineage.clone();
+                            }
+                            edges.push((
+                                *ret_stmt,
+                                TableShape {
+                                    ty: edge_shape.ty.clone(),
+                                    layout: edge_shape.layout,
+                                    aliases,
+                                    lineage: edge_lineage,
+                                },
+                            ));
+                        }
+                        self.call_ret_edge_shapes.insert(expr.id(), edges);
                     }
                     let ty = fiction_ty.unwrap_or_else(|| shape.ty.clone());
                     Ok((ty, aliases, lineage))

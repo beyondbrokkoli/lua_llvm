@@ -1,7 +1,7 @@
 use super::super::BindingKey;
 use super::super::constraints::UnknownStore;
 use super::{BindingCoord, Checker, Frame, WalkSnap, omni};
-use crate::ast::NodeId;
+use crate::ast::{Expr, NodeId};
 use crate::diag::Diagnostic;
 use crate::shape::ty::Ty;
 use crate::shape::{BOUNDARY_ROOT, MOVED_ROOT, is_ghost, is_root, join_ty};
@@ -15,6 +15,8 @@ impl Checker {
             fns: BTreeMap::new(),
             born: BTreeSet::new(),
             captures: BTreeSet::new(),
+            param_aliases: BTreeSet::new(),
+            param_row_reads: BTreeSet::new(),
         });
     }
     pub(super) fn end_scope(&mut self) {
@@ -99,6 +101,96 @@ impl Checker {
                 .unwrap_or(usize::MAX),
             name.to_string(),
         )
+    }
+
+    /// Card 3e Family A: the frame that owns `name`'s visible binding,
+    /// innermost first.
+    fn owning_frame(&self, name: &str) -> Option<&Frame> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|f| f.types.contains_key(name))
+    }
+
+    fn name_is_param_alias(&self, name: &str) -> bool {
+        self.owning_frame(name)
+            .is_some_and(|f| f.param_aliases.contains(name))
+    }
+
+    fn name_is_param_row_read(&self, name: &str) -> bool {
+        self.owning_frame(name)
+            .is_some_and(|f| f.param_row_reads.contains(name))
+    }
+
+    /// Card 3e Family A: does this expression hand back a row a
+    /// parameter (or a param alias / a prior param-row-read binding)
+    /// still owns? A bare param alias identifier is NOT a row read —
+    /// the bare-param wrap faces (`return { t }`, `local u = { t }`)
+    /// stay untouched.
+    pub(super) fn is_param_row_read_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Identifier { name, .. } => self.name_is_param_row_read(name),
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => self.row_read_base(obj),
+            Expr::Call { .. } => self.call_param_row_reads.contains(&expr.id()),
+            _ => false,
+        }
+    }
+
+    fn row_read_base(&self, obj: &Expr) -> bool {
+        match obj {
+            Expr::Identifier { name, .. } => {
+                self.name_is_param_alias(name) || self.name_is_param_row_read(name)
+            }
+            Expr::Index { obj, .. } | Expr::Field { obj, .. } => self.row_read_base(obj),
+            Expr::Call { .. } => self.call_param_row_reads.contains(&obj.id()),
+            _ => false,
+        }
+    }
+
+    /// Card 3e Family A: reclassify `name`'s visible binding after its
+    /// initializer/assignment was checked — a param-row-read binding
+    /// joins `param_row_reads`, a param/param-alias alias joins
+    /// `param_aliases`, anything else (a fresh table, a scalar, a
+    /// function) leaves both sets. `top_frame` selects the freshly
+    /// pushed frame for a decl; an assignment updates the frame that
+    /// owns the visible binding (root-level bindings carry no frame and
+    /// are never param-classified).
+    pub(super) fn note_param_class(&mut self, name: &str, expr: &Expr, top_frame: bool) {
+        let read = self.is_param_row_read_expr(expr);
+        let alias = !read
+            && match expr {
+                Expr::Identifier { name: n, .. } => self.name_is_param_alias(n),
+                _ => false,
+            };
+        let top_idx = self.frames.len().checked_sub(1);
+        let frame = if top_frame {
+            top_idx.and_then(|idx| self.frames.last_mut().map(|f| (idx, f)))
+        } else {
+            self.frames
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find(|(_, f)| f.types.contains_key(name))
+        };
+        if let Some((idx, frame)) = frame {
+            // Card 3e Family A: a conditional branch reassigning an
+            // outer-scope local (`idx` below the branch's floor frame)
+            // may not run — its classification UNIONS into the binding's
+            // (only insertions, never a clear). Locals declared inside
+            // the branch, and unconditional reassignments, keep the
+            // clear-then-set behavior.
+            let branch_union =
+                !top_frame && self.cond_floors.last().is_some_and(|&floor| idx < floor);
+            if !branch_union {
+                frame.param_row_reads.remove(name);
+                frame.param_aliases.remove(name);
+            }
+            if read {
+                frame.param_row_reads.insert(name.to_string());
+            } else if alias {
+                frame.param_aliases.insert(name.to_string());
+            }
+        }
     }
 
     pub(super) fn flow_coord_decl(&self, name: &str) -> BindingCoord {

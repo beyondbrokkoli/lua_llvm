@@ -189,6 +189,8 @@ impl<'a> IrLowerer<'a> {
             kind: ReturnKind::Inline { ty: ret_ty.clone() },
             exit: None,
             args: Vec::new(),
+            call_tag: None,
+            tag_args: Vec::new(),
         });
         let entry = self.new_block();
         self.current_block = entry;

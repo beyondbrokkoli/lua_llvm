@@ -642,6 +642,31 @@ pub fn render_shape(facts: &ShapeFacts, ast: &[Stmt]) -> String {
         }
     }
 
+    {
+        let arm_exit_edge: Vec<String> = facts
+            .arm_exit_edge_frees
+            .iter()
+            .flat_map(|(stmt, splits)| {
+                splits.iter().map(move |e| {
+                    format!(
+                        "  @line {} {} tag {} nothing_on={} keeps: {}",
+                        line_of(*stmt),
+                        e.carrier,
+                        render_tag(&e.tag, &line_of),
+                        e.nothing_on,
+                        render_keeps(&e.keeps)
+                    )
+                })
+            })
+            .collect();
+        if !arm_exit_edge.is_empty() {
+            emitf("arm-exit-edge-frees:".into());
+            for entry in arm_exit_edge {
+                emitf(entry);
+            }
+        }
+    }
+
     if !facts.join_tags.is_empty() {
         emitf("join-tags:".into());
         for (stmt, defer) in &facts.join_tags {

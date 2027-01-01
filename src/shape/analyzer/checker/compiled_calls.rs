@@ -58,6 +58,22 @@ impl Checker {
         stmt_position: bool,
         in_divergent: bool,
     ) -> Result<Ty, Diagnostic> {
+        // Card 3e Family A: a compiled callee whose every return path
+        // hands back a param-row-read — `ParamRowAttached` minus the
+        // pure bare-param passthroughs, with recorded read keys — marks
+        // its call so a ctor/cell store of the result refuses. A bare
+        // passthrough (`return p`, `id(t)`) never marks.
+        if !in_divergent
+            && self.ctx.ret_origin.get(&fn_ptr) == Some(&crate::shape::RetOrigin::ParamRowAttached)
+            && !self.ctx.pure_passthrough.contains_key(&fn_ptr)
+            && self
+                .ctx
+                .ret_param_reads
+                .get(&fn_ptr)
+                .is_some_and(|m| !m.is_empty())
+        {
+            self.call_param_row_reads.insert(expr.id());
+        }
         let def = self.fn_defs.get(&fn_ptr).cloned().expect(
             "'{name}' holds no function body — fn_defs feeds every \
              resolver; the checker records every accepted fn's literal",
@@ -324,6 +340,11 @@ impl Checker {
             };
             self.declare_var(lat, p.clone(), pty.clone(), Some(key))?;
             lat.unify(&pty, aty)?;
+            // Card 3e Family A: the compiled body's parameters are the
+            // anchor of the param-alias/param-row-read tracking.
+            if let Some(frame) = self.frames.last_mut() {
+                frame.param_aliases.insert(p.clone());
+            }
         }
         self.push_return_ctx(def.ret.clone());
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
@@ -343,7 +364,7 @@ impl Checker {
         self.fn_base_frames.pop();
         self.loop_depth = saved_loop_depth;
         let ret = match self.return_ctxs.pop() {
-            Some(ReturnCtx::Internal(ty)) => lat.resolve(&ty),
+            Some(ReturnCtx::Internal(ty, _)) => lat.resolve(&ty),
             _ => unreachable!("push_return_ctx just pushed an Internal context"),
         };
         self.end_scope();

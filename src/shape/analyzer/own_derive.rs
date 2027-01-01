@@ -565,6 +565,20 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 legacy.push((true, f));
             }
             let dv_all = derived.get(&stmt).cloned().unwrap_or_default();
+            // Card 3e Family C: a carrier with an `ArmSplit` free on
+            // this return edge never gets an unconditional derived row —
+            // the arm free is the only death contract for that carrier
+            // on this edge (both the by_site extras and the plain rows).
+            let arm_carriers: BTreeSet<&str> = self
+                .inputs
+                .arm_exit_edge_frees
+                .get(&stmt)
+                .map(|arms| arms.iter().map(|e| e.carrier.as_str()).collect())
+                .unwrap_or_default();
+            let dv_all: Vec<DoExitFree> = dv_all
+                .into_iter()
+                .filter(|f| !arm_carriers.contains(f.carrier.as_str()))
+                .collect();
             let any_derived = !dv_all.is_empty();
             let extras: Vec<DoExitFree> = dv_all.iter().filter(|f| f.by_site).cloned().collect();
             let dv: Vec<DoExitFree> = dv_all.into_iter().filter(|f| !f.by_site).collect();

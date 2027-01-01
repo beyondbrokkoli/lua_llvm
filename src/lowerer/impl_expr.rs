@@ -201,6 +201,15 @@ impl<'a> IrLowerer<'a> {
                     },
                     exit: None,
                     args: Vec::new(),
+                    // Card 3e Family C: the call join's tag phi —
+                    // active only when the shape lane planned an
+                    // `ArmSplit` for this call's mixed result.
+                    call_tag: if self.shape.call_join_tags.contains_key(&call_ptr) {
+                        Some(call_ptr)
+                    } else {
+                        None
+                    },
+                    tag_args: Vec::new(),
                 });
                 let frame_base = self.scopes.len();
                 let frame_depth = *self.shape.fn_body_depths.get(&fn_ptr).expect(

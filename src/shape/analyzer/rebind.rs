@@ -83,14 +83,24 @@ impl Analyzer {
         else {
             return fallback(self);
         };
-        let arms: Vec<TableShape> = match prov {
-            Prov::If(stmt) => self
+        let call_edges: Option<Vec<(NodeId, TableShape)>> = match &prov {
+            Prov::Call(expr) => self.call_ret_edge_shapes.get(expr).cloned(),
+            _ => None,
+        };
+        let arms: Vec<TableShape> = match (&prov, &call_edges) {
+            (Prov::If(stmt), _) => self
                 .join_arm_shapes
-                .get(&(stmt, name.to_string()))
-                .map(|(t, e)| vec![t.clone(), e.clone()]),
-            Prov::Call(expr) => self.fn_ret_edge_shapes.get(&expr).cloned(),
-        }
-        .unwrap_or_default();
+                .get(&(*stmt, name.to_string()))
+                .map(|(t, e)| vec![t.clone(), e.clone()])
+                .unwrap_or_default(),
+            // Card 3e Family C: the call join reads the SUBSTITUTED
+            // per-call-site edges (the caller's fiction ghosts in the
+            // borrowed edges' aliases) — without them the union can
+            // never match and the plan falls back, exactly the
+            // pre-Card-3e behavior.
+            (Prov::Call(_), Some(edges)) => edges.iter().map(|(_, s)| s.clone()).collect(),
+            (Prov::Call(_), None) => Vec::new(),
+        };
         let union: BTreeSet<usize> = arms
             .iter()
             .flat_map(|a| a.aliases.iter().copied())
@@ -130,11 +140,23 @@ impl Analyzer {
                     keeps,
                 }
             }
-            Prov::Call(expr) => MixedPlan::ArmSplit {
-                tag: TagSrc::Call(expr),
-                nothing_on: true,
-                keeps,
-            },
+            Prov::Call(expr) => {
+                // Card 3e Family C: record the per-return-edge defer
+                // verdicts — the lowerer's inline join builds the tag
+                // phi from them (`true` = borrowed, nothing to free).
+                if let Some(edges) = &call_edges {
+                    let mut tags = BTreeMap::new();
+                    for ((stmt, _), d) in edges.iter().zip(defer.iter()) {
+                        tags.insert(*stmt, *d);
+                    }
+                    self.call_join_tags.insert(expr, tags);
+                }
+                MixedPlan::ArmSplit {
+                    tag: TagSrc::Call(expr),
+                    nothing_on: true,
+                    keeps,
+                }
+            }
         }
     }
 

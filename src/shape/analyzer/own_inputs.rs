@@ -26,6 +26,10 @@ pub struct OwnInputs<'a> {
     pub legacy_ret_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
     pub legacy_break_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
     pub legacy_ret_keep_frees: &'a BTreeMap<NodeId, Vec<crate::shape::DoExitFree>>,
+    /// Card 3e Family C: the `ArmSplit` frees planned on return edges —
+    /// a derived exit-edge row for the same carrier would free the
+    /// mixed binding unconditionally, racing the tag-guarded arm free.
+    pub arm_exit_edge_frees: &'a BTreeMap<NodeId, Vec<crate::shape::ArmFreeEntry>>,
     pub site_names: &'a BTreeMap<usize, String>,
     pub call_callee: &'a BTreeMap<NodeId, String>,
     pub step4_deferrals: &'a [super::own_facts::Step4Deferral],
@@ -81,6 +85,7 @@ impl<'a> OwnInputs<'a> {
             legacy_ret_frees: &a.own.ret_path_frees,
             legacy_break_frees: &a.own.break_path_frees,
             legacy_ret_keep_frees: &a.own.ret_path_keep_frees,
+            arm_exit_edge_frees: &a.own.arm_exit_edge_frees,
             site_names: &chk.site_names,
             call_callee,
             step4_deferrals: &a.step4_deferrals,

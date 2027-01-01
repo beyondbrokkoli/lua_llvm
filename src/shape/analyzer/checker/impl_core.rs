@@ -67,6 +67,7 @@ impl Checker {
             call_result_locals: BTreeSet::new(),
             passthrough_locals: BTreeSet::new(),
             call_result_origins: BTreeMap::new(),
+            call_param_row_reads: BTreeSet::new(),
             frame_row_borrows: BTreeMap::new(),
             captured_shadowed_borrows: BTreeSet::new(),
             compiled_store_keeps: BTreeMap::new(),
@@ -459,7 +460,7 @@ impl Checker {
     }
 
     pub(super) fn push_return_ctx(&mut self, expected: Ty) {
-        self.return_ctxs.push(ReturnCtx::Internal(expected));
+        self.return_ctxs.push(ReturnCtx::Internal(expected, false));
     }
 
     pub(super) fn mint_instance(&mut self) -> InstanceId {

@@ -65,6 +65,11 @@ struct ReturnCtx {
     kind: ReturnKind,
     exit: Option<BlockId>,
     args: Vec<(BlockId, AnyReg, Ty)>,
+    /// Card 3e Family C: the inline call whose join carries a tag phi
+    /// (active when `shape.call_join_tags` names the call) — each
+    /// inlined `return` plants its edge's `defer` bool here.
+    call_tag: Option<NodeId>,
+    tag_args: Vec<(BlockId, Reg<Bool>)>,
 }
 
 #[derive(Default)]

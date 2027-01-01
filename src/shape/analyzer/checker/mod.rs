@@ -58,7 +58,14 @@ fn snap_of(
 #[derive(Clone)]
 enum ReturnCtx {
     Boundary,
-    Internal(Ty),
+    /// `param_row_read` ORs across the body's returns: the call marks
+    /// `call_param_row_reads` when ANY return path hands back a
+    /// param-row-read expression (Card 3e Family A) — storing the call
+    /// result into a ctor/cell refuses even for mixed-return callees,
+    /// while plain local bindings (`local r = g(a, c)`) stay unaffected:
+    /// their join is the shape lane's `ArmSplit` business, never a
+    /// checker-side store wall.
+    Internal(Ty, bool),
 }
 
 struct Frame {
@@ -67,6 +74,13 @@ struct Frame {
     fns: BTreeMap<String, Option<NodeId>>,
     born: BTreeSet<String>,
     captures: BTreeSet<String>,
+    /// Card 3e Family A: names bound to a param of an active expansion
+    /// or to another param alias (`local u = t`).
+    pub(super) param_aliases: BTreeSet<String>,
+    /// Card 3e Family A: names bound to a param-row-read expression
+    /// (`local x = t[0]`, a forwarded read call, …) — storing one of
+    /// these (or a read rooted in one) into a cell refuses.
+    pub(super) param_row_reads: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -298,6 +312,12 @@ pub(super) struct Checker {
     w1_hidden_keep_stores: BTreeSet<NodeId>,
     scc_faces_applied: BTreeSet<NodeId>,
     checking_compiled: Option<NodeId>,
+    /// Card 3e Family A: call expressions whose every return path hands
+    /// back a param-row-read (the auto lane reads the inlined body's
+    /// `ReturnCtx` flag; the compiled lane reads `ret_origin` minus the
+    /// pure passthroughs) — a ctor store or cell store of such a call
+    /// refuses.
+    call_param_row_reads: BTreeSet<NodeId>,
     cycle_call_tys: BTreeMap<NodeId, Vec<Ty>>,
     compiled_env_aliases: BTreeMap<NodeId, BTreeSet<String>>,
     cond_floors: Vec<usize>,

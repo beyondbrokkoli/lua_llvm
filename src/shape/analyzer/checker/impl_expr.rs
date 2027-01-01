@@ -102,6 +102,21 @@ impl Checker {
                             )));
                         }
                     }
+                    // Card 3e Family A: a param-row-read value never
+                    // enters a constructor — borrows hold no ownership,
+                    // and cells own exactly the headers they are given.
+                    // A bare param alias (`{ t }`) is not a row read and
+                    // stays legal; a scalar param read is gated off by
+                    // the table-type conjunct.
+                    if self.is_param_row_read_expr(e)
+                        && (matches!(lat.resolve(&ty), Ty::Tbl(_))
+                            || matches!(lat.resolve(&elem), Ty::Tbl(_)))
+                    {
+                        return Err(Diagnostic::lifetime(
+                            "a row read cannot be stored — borrows hold no \
+                             ownership, and cells own exactly the headers they are given",
+                        ));
+                    }
                 }
                 // the D5 container guard (Stage 2b-2a review fix wip5):
                 // a ctor in EXPRESSION position re-inserting a

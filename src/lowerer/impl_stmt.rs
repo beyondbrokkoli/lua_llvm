@@ -1375,11 +1375,11 @@ impl<'a> IrLowerer<'a> {
                         exit
                     }
                 };
-                self.return_ctxs.last_mut().unwrap().args.push((
-                    self.current_block,
-                    val_reg,
-                    val_ty.clone().unwrap_or(Ty::Unknown(0)),
-                ));
+                // Card 3e Family C: the (block, reg) capture and the
+                // join-tag plant happen at the jump site below — the
+                // return edge's arm free branches mid-lowering, and a
+                // phi entry naming a pre-branch block breaks the
+                // backend's predecessor match.
                 let escape_return =
                     matches!(val_ty, Some(Ty::Closure(_)) | Some(Ty::ClosureSet(_)));
                 if escape_return && let Some(frame) = self.fn_frames.last_mut() {
@@ -1627,6 +1627,25 @@ impl<'a> IrLowerer<'a> {
                     self.emit_detached_cell_frees(false);
                 }
                 self.emit_frees(&frees, &PointKey::Before(stmt.id()))?;
+                // Card 3e Family C: the return edge's `ArmSplit` frees —
+                // a mixed binding outliving the return dies under its
+                // tag here. A carrier the return value itself carries
+                // escapes to the caller; its arm free would race the
+                // caller's death contract.
+                if let Some(arms) = self.shape.arm_exit_edge_frees.get(&stmt.id()) {
+                    for e in arms {
+                        if escape_binding
+                            .as_ref()
+                            .is_some_and(|(name, _)| name == &e.carrier)
+                        {
+                            continue;
+                        }
+                        if self.is_suppressed_exit(&PointKey::Before(stmt.id()), &e.carrier) {
+                            continue;
+                        }
+                        self.emit_arm_free(e)?;
+                    }
+                }
                 self.emit_stmt_temp_frees(stmt)?;
                 self.null_moves_of(stmt)?;
                 if boundary {
@@ -1682,6 +1701,31 @@ impl<'a> IrLowerer<'a> {
                             frame.return_deaths.push((k, r, orphaned, allocs));
                         }
                     }
+                }
+                // Card 3e Family C: the return edge's (block, reg)
+                // capture and the inline call's join-tag plant happen
+                // HERE — after any arm-free branch rewiring — so the
+                // phis name the block that actually jumps to the exit.
+                self.return_ctxs.last_mut().unwrap().args.push((
+                    self.current_block,
+                    val_reg,
+                    val_ty.clone().unwrap_or(Ty::Unknown(0)),
+                ));
+                if let Some(call_expr) = self.return_ctxs.last().unwrap().call_tag {
+                    let nothing = self
+                        .shape
+                        .call_join_tags
+                        .get(&call_expr)
+                        .and_then(|m| m.get(&stmt.id()))
+                        .copied()
+                        .unwrap_or(true);
+                    let r = self.next_reg();
+                    self.emit(bridges::load_bool(Reg::new(r), nothing));
+                    self.return_ctxs
+                        .last_mut()
+                        .unwrap()
+                        .tag_args
+                        .push((self.current_block, Reg::new(r)));
                 }
                 self.terminate(Terminator::Jump(exit));
                 self.current_block = self.new_block();

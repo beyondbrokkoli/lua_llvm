@@ -856,10 +856,13 @@ fn w2b2a_housing_via_param_content_refuses() {
     // index-store param rows) downgrades the vouch to Mixed;
     // whole-housing flows keep their FreshOwned contract (measured
     // clean at the seal, unchanged).
+    // Card 3e Family A preempts this face: the checker refuses the
+    // row-typed param-read store (`{ p[0] }`) in BOTH lanes with the
+    // borrow-store wall before the ret-summary verdict is reached.
     assert_refuses(
         "w2b2a_housing_via_param_content",
         HOUSING_VIA_PARAM_CONTENT,
-        DIVERGENT,
+        "a row read cannot be stored",
     );
 }
 
@@ -954,10 +957,13 @@ fn w2b2a_hole1a_call_result_parked_refuses() {
     // still aliased `a`'s slot. The whitelist treats EVERY call result
     // as contaminating (the callee's summary is the only place that
     // knows the row's identity).
+    // Card 3e Family A preempts this face: `{ g(p) }` stores a
+    // param-row-read call result — the borrow-store wall fires in BOTH
+    // lanes before the ret-summary verdict is reached.
     assert_refuses(
         "w2b2a_hole1a_call_result_parked",
         HOLE1A_CALL_RESULT_PARKED,
-        DIVERGENT,
+        "a row read cannot be stored",
     );
 }
 
@@ -1015,10 +1021,13 @@ fn w2b2a_hole1c_nested_store_parked_refuses() {
     // to the root identifier and taints out, so the later
     // `local r = t[0]; return r[0]` extraction (HousingVia) lands Mixed
     // instead of the unvouchable LocalHousingTransfer.
+    // Card 3e Family A preempts this face: `out[0][0] = p[0]` stores a
+    // param-row read — the borrow-store wall fires in BOTH lanes before
+    // the ret-summary verdict is reached.
     assert_refuses(
         "w2b2a_hole1c_nested_store_parked",
         HOLE1C_NESTED_STORE_PARKED,
-        DIVERGENT,
+        "a row read cannot be stored",
     );
 }
 

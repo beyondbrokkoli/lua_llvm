@@ -59,18 +59,30 @@ impl<'a> IrLowerer<'a> {
             kind: ReturnKind::Boundary,
             exit: None,
             args: Vec::new(),
+            call_tag: None,
+            tag_args: Vec::new(),
         });
+        let mut stmt_error: Option<crate::diag::Diagnostic> = None;
         for stmt in stmts {
             match self.lower_stmt(stmt) {
                 Ok(_) => {}
                 Err(e) => {
-                    self.diagnostics
-                        .push(e.0.with_site(Some(stmt.loc().line as usize)));
+                    stmt_error = Some(e.0.with_site(Some(stmt.loc().line as usize)));
                     break;
                 }
             }
         }
-        if let Err(e) = self.emit_root_frees() {
+        if let Some(e) = &stmt_error {
+            self.diagnostics.push(e.clone());
+        }
+        // Card 3e Family C: a failed statement aborts the program's
+        // lowering — the root drain's plans (ghost keeps captured by
+        // housings that never finished lowering) are meaningless on a
+        // broken module, and resolving them would ICE past the real
+        // refusal.
+        if stmt_error.is_none()
+            && let Err(e) = self.emit_root_frees()
+        {
             self.diagnostics.push(e.0);
         }
         if let Err(e) = self.finalize_return_ctx() {
@@ -166,7 +178,14 @@ impl<'a> IrLowerer<'a> {
         };
         let mut args = ctx.args;
         let real_edges = args.len();
-        if self.blocks[self.current_block].terminator.is_none() {
+        // Card 3e Family C: the inline call's tag phi — every planted
+        // return edge carries its `defer` bool; a fallthrough edge (no
+        // trailing return) means nothing to free. The phi lands in
+        // `call_tag_regs` where every `ArmSplit` arm free for this call
+        // resolves its tag.
+        let mut tag_args = ctx.tag_args;
+        let needs_value_fallthrough = self.blocks[self.current_block].terminator.is_none();
+        if needs_value_fallthrough {
             let fallthrough = if boundary {
                 let r = self.next_reg();
                 self.emit(bridges::load_null(Reg::new(r)));
@@ -177,9 +196,18 @@ impl<'a> IrLowerer<'a> {
                     None => self.zero_reg(kind),
                 }
             };
-            self.terminate(Terminator::Jump(exit));
             args.push((self.current_block, fallthrough, Ty::Unknown(0)));
+            if ctx.call_tag.is_some() {
+                let r = self.next_reg();
+                self.emit(bridges::load_bool(Reg::new(r), true));
+                tag_args.push((self.current_block, Reg::new(r)));
+            }
+            self.terminate(Terminator::Jump(exit));
         }
+        let tag_phi: Option<(NodeId, RegId)> = ctx.call_tag.map(|call_expr| {
+            let tag_reg = self.next_reg();
+            (call_expr, tag_reg)
+        });
         let phi_reg = self.next_reg();
         let returned_folds = std::mem::take(&mut self.returned_carrier_folds);
         if !returned_folds.is_empty() {
@@ -200,6 +228,14 @@ impl<'a> IrLowerer<'a> {
         let phi_args: Vec<(BlockId, AnyReg)> =
             args.iter().map(|(block, reg, _)| (*block, *reg)).collect();
         self.emit(bridges::phi(kind, phi_reg, phi_args));
+        if let Some((call_expr, tag_reg)) = tag_phi {
+            let tag_phi_args: Vec<(BlockId, AnyReg)> = tag_args
+                .iter()
+                .map(|(block, reg)| (*block, AnyReg::Bool(*reg)))
+                .collect();
+            self.emit(bridges::phi(RegKind::Bool, tag_reg, tag_phi_args));
+            self.call_tag_regs.insert(call_expr, Reg::new(tag_reg));
+        }
         if !boundary && real_edges > 1 && matches!(ret_ty, Some(Ty::ClosureSet(_))) {
             self.mint_fat_join(phi_reg, &fat_args, None);
         }

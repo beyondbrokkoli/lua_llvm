@@ -291,6 +291,9 @@ pub struct ShapeFacts {
     pub rebind_frees: BTreeMap<NodeId, BTreeMap<String, Vec<Keep>>>,
     pub self_rebind_frees: BTreeMap<NodeId, BTreeSet<String>>,
     pub join_tags: BTreeMap<NodeId, bool>,
+    /// Card 3e Family C: per-call-site join tags — each return
+    /// statement of the callee mapped to its `defer` bool.
+    pub call_join_tags: BTreeMap<NodeId, BTreeMap<NodeId, bool>>,
     pub store_ghost_keeps: BTreeMap<NodeId, Vec<usize>>,
     pub ctor_ghost_keeps: BTreeMap<NodeId, Vec<(usize, usize)>>,
     pub release_sites: BTreeSet<NodeId>,
@@ -301,6 +304,8 @@ pub struct ShapeFacts {
     pub arm_free_sites: BTreeMap<NodeId, Vec<ArmFreeEntry>>,
     pub arm_do_exit_frees: BTreeMap<(NodeId, u8), Vec<ArmFreeEntry>>,
     pub arm_root_exit_frees: Vec<ArmFreeEntry>,
+    /// Card 3e Family C: `ArmSplit` frees on `Stmt::Return` edges.
+    pub arm_exit_edge_frees: BTreeMap<NodeId, Vec<ArmFreeEntry>>,
     pub move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
     //   Card 3b: the call-arg ctor moves, keyed on the `Expr::Call`'s
     //   NodeId — the lowerer nulls these names right after the call's

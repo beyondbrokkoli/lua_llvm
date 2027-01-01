@@ -365,6 +365,10 @@ struct OwnershipState {
     arm_free_sites: BTreeMap<NodeId, Vec<super::facts::ArmFreeEntry>>,
     arm_do_exit_frees: BTreeMap<(NodeId, u8), Vec<super::facts::ArmFreeEntry>>,
     arm_root_exit_frees: Vec<super::facts::ArmFreeEntry>,
+    /// Card 3e Family C: the `ArmSplit` frees planned on a `Stmt::Return`
+    /// edge — the guarded (tagged) death for a mixed binding whose scope
+    /// outlives the return, keyed by the return statement.
+    arm_exit_edge_frees: BTreeMap<NodeId, Vec<super::facts::ArmFreeEntry>>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -743,10 +747,24 @@ struct Analyzer {
     ctor_lines: Vec<usize>,
     fn_rets: Vec<Option<TableShape>>,
     fn_edge_frames: Vec<Vec<TableShape>>,
+    /// Card 3e Family C: per-fn return-edge descriptors —
+    /// `(ret_stmt, edge shape, the (param, path) pairs the edge reads)`
+    /// — recorded alongside `fn_edge_frames` so a call site can
+    /// substitute its minted fiction ghosts into the borrowed edges.
+    fn_ret_edge_details: Vec<Vec<(NodeId, TableShape, Option<GroundedReads>)>>,
+    fn_ret_edge_detail_map: BTreeMap<NodeId, Vec<(NodeId, TableShape, Option<GroundedReads>)>>,
+    /// Card 3e Family C: per-call-site return edges with the caller's
+    /// fiction ghosts substituted in — `plan_mixed`'s `Prov::Call` join
+    /// reads these so the union check matches the caller's aliases.
+    call_ret_edge_shapes: BTreeMap<NodeId, Vec<(NodeId, TableShape)>>,
     fn_ret_shapes: BTreeMap<NodeId, TableShape>,
     fn_ret_edge_shapes: BTreeMap<NodeId, Vec<TableShape>>,
     join_arm_shapes: BTreeMap<(NodeId, String), (TableShape, TableShape)>,
     join_tags: BTreeMap<NodeId, bool>,
+    /// Card 3e Family C: per-call-site join tags — each return
+    /// statement of the callee mapped to its `defer` bool (`true` =
+    /// borrowed, nothing to free on that edge).
+    call_join_tags: BTreeMap<NodeId, BTreeMap<NodeId, bool>>,
     fn_scope_keys: BTreeMap<NodeId, (NodeId, u8)>,
     fn_body_sites: BTreeSet<usize>,
     fn_params: BTreeMap<NodeId, Vec<String>>,
@@ -964,6 +982,7 @@ pub fn analyze_with_own_plan(
             arm_free_sites: BTreeMap::new(),
             arm_do_exit_frees: BTreeMap::new(),
             arm_root_exit_frees: Vec::new(),
+            arm_exit_edge_frees: BTreeMap::new(),
         },
         holds: HoldsState {
             hold_edges: BTreeMap::new(),
@@ -1014,10 +1033,14 @@ pub fn analyze_with_own_plan(
         ctor_lines: ctx.ctor_lines.clone(),
         fn_rets: Vec::new(),
         fn_edge_frames: Vec::new(),
+        fn_ret_edge_details: Vec::new(),
+        fn_ret_edge_detail_map: BTreeMap::new(),
+        call_ret_edge_shapes: BTreeMap::new(),
         fn_ret_shapes: BTreeMap::new(),
         fn_ret_edge_shapes: BTreeMap::new(),
         join_arm_shapes: BTreeMap::new(),
         join_tags: BTreeMap::new(),
+        call_join_tags: BTreeMap::new(),
         fn_scope_keys: BTreeMap::new(),
         fn_body_sites: BTreeSet::new(),
         fn_params: BTreeMap::new(),
@@ -1101,6 +1124,15 @@ pub fn analyze_with_own_plan(
         a.fn_capture_depths.clear();
         a.fn_capture_gens.clear();
         a.fn_capture_owners.clear();
+        // Card 3e: the per-pass call/mixed-join maps are re-derived —
+        // stale entries from an earlier (less-settled) pass must not
+        // survive into the final pass or the lowering.
+        a.call_ret_edge_shapes.clear();
+        a.call_join_tags.clear();
+        a.own.arm_exit_edge_frees.clear();
+        // `fn_ret_edge_detail_map` stays consistent with
+        // `fn_ret_edge_shapes`: both are keyed by fn and re-inserted
+        // (overwritten) at every fn pop, so neither clears per pass.
         a.walk_stmts(None, ctx.ast);
         let end = a.walk.scopes.clone();
         let stable = end == prev_end && !a.walk.changed;
@@ -1585,6 +1617,8 @@ struct Recorded {
     fn_scope_keys: BTreeMap<NodeId, (NodeId, u8)>,
     fn_body_depths: BTreeMap<NodeId, usize>,
     join_tags: BTreeMap<NodeId, bool>,
+    /// Card 3e Family C: per-call-site join tags.
+    call_join_tags: BTreeMap<NodeId, BTreeMap<NodeId, bool>>,
     adopt_lines: BTreeMap<String, usize>,
     static_elems: Vec<crate::shape::Ty>,
     elems_diags: Vec<Diagnostic>,
@@ -1609,7 +1643,7 @@ struct Recorded {
 impl Analyzer {
     #[allow(clippy::too_many_arguments)]
     fn into_recorded(
-        self,
+        mut self,
         adopt_lines: BTreeMap<String, usize>,
         static_elems: Vec<crate::shape::Ty>,
         elems_diags: Vec<Diagnostic>,
@@ -1638,6 +1672,7 @@ impl Analyzer {
             fn_scope_keys: self.fn_scope_keys,
             fn_body_depths: self.fn_body_depths,
             join_tags: self.join_tags,
+            call_join_tags: std::mem::take(&mut self.call_join_tags),
             adopt_lines,
             static_elems,
             elems_diags,
@@ -1819,6 +1854,7 @@ impl Recorded {
             cell_children,
             fn_scope_keys: self.fn_scope_keys,
             join_tags: self.join_tags,
+            call_join_tags: std::mem::take(&mut self.call_join_tags),
             store_ghost_keeps: self.own.store_ghost_keeps,
             ctor_ghost_keeps: self.own.ctor_ghost_keeps,
             release_sites: self.own.release_sites,
@@ -1829,6 +1865,7 @@ impl Recorded {
             arm_free_sites: self.own.arm_free_sites,
             arm_do_exit_frees: self.own.arm_do_exit_frees,
             arm_root_exit_frees: self.own.arm_root_exit_frees,
+            arm_exit_edge_frees: std::mem::take(&mut self.own.arm_exit_edge_frees),
             fn_touched: BTreeMap::new(),
             origins: BTreeMap::new(),
             fn_body_depths: self.fn_body_depths,

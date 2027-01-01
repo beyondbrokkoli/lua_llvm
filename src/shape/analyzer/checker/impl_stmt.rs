@@ -40,6 +40,11 @@ impl Checker {
                 for (i, (name, ty)) in names.iter().zip(expr_types.iter()).enumerate() {
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), ty.clone(), key)?;
+                    // Card 3e Family A: classify the fresh binding from
+                    // its initializer (the sets were read pre-decl).
+                    if let Some(expr) = exprs.get(i) {
+                        self.note_param_class(name, expr, true);
+                    }
                     if let Some(Expr::Function { .. }) = exprs.get(i) {
                         self.stamp_original_home(name, exprs[i].id());
                     }
@@ -74,6 +79,12 @@ impl Checker {
                     self.bare_sites.insert((stmt.id(), inst, name.clone()), id);
                     let key = self.recorded_key(stmt.id(), name);
                     self.declare_var(lat, name.clone(), Ty::Unknown(id), key)?;
+                    // Card 3e Family A: a bare decl is neither a param
+                    // alias nor a param-row-read.
+                    if let Some(frame) = self.frames.last_mut() {
+                        frame.param_row_reads.remove(name);
+                        frame.param_aliases.remove(name);
+                    }
                     // the probe's feed for the bare decl: the raw lattice
                     // var — the assignment that later unifies it decides
                     // the resolved type the probe build reads
@@ -191,6 +202,22 @@ impl Checker {
                         .is_some_and(|o| o.contains_key(name));
                 if matches!(expr, Expr::Nil { .. }) {
                     self.note_env_borrowed_table(lat, name, expr, &expected);
+                    // Card 3e Family A: a released binding is neither a
+                    // param alias nor a param-row-read any more — unless
+                    // a conditional branch is releasing an outer-scope
+                    // binding: the branch may not run, so the outer
+                    // classification survives.
+                    if let Some((idx, frame)) = self
+                        .frames
+                        .iter_mut()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, f)| f.types.contains_key(name))
+                        && !self.cond_floors.last().is_some_and(|&floor| idx < floor)
+                    {
+                        frame.param_row_reads.remove(name);
+                        frame.param_aliases.remove(name);
+                    }
                     if !matches!(expected, Ty::Tbl(_) | Ty::Unknown(_)) {
                         return Err(Diagnostic::ty(format!(
                             "'nil' releases tables — '{}' is of type {}",
@@ -233,6 +260,9 @@ impl Checker {
                 }
                 Self::reject_face_extraction(expr, &actual)?;
                 self.track_mint_binding(name, expr);
+                // Card 3e Family A: reclassify the rebound binding from
+                // its new value.
+                self.note_param_class(name, expr, false);
                 if expected != actual {
                     let exp_resolved = lat.resolve(&expected);
                     let act_resolved = lat.resolve(&actual);
@@ -331,6 +361,21 @@ impl Checker {
                 } else {
                     lat.unify(&elem, &val_ty)?;
                 }
+                // Card 3e Family A: a param-row-read value never enters
+                // a cell — borrows hold no ownership, and cells own
+                // exactly the headers they are given. A bare param alias
+                // (`u[0] = t`) is not a row read and stays legal; a
+                // scalar param read is gated off by the table-type
+                // conjunct.
+                if self.is_param_row_read_expr(value)
+                    && (matches!(lat.resolve(&val_ty), Ty::Tbl(_))
+                        || matches!(lat.resolve(&elem), Ty::Tbl(_)))
+                {
+                    return Err(Diagnostic::lifetime(
+                        "a row read cannot be stored — borrows hold no \
+                         ownership, and cells own exactly the headers they are given",
+                    ));
+                }
             }
             Stmt::While {
                 condition, body, ..
@@ -428,7 +473,7 @@ impl Checker {
                         }
                     },
                 },
-                Some(ReturnCtx::Internal(expected)) => {
+                Some(ReturnCtx::Internal(expected, _)) => {
                     let expr = match value {
                         Some(expr) if !matches!(expr, Expr::Nil { .. }) => expr,
                         _ => {
@@ -439,6 +484,15 @@ impl Checker {
                             ));
                         }
                     };
+                    // Card 3e Family A: the inlined body's return faces
+                    // OR into the call's `ret_is_param_row_read` — ANY
+                    // return path handing back a param-row-read marks
+                    // the call, so storing the call result into a
+                    // ctor/cell refuses even for mixed-return callees;
+                    // plain local bindings (`local r = g(a, c)`) stay
+                    // unaffected — their join is the shape lane's
+                    // `ArmSplit` machinery.
+                    let row_read = self.is_param_row_read_expr(expr);
                     let actual = self.check_expr(lat, expr)?;
                     if let Some(cfn) = self.checking_compiled
                         && let Some(base) = self.env_borrowed_source(cfn, expr)
@@ -462,8 +516,11 @@ impl Checker {
                     } else {
                         lat.resolve(&actual)
                     };
-                    if let Some(ReturnCtx::Internal(ty)) = self.return_ctxs.last_mut() {
+                    if let Some(ReturnCtx::Internal(ty, param_row_read)) =
+                        self.return_ctxs.last_mut()
+                    {
                         *ty = resolved;
+                        *param_row_read |= row_read;
                     }
                 }
                 None => unreachable!("new pushes the root return context"),

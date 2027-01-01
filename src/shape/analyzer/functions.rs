@@ -295,6 +295,9 @@ impl Analyzer {
         self.fn_forwarded_params.insert(fn_ptr, forwarded.clone());
         self.fn_rets.push(None);
         self.fn_edge_frames.push(Vec::new());
+        // Card 3e Family C: the return-edge descriptors share the
+        // frame's lifetime.
+        self.fn_ret_edge_details.push(Vec::new());
         self.fn_ret_reaches.push(BTreeSet::new());
         self.fn_walk.push((fn_ptr, params.to_vec()));
         self.fn_scope_entries.push(self.walk.scopes.len());
@@ -378,6 +381,12 @@ impl Analyzer {
         self.fn_walk.pop();
         let joined = self.fn_rets.pop().unwrap_or(None);
         let edges = self.fn_edge_frames.pop().unwrap_or_default();
+        // Card 3e Family C: the edge descriptors publish with their
+        // shapes so the call-site substitution can find them.
+        let edge_details = self.fn_ret_edge_details.pop().unwrap_or_default();
+        if !edge_details.is_empty() {
+            self.fn_ret_edge_detail_map.insert(fn_ptr, edge_details);
+        }
         let joined_reach = self.fn_ret_reaches.pop().unwrap_or_default();
         if joined.is_some() {
             self.fn_ret_reach.insert(fn_ptr, joined_reach);

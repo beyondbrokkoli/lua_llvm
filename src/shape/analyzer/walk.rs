@@ -1273,6 +1273,66 @@ impl Analyzer {
                              ownership, and cells own exactly the headers they are given",
                         )));
                     }
+                    // Card 3e Family B: overwriting a donor's slot whose
+                    // row another housing still owns refuses — the
+                    // displace would release (or dangle) the donated
+                    // row. The spared-ghost set names exactly the rows
+                    // this table released-but-does-not-house; a
+                    // constant-key overwrite may proceed only when the
+                    // target slot holds a different row, and a dynamic
+                    // key cannot prove that, so it refuses.
+                    for &s in &obj_sites {
+                        let Some(target) = self.proj_node(s) else {
+                            continue;
+                        };
+                        // Card 3e Family B: the SCOPED housing view — the
+                        // lattice's global `housed_ghosts` accumulates
+                        // across fixpoint passes (a later statement's
+                        // store from a prior pass would poison this one);
+                        // the scope-scoped set is the per-pass truth,
+                        // exactly what the exit planners spare with.
+                        // Depth 0: the root scope's housed view is reset
+                        // on every fixpoint pass and stays visible inside
+                        // nested `do`/`if`/`while` blocks — a deeper
+                        // scope would hide the donor's housing and let
+                        // the overwrite through.
+                        let (spare, _) = self.housed_in_release_scoped(target, 0);
+                        if spare.is_empty() {
+                            continue;
+                        }
+                        let donated = |an: &Self, slot_row: Option<usize>| {
+                            slot_row.is_some_and(|row| {
+                                spare
+                                    .iter()
+                                    .any(|g| an.lattice.ghost_site.get(g) == Some(&row))
+                            })
+                        };
+                        match const_key_value(key, self.surface.index_base()) {
+                            Some(k) => {
+                                if donated(
+                                    self,
+                                    self.lattice
+                                        .site_slots
+                                        .get(&target)
+                                        .and_then(|m| m.get(&k))
+                                        .and_then(|&slot| self.proj_node(slot)),
+                                ) {
+                                    return Err(ShapeError(Diagnostic::lifetime(
+                                        "this cell's row was already donated to \
+                                         another housing — overwriting it would \
+                                         release or dangle the housed row",
+                                    )));
+                                }
+                            }
+                            None => {
+                                return Err(ShapeError(Diagnostic::lifetime(
+                                    "this cell's row was already donated to \
+                                     another housing — overwriting it would \
+                                     release or dangle the housed row",
+                                )));
+                            }
+                        }
+                    }
                 }
 
                 for &s in &obj_sites {
@@ -1814,6 +1874,10 @@ impl Analyzer {
             }
 
             Stmt::Return { value, .. } => {
+                // Card 3e Family C: the (param, path) pairs this return
+                // edge reads — consumed by the edge-descriptor push at
+                // the shape recording below.
+                let mut edge_reads: Option<GroundedReads> = None;
                 if let Some((fn_ptr, params)) =
                     self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()))
                 {
@@ -1931,6 +1995,7 @@ impl Analyzer {
                         // next fixpoint pass; an empty propagation (the
                         // callee reads nothing) stays read-free
                     } else {
+                        edge_reads = Some(grounded.clone());
                         for (p, path) in grounded {
                             // Card 3d: only real read paths record — a
                             // bare param/alias grounding (empty path) is
@@ -2063,7 +2128,12 @@ impl Analyzer {
                             }
                         }
                         if let Some(frame) = self.fn_edge_frames.last_mut() {
-                            frame.push(shape);
+                            frame.push(shape.clone());
+                        }
+                        // Card 3e Family C: the edge descriptor rides
+                        // the same frame discipline as `fn_edge_frames`.
+                        if let Some(frame) = self.fn_ret_edge_details.last_mut() {
+                            frame.push((stmt.id(), shape.clone(), edge_reads.take()));
                         }
                     }
                 } else if rec.on() {

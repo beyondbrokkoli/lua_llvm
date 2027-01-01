@@ -167,6 +167,11 @@ impl Checker {
             };
             self.declare_var(lat, p.clone(), pty.clone(), Some(key))?;
             lat.unify(&pty, &aty)?;
+            // Card 3e Family A: the expansion's parameters are the
+            // anchor of the param-alias/param-row-read tracking.
+            if let Some(frame) = self.frames.last_mut() {
+                frame.param_aliases.insert(p.clone());
+            }
         }
         if !env_route && let Some(depths) = self.ctx.fn_capture_depths.get(&fn_ptr).cloned() {
             for (n, &d) in &depths {
@@ -215,7 +220,12 @@ impl Checker {
         self.fn_base_frames.pop();
         self.loop_depth = saved_loop_depth;
         let ret = match self.return_ctxs.pop() {
-            Some(ReturnCtx::Internal(ty)) => lat.resolve(&ty),
+            Some(ReturnCtx::Internal(ty, param_row_read)) => {
+                if param_row_read && !def.params.is_empty() {
+                    self.call_param_row_reads.insert(call_ptr);
+                }
+                lat.resolve(&ty)
+            }
             _ => unreachable!("push_return_ctx just pushed an Internal context"),
         };
         self.end_scope();
