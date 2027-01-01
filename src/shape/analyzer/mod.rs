@@ -98,6 +98,13 @@ struct Binding {
     /// callee's grounded (param, key-kind) pairs, on the binding for
     /// the same scope-correctness reasons
     call_read_face: Option<GroundedReads>,
+    /// Card 3c: the direct param-alias face (`local u = t`): the
+    /// position of the parameter the binding aliases, on the binding
+    /// for the same scope-correctness reasons — a rebind to anything
+    /// that is not a param-rooted identifier clears it, and a
+    /// conditional/loop arm write to an outer binding conservatively
+    /// clears it (the same two rules the read faces obey)
+    param_alias_face: Option<usize>,
 }
 
 impl Binding {
@@ -113,6 +120,7 @@ impl Binding {
             passthrough_sites: BTreeSet::new(),
             row_read_face: None,
             call_read_face: None,
+            param_alias_face: None,
         }
     }
 
@@ -128,6 +136,7 @@ impl Binding {
             passthrough_sites: BTreeSet::new(),
             row_read_face: None,
             call_read_face: None,
+            param_alias_face: None,
         }
     }
 }
@@ -751,6 +760,25 @@ struct Analyzer {
     //   aliases — the escape recording and the return-escape check
     //   consult it.
     fn_local_param_alias: BTreeMap<NodeId, BTreeMap<String, BTreeSet<String>>>,
+    //   Card 3c: the RETURN-WRAP set — parameters a fn's return channel
+    //   wraps without unconditionally escaping (`return { t }`, a
+    //   housed-param local `local u = { t }; return u`, or a forwarding
+    //   call whose callee wraps at that position). The temp planner's
+    //   arg-fate check reads it in the same branch as `fn_ret_params`:
+    //   a non-identifier arg keeps its `Dies` fate on a discarded call
+    //   (the wrapper dies with the frame and reclaims the row) and an
+    //   identifier / escaping-fate arg keeps `Escapes` (the caller's
+    //   row travels inside the returned wrapper). `fn_temp_escape_params`
+    //   stays reserved for genuine unconditional escapes.
+    fn_ret_wrap_params: BTreeMap<NodeId, BTreeSet<String>>,
+    //   Card 3c: ctor sites minted INSIDE a conditional/loop arm. A site
+    //   whose register exists only on one arm's path must never ride a
+    //   caller-side dying-temp plan — the inlined free would not be
+    //   dominated by the ctor (the backend rejects the module outright:
+    //   "Instruction does not dominate all uses!"). The temp planner's
+    //   ret-shape alias extend and the RETURN-WRAP routing consult this
+    //   set; arm-scoped deaths stay inside their own arm emission.
+    arm_minted_sites: BTreeSet<usize>,
     call_arg_move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
     fn_displace_params: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_displace_upvals: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
@@ -992,6 +1020,8 @@ pub fn analyze_with_own_plan(
         fn_moved_params: BTreeMap::new(),
         fn_temp_escape_params: BTreeMap::new(),
         fn_local_param_alias: BTreeMap::new(),
+        fn_ret_wrap_params: BTreeMap::new(),
+        arm_minted_sites: BTreeSet::new(),
         call_arg_move_poisons: BTreeMap::new(),
         fn_displace_params: BTreeMap::new(),
         fn_displace_upvals: BTreeMap::new(),
@@ -1365,7 +1395,7 @@ pub fn analyze_with_own_plan(
             let seeds = own_build::param_seed_allocs(&facts, &inputs);
             (facts, seeds)
         };
-        let (facts, param_seeds) = param_seeds;
+        let (mut facts, param_seeds) = param_seeds;
         let mut captured_sites: BTreeSet<usize> = BTreeSet::new();
         for (id, keys) in &facts.cell_classes {
             for (key, class) in keys {
@@ -1397,6 +1427,27 @@ pub fn analyze_with_own_plan(
                 .all(|s| !captured_sites.contains(&s)),
             "a planned temp still dies under a captured cell"
         );
+        // Card 3c: the duplicate-death reconciliation — a temp the
+        // stmt lane still frees (with its borrower keeps) must not ALSO
+        // ride a derived by_site exit-edge row, or the lowered code
+        // frees the same shell twice (the DT3/DV3 DOUBLE FREE: the stmt
+        // free and the by_site row both name the shell's register). The
+        // stmt lane is authoritative for those sites — its entry carries
+        // the keeps the free must spare. Only `stmt_temp_frees` feeds
+        // the set: the cond/arm lanes die inside their own arm emission,
+        // never at the stmt, so their sites stay out. Empty edge rows
+        // drop with their sites so the sweep's key invariants stay
+        // clean.
+        let stmt_temp_sites: BTreeSet<usize> = a
+            .own
+            .stmt_temp_frees
+            .values()
+            .flat_map(|temps| temps.iter().map(|t| t.site))
+            .collect();
+        for frees in facts.exit_edge_frees.values_mut() {
+            frees.retain(|f| !(f.by_site && stmt_temp_sites.contains(&f.site)));
+        }
+        facts.exit_edge_frees.retain(|_, frees| !frees.is_empty());
         own_build::reconcile(
             &facts,
             &chk_facts.instances,

@@ -188,6 +188,29 @@ impl Analyzer {
             },
             _ => None,
         };
+        // Card 3c: the direct param-alias face (`local u = t`) — the
+        // parameter POSITION the binding aliases. A param-rooted
+        // initializer records its own position; a param-aliased local
+        // initializer propagates the chained face (`local v = u`);
+        // everything else (a fresh ctor, a call result) clears it.
+        let param_alias: Option<usize> = match expr {
+            Some(Expr::Identifier { name: src, .. }) => {
+                let fn_scope_floor = self.fn_scope_entries.last().copied().unwrap_or(0);
+                if let Some((_, ps)) = self.fn_walk.last()
+                    && let Some(idx) = ps.iter().position(|p| p == src)
+                {
+                    Some(idx)
+                } else if let Some((depth, b)) = self.walk.resolve_binding(src).ok()
+                    && depth >= fn_scope_floor
+                    && let Some(idx) = b.param_alias_face
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let in_arm = self.walk.arm_depth > 0;
         let top_scope = self.walk.scopes.len() - 1;
         if let Some((depth, target)) = self.walk.binding_at_mut(name) {
@@ -197,10 +220,12 @@ impl Analyzer {
                 target.passthrough_sites = BTreeSet::new();
                 target.row_read_face = None;
                 target.call_read_face = None;
+                target.param_alias_face = None;
             } else {
                 target.passthrough_sites = sites;
                 target.row_read_face = row_read;
                 target.call_read_face = call_record;
+                target.param_alias_face = param_alias;
             }
         }
     }
@@ -1789,8 +1814,9 @@ impl Analyzer {
                     self.check_uses(rec, v)?;
                     self.note_nil_escape(aliases.iter().copied());
                     let frame = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone()));
+                    let mut reaches: BTreeSet<usize> = BTreeSet::new();
                     if let Some((fn_ptr, params)) = frame {
-                        let reaches = self.return_ident_reaches_param(v, &params);
+                        reaches = self.return_ident_reaches_param(v, &params);
                         if matches!(ty, Tbl(_) | Pending) && reaches.is_empty() {
                             self.fn_ret_nonparam_table.insert(fn_ptr);
                         }
@@ -1798,7 +1824,7 @@ impl Analyzer {
                             self.fn_ret_params
                                 .entry(fn_ptr)
                                 .or_default()
-                                .extend(reaches);
+                                .extend(reaches.iter().copied());
                         }
                     }
                     let mut reach: BTreeSet<usize> = BTreeSet::new();
@@ -1840,7 +1866,15 @@ impl Analyzer {
                     // reads `Pending`) and stop at calls.
                     let mut escape_candidates: Vec<String> = Vec::new();
                     self.collect_escape_candidates(v, &mut escape_candidates);
-                    self.record_return_escapes(escape_candidates);
+                    // Card 3c: the return-face routing (functions.rs
+                    // `record_return_face`): a ret-channel-grounded
+                    // return (a bare parameter or a direct param-alias
+                    // local — `reaches` non-empty) records nothing, a
+                    // RETURN-WRAP shape (ctor wrapper / housed-param
+                    // local / forwarding call of a wrapping callee)
+                    // routes to `fn_ret_wrap_params`, and only the
+                    // remaining faces keep the escape route.
+                    self.record_return_face(v, !reaches.is_empty(), escape_candidates);
                     if rec.on() {
                         self.plan_return_exits(Some((v, &ty)), &reach, stmt.id());
                     }
@@ -2114,5 +2148,10 @@ fn join_arms_faces(into: &mut Binding, a: &Binding, b: &Binding) {
         into.call_read_face = a.call_read_face.clone();
     } else {
         into.call_read_face = None;
+    }
+    if a.param_alias_face == b.param_alias_face {
+        into.param_alias_face = a.param_alias_face;
+    } else {
+        into.param_alias_face = None;
     }
 }

@@ -639,6 +639,14 @@ impl Analyzer {
             Expr::Nil { .. } => Ok((Conflict, BTreeSet::new(), BTreeMap::new())),
             Expr::TableCtor { entries, .. } => {
                 let id = self.lattice.sites[&expr.id()];
+                // Card 3c: record the arm-scoped mints — a ctor built
+                // inside a conditional/loop arm owns a register that
+                // exists only on that arm's path, so no caller-side
+                // dying-temp plan may name it (the inlined free would
+                // not be dominated)
+                if self.walk.arm_depth > 0 {
+                    self.arm_minted_sites.insert(id);
+                }
                 let mut first_elem_ty: Option<Ty> = None;
                 let mut row_sites: Vec<usize> = Vec::new();
                 for (ei, (k, e)) in entries.iter().enumerate() {
@@ -1042,6 +1050,11 @@ impl Analyzer {
                 let mut ret_pinned = false;
                 let mut ret_arg_sites: BTreeSet<usize> = BTreeSet::new();
                 let mut ret_lineage: RowLineage = BTreeMap::new();
+                // Card 3c: the temp-ctor args' inferred sites, captured
+                // in the arg loop below so the fiction-read block can
+                // ground a temp-ctor mint WITHOUT a second `infer_expr`
+                // call
+                let mut ctor_arg_sites: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
                 if displaced_params.is_some() || may_displace_params.is_some() {
                     self.call_site_borrows
                         .entry((fn_ptr, expr.id()))
@@ -1479,6 +1492,9 @@ impl Analyzer {
                     }
                     let (arg_ty, sites, arg_lineage) = self.infer_expr(rec, a)?;
                     self.note_nil_escape(sites.iter().copied());
+                    if matches!(a, Expr::TableCtor { .. }) {
+                        ctor_arg_sites.insert(i, sites.clone());
+                    }
                     if let Some(p) = params.get(i)
                         && let Some(stored) = &stored_params
                         && stored.contains(p)
@@ -1576,6 +1592,103 @@ impl Analyzer {
                             let Some(pos) = params.iter().position(|x| x == p) else {
                                 continue;
                             };
+                            // Card 3c: the temp-ctor fiction face — a
+                            // DYING ctor argument whose rows the return
+                            // channel reads out (`g({ b })` against
+                            // `return t[0]`). The mint grounds in the
+                            // argument's own captured sites — the same
+                            // vocabulary as the identifier path, with
+                            // one extra gate: a scalar row joins
+                            // `fiction_ty` ONLY (no ghost, no lineage —
+                            // a scalar result never enters the keeps or
+                            // the exit frees), a table row mints the
+                            // ghost so the result's binding shows up as
+                            // the shell's borrower and the temp planner
+                            // spares the row for it.
+                            if let Some(Expr::TableCtor { .. }) = args.get(pos) {
+                                let Some(arg_sites) = ctor_arg_sites.get(&pos) else {
+                                    continue;
+                                };
+                                let bases: BTreeSet<usize> =
+                                    arg_sites.iter().copied().filter(|s| !is_root(s)).collect();
+                                if bases.is_empty() || bases.iter().all(is_ghost) {
+                                    continue;
+                                }
+                                let mut row_ty = Pending;
+                                for &s in &bases {
+                                    if is_ghost(&s) {
+                                        row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
+                                    } else {
+                                        row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
+                                        self.lattice.needed[s] = true;
+                                    }
+                                }
+                                if value_kind(&row_ty) {
+                                    fiction_ty = Some(match fiction_ty {
+                                        None => row_ty,
+                                        Some(t) => join_ty(&t, &row_ty),
+                                    });
+                                    continue;
+                                }
+                                for k in keys {
+                                    let ghost =
+                                        match self.ret_read_ghosts.entry((expr.id(), pos, *k)) {
+                                            std::collections::btree_map::Entry::Occupied(e) => {
+                                                *e.get()
+                                            }
+                                            std::collections::btree_map::Entry::Vacant(e) => {
+                                                let g = self.lattice.row_ghost_next;
+                                                self.lattice.row_ghost_next += 1;
+                                                e.insert(g);
+                                                g
+                                            }
+                                        };
+                                    self.lattice.ghost_mints.entry(ghost).or_insert_with(|| {
+                                        GhostMint {
+                                            bases: bases.clone(),
+                                            key: k.map(GhostKey::Int),
+                                        }
+                                    });
+                                    for &s in &bases {
+                                        if is_ghost(&s) {
+                                            row_ty = join_ty(&row_ty, &self.ghost_row_elem(s));
+                                        } else {
+                                            row_ty = join_ty(&row_ty, &self.lattice.site_elem[s]);
+                                            self.lattice.needed[s] = true;
+                                        }
+                                        lineage.entry(s).or_insert((format!("anon${s}"), 1));
+                                    }
+                                    if let Some(kk) = k {
+                                        let real: Vec<usize> = bases
+                                            .iter()
+                                            .copied()
+                                            .filter(|s| !is_root(s) && !is_ghost(s))
+                                            .collect();
+                                        if let [real_site] = real.as_slice()
+                                            && let Some(&slot) = self
+                                                .lattice
+                                                .site_slots
+                                                .get(real_site)
+                                                .and_then(|m| m.get(kk))
+                                        {
+                                            let birth = if is_ghost(&slot) {
+                                                self.lattice.ghost_site.get(&slot).copied()
+                                            } else {
+                                                Some(slot)
+                                            };
+                                            if let Some(b) = birth {
+                                                self.lattice.ghost_site.insert(ghost, b);
+                                            }
+                                        }
+                                    }
+                                    aliases.insert(ghost);
+                                }
+                                fiction_ty = Some(match fiction_ty {
+                                    None => row_ty,
+                                    Some(t) => join_ty(&t, &row_ty),
+                                });
+                                continue;
+                            }
                             let ret_arg: Option<String> = match args.get(pos) {
                                 Some(Expr::Identifier { name, .. }) => Some(name.clone()),
                                 Some(a) => {

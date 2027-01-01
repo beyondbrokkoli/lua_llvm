@@ -575,13 +575,16 @@ impl Analyzer {
                     if fate == Fate::Dies
                         && let Some(shape) = self.fn_ret_shapes.get(&fn_ptr)
                     {
-                        out.extend(
-                            shape
-                                .aliases
-                                .iter()
-                                .copied()
-                                .filter(|s| !is_root(s) && !is_ghost(s)),
-                        );
+                        out.extend(shape.aliases.iter().copied().filter(|s| {
+                            !is_root(s)
+                                && !is_ghost(s)
+                                // Card 3c: an arm-scoped mint's register
+                                // exists only on its own arm's path — a
+                                // caller-side dying-temp free of it would
+                                // not be dominated (the pre-existing
+                                // discarded-mixed-return backend ICE)
+                                && !self.arm_minted_sites.contains(s)
+                        }));
                     }
                     let empty = BTreeSet::new();
                     let empty_idx = BTreeSet::new();
@@ -597,13 +600,22 @@ impl Analyzer {
                     // for the boundary pins and the F7 walls.
                     let moved = self.fn_temp_escape_params.get(&fn_ptr).unwrap_or(&empty);
                     let rets = self.fn_ret_params.get(&fn_ptr).unwrap_or(&empty_idx);
+                    // Card 3c: the RETURN-WRAP set rides the same branch
+                    // as `is_ret` — fate-dependent, so a discarded call's
+                    // non-identifier arg keeps its `Dies` fate (the
+                    // wrapper dies with the callee's frame and reclaims
+                    // the row) and a bound/returned call keeps `Escapes`
+                    // (the caller's row travels inside the returned
+                    // wrapper).
+                    let wraps = self.fn_ret_wrap_params.get(&fn_ptr).unwrap_or(&empty);
                     let params = self.fn_params.get(&fn_ptr).cloned().unwrap_or_default();
                     for (i, a) in args.iter().enumerate() {
                         let is_moved = params.get(i).is_some_and(|p| moved.contains(p));
                         let is_ret = rets.contains(&i);
+                        let is_ret_wrap = params.get(i).is_some_and(|p| wraps.contains(p));
                         let arg_fate = if is_moved {
                             Fate::Escapes
-                        } else if is_ret {
+                        } else if is_ret || is_ret_wrap {
                             if fate == Fate::Dies && !matches!(a, Expr::Identifier { .. }) {
                                 Fate::Dies
                             } else {

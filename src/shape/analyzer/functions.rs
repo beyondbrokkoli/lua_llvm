@@ -462,7 +462,25 @@ impl Analyzer {
     ) -> BTreeSet<usize> {
         match expr {
             Expr::Identifier { name: n, .. } => {
-                params.iter().position(|p| p == n).into_iter().collect()
+                if let Some(i) = params.iter().position(|p| p == n) {
+                    BTreeSet::from([i])
+                } else {
+                    // Card 3c: the direct param-alias face — `return u`
+                    // where `u` is a binding that aliases exactly one of
+                    // this fn's parameters grounds through the binding's
+                    // face, the same scope-floor rule the read faces use
+                    // (a binding below the fn's scope entry is a captured
+                    // outer local, never this fn's alias)
+                    let fn_scope_floor = self.fn_scope_entries.last().copied().unwrap_or(0);
+                    match self.walk.resolve_binding(n).ok() {
+                        Some((depth, b))
+                            if depth >= fn_scope_floor && b.param_alias_face.is_some() =>
+                        {
+                            BTreeSet::from([b.param_alias_face.unwrap()])
+                        }
+                        _ => BTreeSet::new(),
+                    }
+                }
             }
             Expr::Call { callee, args, .. } => match callee.as_ref() {
                 Expr::Identifier { name, .. } => {
@@ -680,6 +698,134 @@ impl Analyzer {
         }
     }
 
+    /// Card 3c: the RETURN-WRAP recording. A parameter joins
+    /// `fn_ret_wrap_params` for the walking fn when the return channel
+    /// wraps it without unconditionally escaping: a ctor wrapper
+    /// (`return { t }`, entries descended like the escape candidates), a
+    /// housed-param local (`local u = { t }; return u` — the name itself
+    /// resolves through `fn_local_param_alias`), or a forwarding call
+    /// whose callee wraps that argument position. The temp planner reads
+    /// the set in the same branch as `fn_ret_params` — fate-dependent,
+    /// so a discarded call's non-identifier arg keeps its `Dies` fate
+    /// (the wrapper dies with the frame and reclaims the row) and a
+    /// bound/returned call keeps `Escapes` (the caller's row travels
+    /// inside the returned wrapper). `fn_temp_escape_params` stays
+    /// reserved for genuine unconditional escapes (outer/upvalue
+    /// index-stores, outer assignments).
+    pub(super) fn record_ret_wrap_params<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let Some(fn_ptr) = self.fn_walk.last().map(|(fp, _)| *fp) else {
+            return;
+        };
+        for name in names {
+            if self
+                .fn_params
+                .get(&fn_ptr)
+                .is_some_and(|ps| ps.iter().any(|p| p == name.as_ref()))
+            {
+                self.fn_ret_wrap_params
+                    .entry(fn_ptr)
+                    .or_default()
+                    .insert(name.as_ref().to_string());
+            } else if let Some(set) = self
+                .fn_local_param_alias
+                .get(&fn_ptr)
+                .and_then(|m| m.get(name.as_ref()).cloned())
+            {
+                self.fn_ret_wrap_params
+                    .entry(fn_ptr)
+                    .or_default()
+                    .extend(set);
+            }
+        }
+    }
+
+    /// Card 3c: the return-face routing. `grounded` is `!reaches
+    /// .is_empty()` — a bare-parameter or direct-param-alias return the
+    /// ret-channel already grounds records NOTHING here (`fn_ret_params`
+    /// / `is_ret` governs the call-site fates, and recording the alias
+    /// would flip them back to unconditional escapes). Otherwise a
+    /// RETURN-WRAP shape routes to `record_ret_wrap_params` and every
+    /// other face keeps the old escape route. `escape_candidates` are
+    /// the caller's `collect_escape_candidates` output.
+    pub(super) fn record_return_face(
+        &mut self,
+        v: &Expr,
+        grounded: bool,
+        escape_candidates: Vec<String>,
+    ) {
+        if grounded {
+            return;
+        }
+        let wrap_candidates = match v {
+            Expr::TableCtor { .. } => escape_candidates.clone(),
+            Expr::Identifier { name, .. } => {
+                let in_map = self.fn_walk.last().map(|(fp, _)| *fp).is_some_and(|fp| {
+                    self.fn_local_param_alias
+                        .get(&fp)
+                        .is_some_and(|m| m.contains_key(name.as_str()))
+                });
+                // Card 3c: a returned alias whose shape carries
+                // arm-scoped mints (the P5 face — `u` reassigned inside
+                // `if`) keeps the OLD escape route: the wrap face's
+                // caller-side Dies plan would name those arm-scoped
+                // sites, and the inlined free would not be dominated
+                let arm_scoped = self.walk.resolve_binding(name).ok().is_some_and(|(_, b)| {
+                    b.shape
+                        .aliases
+                        .iter()
+                        .any(|s| self.arm_minted_sites.contains(s))
+                });
+                if in_map && !arm_scoped {
+                    vec![name.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                let Expr::Identifier { name: cname, .. } = callee.as_ref() else {
+                    return self.record_return_escapes(escape_candidates);
+                };
+                let Some(callee) = self.resolve_fn(cname) else {
+                    return self.record_return_escapes(escape_candidates);
+                };
+                let wraps = self
+                    .fn_ret_wrap_params
+                    .get(&callee)
+                    .cloned()
+                    .unwrap_or_default();
+                if wraps.is_empty() {
+                    return self.record_return_escapes(escape_candidates);
+                }
+                let callee_params = self.fn_params.get(&callee).cloned().unwrap_or_default();
+                let mut candidates: Vec<String> = Vec::new();
+                for (j, a) in args.iter().enumerate() {
+                    let Some(p) = callee_params.get(j) else {
+                        continue;
+                    };
+                    if !wraps.contains(p) {
+                        continue;
+                    }
+                    if let Expr::Identifier { name: an, .. } = a {
+                        candidates.push(an.clone());
+                    } else if matches!(a, Expr::TableCtor { .. }) {
+                        self.collect_escape_candidates(a, &mut candidates);
+                    }
+                }
+                candidates
+            }
+            _ => Vec::new(),
+        };
+        if wrap_candidates.is_empty() {
+            self.record_return_escapes(escape_candidates);
+        } else {
+            self.record_ret_wrap_params(wrap_candidates);
+        }
+    }
+
     /// The def-time local→parameter alias/housing map (`local u = t`,
     /// `local u = { t }`, `local u = { t1, t2 }`, nested ctors included,
     /// transitively through further local aliases) the escape recording
@@ -709,6 +855,16 @@ impl Analyzer {
                 .entry(fn_ptr)
                 .or_default()
                 .insert(local.to_string(), matched);
+        } else if self.walk.arm_depth == 0 {
+            // Card 3c: an unconditional top-level rebind to a value with
+            // no param roots retires the stale alias record (`u = {{2}}`
+            // after `local u = t`) — the name no longer reaches the
+            // parameter, and a return of it must not read the retired
+            // record. An arm-scoped write keeps the record (the other
+            // arm's decl still holds it).
+            if let Some(m) = self.fn_local_param_alias.get_mut(&fn_ptr) {
+                m.remove(local);
+            }
         }
     }
 
