@@ -738,6 +738,20 @@ struct Analyzer {
     fn_rebind_borrowed_sites: BTreeMap<NodeId, BTreeSet<usize>>,
     param_cell_ghosts: BTreeMap<(NodeId, String), usize>,
     fn_moved_params: BTreeMap<NodeId, BTreeSet<String>>,
+    //   Card 3b: the NARROWED escape set — a parameter joins only when
+    //   it genuinely escapes the fn or enters an owning container
+    //   (outer/local `0x80` index-store, outer assignment, or a return
+    //   that names/wraps a local aliasing or housing it). The temp
+    //   planner's arg-fate check reads THIS set; `fn_moved_params`
+    //   keeps its broader contract (boundary pins, propagation, F7).
+    fn_temp_escape_params: BTreeMap<NodeId, BTreeSet<String>>,
+    //   per-fn def-time map: local name -> the parameters it aliases or
+    //   houses (`local u = t`, `local u = { t }`, `local u = { t1, t2 }`,
+    //   nested ctors included), transitively through further local
+    //   aliases — the escape recording and the return-escape check
+    //   consult it.
+    fn_local_param_alias: BTreeMap<NodeId, BTreeMap<String, BTreeSet<String>>>,
+    call_arg_move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
     fn_displace_params: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_displace_upvals: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
     fn_may_displace_params: BTreeMap<NodeId, BTreeMap<String, BTreeSet<Option<i64>>>>,
@@ -976,6 +990,9 @@ pub fn analyze_with_own_plan(
         fn_rebind_borrowed_sites: BTreeMap::new(),
         param_cell_ghosts: BTreeMap::new(),
         fn_moved_params: BTreeMap::new(),
+        fn_temp_escape_params: BTreeMap::new(),
+        fn_local_param_alias: BTreeMap::new(),
+        call_arg_move_poisons: BTreeMap::new(),
         fn_displace_params: BTreeMap::new(),
         fn_displace_upvals: BTreeMap::new(),
         fn_may_displace_params: BTreeMap::new(),
@@ -1511,6 +1528,7 @@ struct Recorded {
     guarded_eq_reads: BTreeSet<NodeId>,
     box_exit_reads: BTreeSet<NodeId>,
     two_probe_eqs: BTreeSet<NodeId>,
+    call_arg_move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
 }
 
 impl Analyzer {
@@ -1563,6 +1581,7 @@ impl Analyzer {
             guarded_eq_reads,
             box_exit_reads,
             two_probe_eqs,
+            call_arg_move_poisons: self.call_arg_move_poisons,
         }
     }
     fn compute_static_elems(&mut self, n: usize) -> (Vec<crate::shape::Ty>, Vec<Diagnostic>) {
@@ -1694,6 +1713,7 @@ impl Recorded {
             rebind_frees: self.own.rebind_grants,
             self_rebind_frees: self.own.self_rebinds,
             move_poisons: self.own.move_poisons,
+            call_arg_move_poisons: std::mem::take(&mut self.call_arg_move_poisons),
             fast_stores: self.layout.fast_stores,
             reserve_plans: self.layout.reserve_plans,
             seal_plans: self.layout.seal_plans,

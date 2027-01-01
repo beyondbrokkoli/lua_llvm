@@ -171,6 +171,20 @@ impl<'a> IrLowerer<'a> {
                     let layout = self.lookup_layout_for(a)?;
                     arg_regs.push((tr, layout));
                 }
+                // Card 3b: the call-arg ctor seam — a ctor argument
+                // MOVED its table entries (the walk recorded them in
+                // `call_arg_move_poisons`), so the moved locals'
+                // ownership transferred to the temp before the callee
+                // body runs: null the registers now, before the inlined
+                // body (or the compiled call) can observe or keep the
+                // old pointer (the (H1b) keep-passing trap).
+                if let Some(moved) = self.shape.call_arg_move_poisons.get(&call_ptr) {
+                    for name in moved.clone() {
+                        if self.call_arg_nulled.insert(name.clone()) {
+                            self.null_moved(&name)?;
+                        }
+                    }
+                }
 
                 let k = *self.event_cursor.entry((owner, call_ptr)).or_insert(0);
                 let kid = *kids.iter().nth(k).expect(
@@ -194,6 +208,13 @@ impl<'a> IrLowerer<'a> {
                      — the walk stamps every fn literal it accepts: a \
                      structural desync, not a program error",
                 );
+                // Card 3b: the inlined body's own `lower_stmt` entries
+                // clear `call_arg_nulled` — snapshot the caller's set
+                // (it carries this call's pre-call-nulled names) and
+                // restore it after the body, so the caller's
+                // statement-end `null_moves_of` still sees them and the
+                // body's own bookkeeping stays isolated.
+                let saved_call_arg_nulled = std::mem::take(&mut self.call_arg_nulled);
                 self.fn_frames.push(FnFrame {
                     base: frame_base,
                     walk_depth: frame_depth,
@@ -269,6 +290,7 @@ impl<'a> IrLowerer<'a> {
                         None => Ok(()),
                     }
                 })?;
+                self.call_arg_nulled = saved_call_arg_nulled;
                 let frame = self
                     .fn_frames
                     .pop()

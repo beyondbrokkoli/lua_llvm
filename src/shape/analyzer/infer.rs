@@ -219,23 +219,96 @@ impl Analyzer {
 
     pub(super) fn collect_entry_moves(
         &mut self,
-        _rec: Gate,
+        rec: Gate,
         expr: &Expr,
         out: &mut Vec<(usize, String)>,
     ) -> Result<(), ShapeError> {
-        if let Expr::TableCtor { entries, .. } = expr {
-            for (_, e) in entries {
-                if let Expr::Identifier { name: n, .. } = e {
-                    let (d, bind) = self.resolve(n)?;
-                    self.record_moved_param(n);
-                    self.check_boundary_pin(&bind, n)?;
-                    if matches!(bind.ty, Tbl(_)) && !out.iter().any(|(_, m)| m == n) {
-                        out.push((d, n.clone()));
+        self.collect_entry_moves_in(rec, expr, None, out)
+    }
+
+    /// The ctor-entry move walk (Card 3b): an `Expr::Identifier` is
+    /// moved exactly when it is a DIRECT entry of an `Expr::TableCtor`.
+    /// The walk descends through calls (each call's arguments are
+    /// ctor-bearing positions — `g({ b })`, `g({ { b } })`,
+    /// `g(h({ b }))`), index/field/unary/plain-binary wrappers, and
+    /// nested ctors; it never descends into `Expr::Function` bodies or
+    /// `and`/`or` arms (an arm may not run, so its ctor must not move a
+    /// live local unconditionally), and a bare `g(b)` argument is not a
+    /// ctor entry, so it moves nothing. When the descent sits inside a
+    /// call, every moved name also lands in that call's
+    /// `call_arg_move_poisons` — the lowerer nulls them right after the
+    /// call's arguments are lowered, before the (inlined) callee body
+    /// runs. Duplicate moves of one name inside the walked expression
+    /// refuse with the standing one-receiving-binding law (the silent
+    /// dedup this replaces left the compiled lane double-freeing).
+    fn collect_entry_moves_in(
+        &mut self,
+        rec: Gate,
+        expr: &Expr,
+        call: Option<NodeId>,
+        out: &mut Vec<(usize, String)>,
+    ) -> Result<(), ShapeError> {
+        match expr {
+            Expr::TableCtor { entries, .. } => {
+                for (_, e) in entries {
+                    if let Expr::Identifier { name: n, .. } = e {
+                        let (d, bind) = self.resolve(n)?;
+                        self.record_moved_param(n);
+                        self.check_boundary_pin(&bind, n)?;
+                        if matches!(bind.ty, Tbl(_)) {
+                            if out.iter().any(|(_, m)| m == n) {
+                                return Err(ShapeError(Diagnostic::lifetime(format!(
+                                    "'{n}' is moved more than once — one table \
+                                     value has exactly one receiving binding"
+                                ))));
+                            }
+                            out.push((d, n.clone()));
+                            // the pre-call nulling only touches the
+                            // current fn's own locals — an outer/captured
+                            // binding's register is shared with its
+                            // owner's frame and its housing is the
+                            // capture machinery's business
+                            let frame_local = self
+                                .fn_scope_entries
+                                .last()
+                                .copied()
+                                .is_none_or(|fe| d >= fe);
+                            if let Some(id) = call
+                                && frame_local
+                                && rec.on()
+                            {
+                                self.call_arg_move_poisons
+                                    .entry(id)
+                                    .or_default()
+                                    .insert(n.clone());
+                            }
+                        }
+                    } else {
+                        self.collect_entry_moves_in(rec, e, call, out)?;
                     }
-                } else {
-                    self.collect_entry_moves(_rec, e, out)?;
                 }
             }
+            Expr::Call { callee, args, .. } => {
+                self.collect_entry_moves_in(rec, callee, None, out)?;
+                for a in args {
+                    self.collect_entry_moves_in(rec, a, Some(expr.id()), out)?;
+                }
+            }
+            Expr::Index { obj, key, .. } => {
+                self.collect_entry_moves_in(rec, obj, call, out)?;
+                self.collect_entry_moves_in(rec, key, call, out)?;
+            }
+            Expr::Field { obj, .. } => self.collect_entry_moves_in(rec, obj, call, out)?,
+            Expr::UnaryOp { expr, .. } => self.collect_entry_moves_in(rec, expr, call, out)?,
+            Expr::BinaryOp {
+                op: BinOp::And | BinOp::Or,
+                ..
+            } => {}
+            Expr::BinaryOp { left, right, .. } => {
+                self.collect_entry_moves_in(rec, left, call, out)?;
+                self.collect_entry_moves_in(rec, right, call, out)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -958,6 +1031,7 @@ impl Analyzer {
                     self.call_passthrough_sites.insert(expr.id(), sites);
                 }
                 let moved_params = self.fn_moved_params.get(&fn_ptr).cloned();
+                let escape_params = self.fn_temp_escape_params.get(&fn_ptr).cloned();
                 let displaced_params = self.fn_displace_params.get(&fn_ptr).cloned();
                 let may_displace_params = self.fn_may_displace_params.get(&fn_ptr).cloned();
                 let transitive_displace_params =
@@ -1168,6 +1242,17 @@ impl Analyzer {
                                      boundary header)"
                                 ))));
                             }
+                        }
+                        // Card 3b: the narrowed escape set propagates the
+                        // same way the broad move set does — a caller
+                        // passing its own param (or a local aliasing it)
+                        // into a position the callee genuinely escapes
+                        // escapes through the caller too.
+                        let escapes_it = escape_params
+                            .as_ref()
+                            .is_some_and(|m| params.get(i).is_some_and(|p| m.contains(p)));
+                        if escapes_it {
+                            self.record_escape_names([n]);
                         }
                         let displaced_keys = displaced_params
                             .as_ref()

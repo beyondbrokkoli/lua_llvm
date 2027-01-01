@@ -302,6 +302,12 @@ pub struct ShapeFacts {
     pub arm_do_exit_frees: BTreeMap<(NodeId, u8), Vec<ArmFreeEntry>>,
     pub arm_root_exit_frees: Vec<ArmFreeEntry>,
     pub move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
+    //   Card 3b: the call-arg ctor moves, keyed on the `Expr::Call`'s
+    //   NodeId — the lowerer nulls these names right after the call's
+    //   arguments are lowered and before the (inlined) callee body runs,
+    //   so the parked local's register reads null inside the callee
+    //   (the q10 pre-call seam).
+    pub call_arg_move_poisons: BTreeMap<NodeId, BTreeSet<String>>,
     //   eq_folds — (i) + (ii): its own KEYING NOTE below.
     pub fast_stores: BTreeMap<NodeId, FastStoreElig>,
     pub reserve_plans: BTreeMap<NodeId, ReservePlan>,

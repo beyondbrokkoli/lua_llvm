@@ -629,6 +629,7 @@ impl Analyzer {
                         }
                         self.check_uses(rec, expr)?;
                         self.collect_entry_moves(rec, expr, &mut moved_srcs)?;
+                        self.record_local_param_alias(&names[idx], expr);
                         sets.push(bind);
                     }
                 }
@@ -825,6 +826,24 @@ impl Analyzer {
                     }
                 } else {
                     self.collect_entry_moves(rec, expr, &mut moved_srcs)?;
+                }
+                // Card 3b: the narrowed escape rule — an assignment whose
+                // TARGET lives outside the current fn (an upvalue/captured
+                // binding) genuinely escapes the moved parameter; a local
+                // rebind only refreshes the def-time alias map the
+                // return-escape check consults.
+                let fn_entry = self.fn_scope_entries.last().copied();
+                let target_outer = self
+                    .walk
+                    .resolve_binding(name)
+                    .map(|(depth, _)| fn_entry.is_some_and(|fe| depth < fe))
+                    .unwrap_or(false);
+                if target_outer {
+                    let mut escape_candidates: Vec<String> = Vec::new();
+                    self.collect_escape_candidates(expr, &mut escape_candidates);
+                    self.record_escape_names(escape_candidates);
+                } else {
+                    self.record_local_param_alias(name, expr);
                 }
 
                 if matches!(bind.ty, Tbl(_)) {
@@ -1262,16 +1281,34 @@ impl Analyzer {
                 }
 
                 let mut moved_srcs: Vec<(usize, String)> = Vec::new();
+                // Card 3b: the walked value may wrap ctor entries inside
+                // calls (`a[0] = g({ b })`), and the obj/key may carry
+                // ctor-bearing calls too — the descent finds them; bare
+                // identifiers keep their direct fast path below.
+                self.collect_entry_moves(rec, obj, &mut moved_srcs)?;
+                self.collect_entry_moves(rec, key, &mut moved_srcs)?;
+                // Card 3b: a parameter (or a local aliasing/housing one)
+                // whose VALUE enters the container genuinely transfers
+                // ownership — the narrowed escape set records it so the
+                // caller's temp arg stays escaped (E-idx-match,
+                // 31_pin_call_arg_fates). The candidates are collected
+                // type-gate-free (a def-time param reads `Pending`, not
+                // `Tbl`), from the VALUE only — obj/key moves are the
+                // dying-shell poison face, never an escape.
+                let mut escape_candidates: Vec<String> = Vec::new();
                 if let Expr::Identifier { name: src, .. } = value {
+                    escape_candidates.push(src.clone());
                     self.record_moved_param(src);
                     let (d, bind) = self.resolve(src)?;
                     self.check_boundary_pin(&bind, src)?;
                     if matches!(vt, Tbl(_)) {
                         moved_srcs.push((d, src.clone()));
                     }
-                } else if let Expr::TableCtor { .. } = value {
+                } else {
+                    self.collect_escape_candidates(value, &mut escape_candidates);
                     self.collect_entry_moves(rec, value, &mut moved_srcs)?;
                 }
+                self.record_escape_names(escape_candidates);
                 for (d, src) in &moved_srcs {
                     self.poison_moved(*d, src);
                 }
@@ -1570,18 +1607,55 @@ impl Analyzer {
             }
 
             Stmt::Print { exprs, .. } => {
+                let fn_entry = self.fn_scope_entries.last().copied();
+                let mut moved_srcs: Vec<(usize, String)> = Vec::new();
                 for e in exprs {
                     self.infer_expr(rec, e)?;
                     if matches!(*e, Expr::Index { .. }) {
                         self.reads.box_read_candidates.insert(e.id());
                     }
                     self.check_uses(rec, e)?;
+                    self.collect_entry_moves(rec, e, &mut moved_srcs)?;
+                }
+                // Card 3b: same frame-local gate as `Stmt::Expr` — the
+                // capture keep machinery owns outer bindings' housings.
+                moved_srcs.retain(|(d, _)| fn_entry.is_none_or(|fe| *d >= fe));
+                for (d, src) in &moved_srcs {
+                    self.poison_moved(*d, src);
+                }
+                if rec.on() && !moved_srcs.is_empty() {
+                    let entry = self.own.move_poisons.entry(stmt.id()).or_default();
+                    for (_, src) in &moved_srcs {
+                        entry.insert(src.clone());
+                    }
                 }
             }
 
             Stmt::Expr { expr, .. } => {
                 self.infer_expr(rec, expr)?;
                 self.check_uses(rec, expr)?;
+                // Card 3b: the call-arg ctor lifecycle — a ctor entry
+                // inside the statement's expression moves its table into
+                // the temp, so the binding is poisoned here (its exit
+                // free is suppressed; the temp's own teardown owns the
+                // death) and the lowerer nulls the register pre-call.
+                // ONLY the current fn's own locals poison here: an
+                // outer/captured binding's housing is spared by the
+                // capture keep machinery (the O7_E1 subtree-borrower
+                // contract), and its reads after the call stay legal.
+                let fn_entry = self.fn_scope_entries.last().copied();
+                let mut moved_srcs: Vec<(usize, String)> = Vec::new();
+                self.collect_entry_moves(rec, expr, &mut moved_srcs)?;
+                moved_srcs.retain(|(d, _)| fn_entry.is_none_or(|fe| *d >= fe));
+                for (d, src) in &moved_srcs {
+                    self.poison_moved(*d, src);
+                }
+                if rec.on() && !moved_srcs.is_empty() {
+                    let entry = self.own.move_poisons.entry(stmt.id()).or_default();
+                    for (_, src) in &moved_srcs {
+                        entry.insert(src.clone());
+                    }
+                }
             }
 
             Stmt::Break { .. } => {
@@ -1734,6 +1808,39 @@ impl Analyzer {
                     if let Some(slot) = self.fn_ret_reaches.last_mut() {
                         slot.extend(reach.iter().copied());
                     }
+                    // Card 3b (Sibling 1): a return-position ctor parks
+                    // its table entries into the returned value — the
+                    // same move the call-arg face performs. Poisoning
+                    // here (before plan_return_exits) suppresses the
+                    // return-path free of the moved binding so the
+                    // returned wrapper owns its death. Same frame-local
+                    // gate as the other new arms: an outer/captured
+                    // binding's housing is spared by the capture keep
+                    // machinery (the O7_E1 subtree-borrower contract),
+                    // and its reads after the return stay legal.
+                    let fn_entry = self.fn_scope_entries.last().copied();
+                    let mut moved_srcs: Vec<(usize, String)> = Vec::new();
+                    self.collect_entry_moves(rec, v, &mut moved_srcs)?;
+                    moved_srcs.retain(|(d, _)| fn_entry.is_none_or(|fe| *d >= fe));
+                    for (d, src) in &moved_srcs {
+                        self.poison_moved(*d, src);
+                    }
+                    if rec.on() && !moved_srcs.is_empty() {
+                        let entry = self.own.move_poisons.entry(stmt.id()).or_default();
+                        for (_, src) in &moved_srcs {
+                            entry.insert(src.clone());
+                        }
+                    }
+                    // the narrowed escape rule: returning a LOCAL that
+                    // aliases/houses a parameter escapes it — the
+                    // caller's temp arg must survive the call. A bare
+                    // `return p` is NOT recorded here (the ret-channel
+                    // already governs it via `fn_ret_params`/`is_ret`);
+                    // candidates are type-gate-free (a def-time param
+                    // reads `Pending`) and stop at calls.
+                    let mut escape_candidates: Vec<String> = Vec::new();
+                    self.collect_escape_candidates(v, &mut escape_candidates);
+                    self.record_return_escapes(escape_candidates);
                     if rec.on() {
                         self.plan_return_exits(Some((v, &ty)), &reach, stmt.id());
                     }

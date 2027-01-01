@@ -12,6 +12,7 @@ impl<'a> IrLowerer<'a> {
         });
         self.env_memos.clear();
         self.cur_stmt = Some(stmt.id());
+        self.call_arg_nulled.clear();
         match stmt {
             Stmt::LocalDecl { names, exprs, .. } => {
                 let mut bindings = Vec::with_capacity(exprs.len());
@@ -1273,11 +1274,13 @@ impl<'a> IrLowerer<'a> {
                 };
                 self.emit(bridges::print(operands, float_mode));
                 self.emit_stmt_temp_frees(stmt)?;
+                self.null_moves_of(stmt)?;
                 self.resolve_unclaimed_return_deaths(stmt)?;
             }
             Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr, None)?;
                 self.emit_stmt_temp_frees(stmt)?;
+                self.null_moves_of(stmt)?;
                 self.resolve_unclaimed_return_deaths(stmt)?;
             }
             Stmt::Break { .. } => {

@@ -61,6 +61,7 @@ impl<'a> IrLowerer<'a> {
             fat_fns: BTreeMap::new(),
             maybe_null_env_phis: BTreeSet::new(),
             r3_return_word: false,
+            call_arg_nulled: BTreeSet::new(),
         }
     }
 
@@ -2507,7 +2508,7 @@ impl<'a> IrLowerer<'a> {
             .is_ok_and(|local| !matches!(local.ty, Ty::Unknown(_)))
     }
 
-    fn null_moved(&mut self, src: &str) -> Result<(), LowerError> {
+    pub(super) fn null_moved(&mut self, src: &str) -> Result<(), LowerError> {
         let local = self.peek_var(src)?;
         if local.cell.is_some() {
             return Ok(());
@@ -2525,6 +2526,13 @@ impl<'a> IrLowerer<'a> {
     pub(super) fn null_moves_of(&mut self, stmt: &Stmt) -> Result<(), LowerError> {
         if let Some(srcs) = self.shape.move_poisons.get(&stmt.id()) {
             for src in srcs.clone() {
+                // the pre-call seam already nulled this name when the
+                // statement's call-arg ctor moved it — a second null
+                // here would only emit a redundant load-null (and, at
+                // a shadowing decl, would race the fresh binding)
+                if self.call_arg_nulled.contains(&src) {
+                    continue;
+                }
                 self.null_moved(&src)?;
             }
         }

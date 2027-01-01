@@ -585,7 +585,17 @@ impl Analyzer {
                     }
                     let empty = BTreeSet::new();
                     let empty_idx = BTreeSet::new();
-                    let moved = self.fn_moved_params.get(&fn_ptr).unwrap_or(&empty);
+                    // Card 3b: the arg-fate check reads the NARROWED
+                    // escape set — a dying local ctor park (`local u =
+                    // { t }`) or a bare local alias (`local u = t`)
+                    // records nothing, so the caller's temp arg keeps
+                    // its `Dies` fate and is freed by the caller; only
+                    // genuine ownership transfer / escape (outer or
+                    // local `0x80` index-store, outer assignment,
+                    // return through an aliasing local) keeps
+                    // `Fate::Escapes`. `fn_moved_params` stays intact
+                    // for the boundary pins and the F7 walls.
+                    let moved = self.fn_temp_escape_params.get(&fn_ptr).unwrap_or(&empty);
                     let rets = self.fn_ret_params.get(&fn_ptr).unwrap_or(&empty_idx);
                     let params = self.fn_params.get(&fn_ptr).cloned().unwrap_or_default();
                     for (i, a) in args.iter().enumerate() {

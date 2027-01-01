@@ -180,6 +180,12 @@ pub struct IrLowerer<'a> {
     fat_fns: BTreeMap<RegId, RegId>,
     maybe_null_env_phis: BTreeSet<RegId>,
     r3_return_word: bool,
+    //   Card 3b: the names already nulled by the pre-call seam (the
+    //   call-arg ctor moves) within the current statement —
+    //   `null_moves_of` skips them so the statement-end replay neither
+    //   re-nulls redundantly nor clobbers a shadowing decl. Cleared at
+    //   every `lower_stmt` entry.
+    call_arg_nulled: BTreeSet<String>,
 }
 
 struct EnvMemo {

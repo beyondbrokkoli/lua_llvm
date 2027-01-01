@@ -586,6 +586,132 @@ impl Analyzer {
         }
     }
 
+    /// The escape *candidates* for a statement's moved-value expression:
+    /// the bare identifier itself, or every identifier that is a direct
+    /// entry of the value's ctor (descending through nested ctors
+    /// only). Collected WITHOUT the walk-time type gate — a parameter's
+    /// binding type is still `Pending` at def-time (the same freeze
+    /// behind the `flags 0x00` story), so gating on `Tbl(_)` here would
+    /// drop exactly the faces the narrowed escape set exists to
+    /// preserve (`u[0] = t`, `carrier[1] = x`). The walk deliberately
+    /// STOPS at `Expr::Call`: `u[0] = g({ t })` parks `t` into a dying
+    /// temp shell (the q10 poison face), not into the container — no
+    /// escape; and row-read values (`u[0] = v[0]`) are borrows, never
+    /// ownership transfers.
+    pub(super) fn collect_escape_candidates(&self, expr: &Expr, out: &mut Vec<String>) {
+        match expr {
+            Expr::Identifier { name: n, .. } => out.push(n.clone()),
+            Expr::TableCtor { entries, .. } => {
+                for (_, e) in entries {
+                    if let Expr::Identifier { name: n, .. } = e {
+                        out.push(n.clone());
+                    } else if matches!(e, Expr::TableCtor { .. }) {
+                        self.collect_escape_candidates(e, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Card 3b: the NARROWED escape recording. A name joins
+    /// `fn_temp_escape_params` for the walking fn only when it is a
+    /// parameter of that fn, or a local that aliases/houses one (the
+    /// def-time `fn_local_param_alias` map). Call sites that place a
+    /// temp into the parked argument's position read this set — a dying
+    /// local ctor park (`local u = { t }`) or a bare local alias
+    /// (`local u = t`) records nothing, so the caller's temp arg keeps
+    /// its `Dies` fate and is freed by the caller; an outer/local
+    /// `0x80` index-store, an outer assignment, or a return through an
+    /// aliasing local records the escape and the temp stays escaped.
+    pub(super) fn record_escape_names<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let Some((fn_ptr, params)) = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone())) else {
+            return;
+        };
+        for name in names {
+            let name = name.as_ref();
+            if params.iter().any(|p| p == name) {
+                self.fn_temp_escape_params
+                    .entry(fn_ptr)
+                    .or_default()
+                    .insert(name.to_string());
+            } else if let Some(set) = self
+                .fn_local_param_alias
+                .get(&fn_ptr)
+                .and_then(|m| m.get(name).cloned())
+            {
+                self.fn_temp_escape_params
+                    .entry(fn_ptr)
+                    .or_default()
+                    .extend(set);
+            }
+        }
+    }
+
+    /// The RETURN-face escape recording (Card 3b): only a local that
+    /// aliases or houses a parameter escapes it here. A bare
+    /// `return p` stays the ret-channel's business — `fn_ret_params`
+    /// and `is_ret` already govern it, and recording the param
+    /// directly would flip the pure param-return faces' arg fates
+    /// (the corpus census drift on `cases/31_pin_call_arg_fates.lua`).
+    pub(super) fn record_return_escapes<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let Some(fn_ptr) = self.fn_walk.last().map(|(fp, _)| *fp) else {
+            return;
+        };
+        for name in names {
+            if let Some(set) = self
+                .fn_local_param_alias
+                .get(&fn_ptr)
+                .and_then(|m| m.get(name.as_ref()).cloned())
+            {
+                self.fn_temp_escape_params
+                    .entry(fn_ptr)
+                    .or_default()
+                    .extend(set);
+            }
+        }
+    }
+
+    /// The def-time local→parameter alias/housing map (`local u = t`,
+    /// `local u = { t }`, `local u = { t1, t2 }`, nested ctors included,
+    /// transitively through further local aliases) the escape recording
+    /// and the return-escape check consult. Candidates come from
+    /// `collect_escape_candidates` (type-gate-free, call-stopping) and
+    /// EVERY match unions in — multi-param ctors keep all their
+    /// parameters.
+    pub(super) fn record_local_param_alias(&mut self, local: &str, expr: &Expr) {
+        let Some((fn_ptr, params)) = self.fn_walk.last().map(|(fp, ps)| (*fp, ps.clone())) else {
+            return;
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        self.collect_escape_candidates(expr, &mut candidates);
+        let mut matched: BTreeSet<String> = BTreeSet::new();
+        {
+            let aliases = self.fn_local_param_alias.get(&fn_ptr);
+            for name in &candidates {
+                if params.iter().any(|p| p == name) {
+                    matched.insert(name.clone());
+                } else if let Some(set) = aliases.and_then(|m| m.get(name)) {
+                    matched.extend(set.iter().cloned());
+                }
+            }
+        }
+        if !matched.is_empty() {
+            self.fn_local_param_alias
+                .entry(fn_ptr)
+                .or_default()
+                .insert(local.to_string(), matched);
+        }
+    }
+
     pub(super) fn check_boundary_pin(
         &self,
         bind: &TableShape,
