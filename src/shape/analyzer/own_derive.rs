@@ -236,6 +236,25 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 let Some(slots) = output.edge_slots.get(stmt) else {
                     continue;
                 };
+                // Card 3f: rows a CALLEE displaced out of this instance's
+                // housing are detached here too. A callee store that replaced
+                // slot (a, lane) detached that slot's closure in the caller's
+                // frame (the auto lane inlines the callee), and a binding of
+                // this frame holding one of those rows — the escaped strict
+                // descendant — releases it through the detached lane.
+                let callee_detached: BTreeSet<AllocId> = self
+                    .caller_displaced
+                    .borrow()
+                    .get(id)
+                    .map(|disp| {
+                        disp.iter()
+                            .filter_map(|k| slots.get(k))
+                            .flat_map(|sv| closure_over_slots(&sv.allocs, slots))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let detached_all: BTreeSet<AllocId> =
+                    detached_rows.union(&callee_detached).copied().collect();
                 let floor = if *is_ret {
                     body_depth
                 } else {
@@ -252,7 +271,16 @@ impl<'a, 'u> Oracle<'a, 'u> {
                 };
                 let mut dying: Vec<(&BindingKey, &CellVal)> = Vec::new();
                 for (key, val) in states {
-                    if key.depth < floor || !scoped.contains(key) || val.allocs.is_empty() {
+                    // Card 3f: a moved-out cell is not a live holder — its
+                    // allocs are the stale pre-move set. Left in, it covers
+                    // (or is covered by) the live borrower that now holds the
+                    // row, and the row's release is planned on a register the
+                    // move nulled (inert at runtime) or on nothing at all.
+                    if key.depth < floor
+                        || !scoped.contains(key)
+                        || val.allocs.is_empty()
+                        || matches!(val.own, OwnState::Moved)
+                    {
                         continue;
                     }
                     dying.push((key, val));
@@ -289,18 +317,38 @@ impl<'a, 'u> Oracle<'a, 'u> {
                         && val
                             .allocs
                             .iter()
-                            .all(|a| detached_rows.contains(a) && !reach.contains(a));
+                            .all(|a| detached_all.contains(a) && !reach.contains(a));
                     if all_displaced && !overwrite_keys.contains(*key) {
+                        // Card 3f: the detached early-out takes the normal
+                        // path's reach rule (below): a strict descendant of
+                        // the dying row rides the return value, so the
+                        // keeper's detached release must keep it —
+                        // `keep_lane` routes the row through the keep-aware
+                        // branch, which unions the escaping register. None of
+                        // the row's own allocs is in `reach` here (that is
+                        // `all_displaced`), so every hit is a descendant.
+                        let keep_lane = trees
+                            .get(*key)
+                            .is_some_and(|t| t.iter().any(|x| reach.contains(x)));
                         for a in &val.allocs {
-                            if !detached_rows.contains(a) || reach.contains(a) {
+                            if !detached_all.contains(a) || reach.contains(a) {
                                 continue;
+                            }
+                            if callee_detached.contains(a) {
+                                // the derived-only merge keeps a row that has
+                                // no legacy twin only when it is named here —
+                                // the callee-detached escapee has none
+                                derived_only_eligible
+                                    .entry(*stmt)
+                                    .or_default()
+                                    .insert((a.site_index(), key.name.to_string()));
                             }
                             entries.push(DoExitFree {
                                 site: a.site_index(),
                                 carrier: key.name.to_string(),
                                 keeps: Vec::new(),
                                 detached: true,
-                                keep_lane: false,
+                                keep_lane,
                                 key: Some((*key).clone()),
                                 by_site: false,
                             });
@@ -338,7 +386,7 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                 && (!ev.displaced_allocs.is_empty() || !ev.doomed.is_empty())
                         });
                     for a in &val.allocs {
-                        if detached_rows.contains(a) {
+                        if detached_all.contains(a) {
                             continue;
                         }
                         let tree = closure_over_slots(&BTreeSet::from([*a]), slots);

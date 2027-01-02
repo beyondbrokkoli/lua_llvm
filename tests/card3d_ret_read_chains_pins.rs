@@ -182,7 +182,6 @@ const W_RET_PATHS: &str = "return paths disagree on row ownership";
 const W_EXPANSION_H: &str = "'h' is not an expansion — a call through a value needs a closure";
 const W_MOVED_ALIAS: &str = "may be moved here";
 const W_TYPE_CONFLICT: &str = "type conflict";
-const FATAL_RELEASED: &str = "alm fatal: load through a released row";
 const FATAL_PRESENCE: &str = "alm fatal: presence test on a released row";
 
 // ---------------------------------------------------------------------
@@ -425,13 +424,14 @@ fn p1_alias_reassign_clean_both_lanes() {
     assert_clean_both_lanes("c3d_p1_alias_reassign", P1_ALIAS_REASSIGN, "9\n");
 }
 
-// swap-idiom exclusion 1: `u` reads the slot the fn then OVERWRITES —
-// the store gate declines the face (grounding it would mint a keep for
-// a row the callee's own store chain kills before the return). The
-// compiled lane refuses on its standing wall; the auto lane's
-// displacement fatal is the pre-card displacement-machinery behavior
-// (banked: the callee-side store's displace keeps are own-lane
-// vocabulary, out of this card's 3 seams).
+// swap-idiom 1: `u` reads the slot the fn then OVERWRITES, and the return
+// reads THROUGH the displaced row. Card 3f: the store's displace-keep spares
+// `u`'s row, and because a strict descendant of it rides the return value,
+// `u`'s detached release at the return edge keeps the escaping row (the
+// exit-edge row's reach rule), which the caller's binding then releases
+// through the detached lane. Clean in the auto lane; the compiled lane keeps
+// its standing wall. (The shape lane's store gate still declines to ground
+// the read face — the own lane owns this plan.)
 const SWAP1: &str = "\
 local f = function()
   local g = function(t)
@@ -447,8 +447,8 @@ print(f())
 ";
 
 #[test]
-fn swap1_store_gate_excluded() {
-    assert_auto_fatal("c3d_swap1_auto", SWAP1, FATAL_RELEASED);
+fn swap1_auto_clean_compiled_wall() {
+    assert_clean_auto("c3d_swap1_auto", SWAP1, "1\n");
     assert_refuses("c3d_swap1_compiled", "compiled", SWAP1, W_RET_PATHS);
 }
 

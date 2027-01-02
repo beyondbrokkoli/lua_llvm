@@ -93,6 +93,26 @@ fn assert_refuses(name: &str, lane: &str, program: &str, needle: &str) {
     );
 }
 
+/// No-crash contract with the leak count pinned: the run must not UAF /
+/// double-free, must print exactly `want`, and its stderr must name exactly
+/// `n` leaked allocation(s) (a banked conservative leak).
+fn assert_no_fatal_leaks(name: &str, program: &str, want: &str, n: usize) {
+    let run = build_and_run(name, &["--compile=auto"], program).expect("the auto lane compiles");
+    assert!(run.ok, "{name}/auto exited non-zero: {}", run.stderr);
+    assert!(
+        !run.stderr.contains("DOUBLE FREE") && !run.stderr.contains("released row"),
+        "{name}/auto FATAL: {}",
+        run.stderr
+    );
+    let needle = format!("alm leak error: {n} allocation(s) leaked at exit");
+    assert!(
+        run.stderr.contains(&needle),
+        "{name}/auto leak count drifted — wanted {n}, got: {}",
+        run.stderr
+    );
+    assert_eq!(run.stdout, want, "{name}/auto stdout drifted");
+}
+
 /// The own-lane plan as `alm --dump-own` prints it (the compile must
 /// succeed in the auto lane).
 fn dump_own(name: &str, program: &str) -> String {
@@ -285,4 +305,123 @@ fn c3f_root_two_hop_borrower_stays_housed() {
         ),
         "the root borrower's state must list both the hop and the path:\n{dump}"
     );
+}
+
+// ---------------------------------------------------------------------
+// Track A, commit 2 — the swap idiom's strict-descendant escape. The store
+// spares the callee's borrower; the borrower's detached release at the
+// return edge keeps the row that rides the return value; the caller's
+// binding releases it through the detached lane.
+// ---------------------------------------------------------------------
+
+const SWAP1: &str = "\
+local f = function()
+  local g = function(t)
+    local u = t[0]
+    t[0] = { { 9 } }
+    return u[0]
+  end
+  local b = {1}
+  local r = g({ { b } })
+  return r[0]
+end
+print(f())
+";
+
+#[test]
+fn c3f_swap1_temp_arg_auto_clean() {
+    assert_clean_auto("c3f_swap1", SWAP1, "1\n");
+    assert_refuses("c3f_swap1_compiled", "compiled", SWAP1, W_RET_PATHS);
+    let dump = dump_own("c3f_swap1_dump", SWAP1);
+    assert!(
+        dump.contains("ret borrow-of-param 0 lanes [int 0, int 0]")
+            && dump.contains("@line 4 keep bind(u, 2, 0) name"),
+        "the callee must summarize the 2-hop path and keep its borrower:\n{dump}"
+    );
+}
+
+const SWAP1_SCALAR: &str = "\
+local f = function()
+  local g = function(t)
+    local u = t[0]
+    t[0] = { { 9 } }
+    return u[0][0]
+  end
+  local b = {1}
+  local r = g({ { b } })
+  return r
+end
+print(f())
+";
+
+#[test]
+fn c3f_swap1_scalar_descendant_control() {
+    assert_clean_auto("c3f_swap1_scalar", SWAP1_SCALAR, "1\n");
+}
+
+const KEEPER_OWN_ROW: &str = "\
+local a = { { {1} } }
+local f = function(t)
+  local old = t[0]
+  t[0] = { { 9 } }
+  return old
+end
+local r = f(a)
+print(r[0][0])
+";
+
+#[test]
+fn c3f_keeper_own_row_escape_control() {
+    assert_clean_auto("c3f_keeper_own_row", KEEPER_OWN_ROW, "1\n");
+}
+
+// Banked residual (the stop-guard's report, pinned so it cannot move
+// silently): the named-arg spelling runs at ROOT, where no return edge
+// exists, so nothing plans the detached release of `r`'s row. Pre-card it
+// died rc 134 (`presence test on a released row`); it now runs correctly and
+// leaks exactly the one detached row. The root-scope twin of the exit-edge
+// plan is a separate card.
+const V3_NAMED_ARG_ROOT: &str = "\
+local a = { { {1} } }
+local f = function(t)
+  local q = t[0]
+  t[0] = { { 9 } }
+  return q[0]
+end
+local r = f(a)
+print(r[0])
+";
+
+#[test]
+fn c3f_v3_named_arg_root_residual_leaks_one() {
+    assert_no_fatal_leaks("c3f_v3_root", V3_NAMED_ARG_ROOT, "1\n", 1);
+    assert_refuses(
+        "c3f_v3_root_compiled",
+        "compiled",
+        V3_NAMED_ARG_ROOT,
+        W_RET_PATHS,
+    );
+}
+
+// The escaping row leaks through the SAME banked 1-alloc exit leak the
+// direct-chain `PR3-ret` spelling has had since Card 3c.
+const SWAP1_RET: &str = "\
+local f = function()
+  local g = function(t)
+    local u = t[0]
+    t[0] = { { 9 } }
+    return u[0]
+  end
+  local b = {1}
+  local r = g({ { b } })
+  return r
+end
+local x = f()
+print(x[0])
+";
+
+#[test]
+fn c3f_swap1_ret_escape_banked_leak() {
+    assert_no_fatal_leaks("c3f_swap1_ret", SWAP1_RET, "1\n", 1);
+    assert_refuses("c3f_swap1_ret_compiled", "compiled", SWAP1_RET, W_RET_PATHS);
 }
