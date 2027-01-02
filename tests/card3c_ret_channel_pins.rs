@@ -908,10 +908,10 @@ fn lh_baseline_unchanged() {
     assert_eq!(run.stdout, "1\n");
 }
 
-// P2 — the multi-level RetReadFace return: BANKED to Card 3d (out of
-// scope). The auto lane's rc 134 stays (documented here by refusing to
-// pin a run assertion on it); the compiled lane keeps its verbatim
-// wall.
+// P2 — the multi-level ret read. Card 3d grounded the multi-hop read and
+// Card 3f carried the nested borrow across the call, so the auto lane runs
+// this clean (the card3d/card3f files own the run assertions); this pin
+// keeps the compile-time contract: auto compiles, compiled keeps its wall.
 const P2: &str = "\
 local f = function()
   local g = function(t) return t[0][0] end

@@ -126,8 +126,8 @@ impl Analyzer {
                 other => other,
             },
             Expr::Call { callee, args, .. } => match callee.as_ref() {
-                Expr::Identifier { name: cname, .. } => {
-                    self.forwarded_ret_reads(fn_ptr, params, cname, args)
+                Expr::Identifier { name: cname, id } => {
+                    self.forwarded_ret_reads(fn_ptr, params, cname, *id, args)
                 }
                 _ => ForwardFace::Decline,
             },
@@ -157,17 +157,27 @@ impl Analyzer {
         fn_ptr: NodeId,
         params: &[String],
         callee_name: &str,
+        callee_ref: NodeId,
         args: &[Expr],
     ) -> ForwardFace {
         const MAX_PATH_HOPS: usize = 16;
-        let Some(callee) = self.resolve_fn(callee_name) else {
-            // an unresolvable callee (a closure param, a builtin, an
-            // unhoisted forward decl) NEVER resolves on later passes —
-            // the walk scopes reset per pass — so declining (not
-            // deferring) keeps the impure mark: a mixed return whose
-            // other arm grounds a real read must never publish a pure
-            // borrow summary through the unresolvable arm
-            return ForwardFace::Decline;
+        let callee = match self.resolve_fn(callee_name) {
+            Some(c) => c,
+            None => {
+                // Card 3f Track B: the lexical lookup finds no fn yet — a root
+                // global defined later in the file. The pass-invariant hoist
+                // table names it (single-assigned, not shadowed here). With no
+                // entry the callee is a closure param, a builtin, a reassigned
+                // or `local` forward decl: it NEVER resolves on later passes
+                // (the walk scopes reset per pass), so declining (not deferring)
+                // keeps the impure mark — a mixed return whose other arm grounds
+                // a real read must never publish a pure borrow summary through
+                // an unresolvable arm.
+                let Some(hoisted) = self.hoisted_callees.get(&callee_ref) else {
+                    return ForwardFace::Decline;
+                };
+                *hoisted
+            }
         };
         if callee == fn_ptr {
             return ForwardFace::Decline;
@@ -179,6 +189,14 @@ impl Analyzer {
         };
         if self.fn_ret_read_impure.contains(&callee) {
             return ForwardFace::Decline;
+        }
+        // Card 3f Track B: the callee deferred on ITS OWN callee last pass,
+        // so its read paths are unsettled rather than absent — defer, do not
+        // decline. A reverse chain publishes back to front, one fn per pass;
+        // the `!any_param -> Decline` below would otherwise mark this fn
+        // sticky-impure one pass before its callee publishes.
+        if self.fn_ret_prev_deferred.contains(&callee) {
+            return ForwardFace::Defer;
         }
         let mut grounded: Vec<(String, RetReadPath)> = Vec::new();
         let mut any_param = false;
@@ -284,14 +302,21 @@ impl Analyzer {
                 }
             }
             Some(Expr::Call { callee, args, .. }) => {
-                if let Expr::Identifier { name: cname, .. } = callee.as_ref() {
+                if let Expr::Identifier { name: cname, id } = callee.as_ref() {
                     let face = self
                         .fn_walk
                         .last()
-                        .map(|(fp, ps)| self.forwarded_ret_reads(*fp, ps, cname, args));
+                        .map(|(fp, ps)| self.forwarded_ret_reads(*fp, ps, cname, *id, args));
                     match face {
                         Some(ForwardFace::Propagated(pairs)) => call_record = Some(pairs),
-                        Some(ForwardFace::Defer) => call_record = Some(Vec::new()),
+                        Some(ForwardFace::Defer) => {
+                            // Card 3f Track B: a call initializer deferred on an
+                            // unsettled callee marks its fn deferred this pass
+                            if let Some((fp, _)) = self.fn_walk.last() {
+                                self.fn_ret_deferred.insert(*fp);
+                            }
+                            call_record = Some(Vec::new())
+                        }
                         // a declined initializer records nothing: the
                         // later `return r` falls to the alien face and
                         // keeps the impure mark
@@ -1974,10 +1999,16 @@ impl Analyzer {
                         Some(Expr::Call { callee, args, .. }) => {
                             face = RetReadFace::Forward;
                             match callee.as_ref() {
-                                Expr::Identifier { name: cname, .. } => {
-                                    match self.forwarded_ret_reads(fn_ptr, &params, cname, args) {
+                                Expr::Identifier { name: cname, id } => {
+                                    match self
+                                        .forwarded_ret_reads(fn_ptr, &params, cname, *id, args)
+                                    {
                                         ForwardFace::Propagated(fwd) => grounded = fwd,
-                                        ForwardFace::Defer => {}
+                                        ForwardFace::Defer => {
+                                            // Card 3f Track B: unsettled on a callee
+                                            // that deferred last pass — retry next pass
+                                            self.fn_ret_deferred.insert(fn_ptr);
+                                        }
                                         ForwardFace::Decline => face = RetReadFace::Alien,
                                     }
                                 }

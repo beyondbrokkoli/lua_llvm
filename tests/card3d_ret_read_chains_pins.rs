@@ -17,11 +17,10 @@
 //! observed residuals): the return-wrap faces (`P1-wrap`/`P2-wrap`),
 //! the mixed-return-path poison (`P1-mixed-impure`), the escaping-row
 //! 1-alloc leak (`P2-ret`/`PR3-ret` — pinned with the leak count so it
-//! is tracked), and the g-before-h walk-order limitation (a forward-declared
-//! callee is invisible to every fixpoint pass because the walk scopes
-//! reset per pass). The `P2-bare-overwrite` displacement face landed in
-//! Card 3f: the own lane's `SlotPath` ret effects carry a nested borrow
-//! across the call, so the call-result binding is a real borrower.
+//! is tracked). The `P2-bare-overwrite` displacement face and the g-before-h
+//! walk-order limitation landed in Card 3f: the own lane's `SlotPath` ret
+//! effects carry a nested borrow across the call, and a pass-invariant
+//! root-fn hoist table resolves a root global defined later in the file.
 //!
 //! Every clean pin checks exit code, stdout, and the zero-leak stderr
 //! contract in BOTH lanes unless the compiled wall refuses by design
@@ -151,24 +150,6 @@ fn assert_no_fatal_leaks(name: &str, program: &str, want: &str, n: usize) {
     assert_eq!(run.stdout, want, "{name}/auto stdout drifted");
 }
 
-/// The banked residual pin: the auto lane compiles but the run dies on
-/// the exact runtime fatal (a Card 3e face — pinned so the residual
-/// cannot move silently).
-fn assert_auto_fatal(name: &str, program: &str, needle: &str) {
-    let run = build_and_run_auto(name, program).expect("the auto lane compiles");
-    assert!(
-        !run.ok,
-        "{name}/auto was expected to fatal at runtime but exited clean: stdout={:?} stderr={:?}",
-        run.stdout, run.stderr
-    );
-    assert!(
-        run.stderr.contains(needle),
-        "{name}/auto: the fatal does not name its face.\n\
-         -- wanted --\n{needle}\n-- got --\n{}",
-        run.stderr
-    );
-}
-
 fn assert_refuses(name: &str, lane: &str, program: &str, needle: &str) {
     let err = compile_check(name, lane, program).unwrap_err();
     assert!(
@@ -182,7 +163,6 @@ const W_RET_PATHS: &str = "return paths disagree on row ownership";
 const W_EXPANSION_H: &str = "'h' is not an expansion — a call through a value needs a closure";
 const W_MOVED_ALIAS: &str = "may be moved here";
 const W_TYPE_CONFLICT: &str = "type conflict";
-const FATAL_PRESENCE: &str = "alm fatal: presence test on a released row";
 
 // ---------------------------------------------------------------------
 // P2 core — the multi-level temp-ctor fiction face (`return t[0][0]`).
@@ -728,13 +708,13 @@ fn chain_res_top_auto_clean_compiled_wall() {
     );
 }
 
-// the g-before-h order (the audit-restored Decline face): a
-// forward-declared callee is unresolvable in EVERY fixpoint pass — the
-// walk scopes reset per pass (mod.rs) — so `resolve_fn` declines and
-// the sticky impure mark keeps the fn's reads unpublished (the safe
-// direction the Card 3d audit restored). The retry can never observe
-// h's binding; the fix is a fn-name hoisting pre-pass, banked to
-// Card 3e. Pinned here as the observed residual.
+// the g-before-h order: `h` is a root global defined later in the file.
+// Card 3f: a pass-invariant hoist table (callee reference id -> the
+// single-assigned root fn) backs `resolve_fn`'s fallback, so pass 1 defers
+// (not declines) on the unwalked callee and pass 2 grounds the chain — the
+// h-before-g facts. A callee that deferred last pass defers its caller too,
+// so a reverse chain publishes back to front. The compiled lane keeps its
+// verbatim wall.
 const CHAIN_ARG_GFIRST: &str = "\
 function g(t)
   return h(t[0])
@@ -748,8 +728,8 @@ print(r[0])
 ";
 
 #[test]
-fn chain_arg_gfirst_banked_residual() {
-    assert_auto_fatal("c3d_chain_arg_gfirst", CHAIN_ARG_GFIRST, FATAL_PRESENCE);
+fn chain_arg_gfirst_auto_clean_compiled_wall() {
+    assert_clean_auto("c3d_chain_arg_gfirst", CHAIN_ARG_GFIRST, "1\n");
     assert_refuses(
         "c3d_chain_arg_gfirst_compiled",
         "compiled",
@@ -771,8 +751,8 @@ print(r[0])
 ";
 
 #[test]
-fn chain_res_gfirst_banked_residual() {
-    assert_auto_fatal("c3d_chain_res_gfirst", CHAIN_RES_GFIRST, FATAL_PRESENCE);
+fn chain_res_gfirst_auto_clean_compiled_wall() {
+    assert_clean_auto("c3d_chain_res_gfirst", CHAIN_RES_GFIRST, "1\n");
     assert_refuses(
         "c3d_chain_res_gfirst_compiled",
         "compiled",

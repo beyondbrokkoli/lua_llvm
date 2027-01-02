@@ -425,3 +425,253 @@ fn c3f_swap1_ret_escape_banked_leak() {
     assert_no_fatal_leaks("c3f_swap1_ret", SWAP1_RET, "1\n", 1);
     assert_refuses("c3f_swap1_ret_compiled", "compiled", SWAP1_RET, W_RET_PATHS);
 }
+
+const FATAL_PRESENCE: &str = "alm fatal: presence test on a released row";
+const W_EXPANSION_G: &str = "'g' is not an expansion — a call through a value needs a closure";
+const W_MUTUAL: &str = "a mutual-recursion cycle carries a table across its frames";
+
+/// The banked residual pin: the auto lane compiles but the run dies on the
+/// exact runtime fatal (pinned so the residual cannot move silently).
+fn assert_auto_fatal(name: &str, program: &str, needle: &str) {
+    let run = build_and_run(name, &["--compile=auto"], program).expect("the auto lane compiles");
+    assert!(
+        !run.ok,
+        "{name}/auto was expected to fatal at runtime but exited clean: stdout={:?} stderr={:?}",
+        run.stdout, run.stderr
+    );
+    assert!(
+        run.stderr.contains(needle),
+        "{name}/auto: the fatal does not name its face.\n-- wanted --\n{needle}\n-- got --\n{}",
+        run.stderr
+    );
+}
+
+/// The analyzer's fixpoint pass count, read from the `[fixpoint] pass N`
+/// trace the binary emits when `ALM_DBG` is set (a check-mode compile; the
+/// compile itself may refuse — the trace precedes the refusal).
+fn fixpoint_passes(name: &str, program: &str) -> usize {
+    let src = write_case(name, program);
+    let out = Command::new(alm_bin())
+        .env("ALM_DBG", "1")
+        .arg("--compile=auto")
+        .arg(&src)
+        .output()
+        .expect("spawn alm");
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| l.contains("[fixpoint] pass "))
+        .count()
+}
+
+// ---------------------------------------------------------------------
+// Track B — the g-before-h walk order. A root global (`function name` /
+// `name = function`) assigned exactly once resolves at every call site no
+// enclosing `local` shadows, even one written before the definition: a
+// pass-invariant hoist table (callee reference id -> fn) backs the lexical
+// lookup's fallback, and a callee that deferred last pass defers its caller
+// too, so a reverse chain publishes back to front. Option A: `local h;`
+// forward decls stay with the checker (refused, both lanes).
+// ---------------------------------------------------------------------
+
+const THREE_DEEP_REVERSE: &str = "\
+function f(t)
+  return g(t[0])
+end
+function g(t)
+  return h(t[0])
+end
+function h(u)
+  return u[0]
+end
+local b = {1}
+local r = f({ { { b } } })
+print(r[0])
+";
+
+#[test]
+fn c3f_three_deep_reverse_chain_converges() {
+    assert_clean_auto("c3f_rev3", THREE_DEEP_REVERSE, "1\n");
+    assert_refuses(
+        "c3f_rev3_compiled",
+        "compiled",
+        THREE_DEEP_REVERSE,
+        W_RET_PATHS,
+    );
+    // baseline was 2 passes (every pass declined); the hoist needs one pass
+    // per link to publish back to front, then one to confirm stability
+    let passes = fixpoint_passes("c3f_rev3_passes", THREE_DEEP_REVERSE);
+    assert!(
+        (3..=8).contains(&passes),
+        "the reverse chain must re-iterate and terminate — got {passes} passes"
+    );
+}
+
+const THREE_DEEP_FORWARD: &str = "\
+function h(u)
+  return u[0]
+end
+function g(t)
+  return h(t[0])
+end
+function f(t)
+  return g(t[0])
+end
+local b = {1}
+local r = f({ { { b } } })
+print(r[0])
+";
+
+#[test]
+fn c3f_three_deep_forward_control_is_unchanged() {
+    assert_clean_auto("c3f_fwd3", THREE_DEEP_FORWARD, "1\n");
+    assert_refuses(
+        "c3f_fwd3_compiled",
+        "compiled",
+        THREE_DEEP_FORWARD,
+        W_RET_PATHS,
+    );
+    assert_eq!(fixpoint_passes("c3f_fwd3_passes", THREE_DEEP_FORWARD), 2);
+}
+
+const MUTUAL_RECURSION: &str = "\
+function g(t, n)
+  if n == 0 then
+    return t[0]
+  else
+    return h(t, n - 1)
+  end
+end
+function h(t, n)
+  return g(t, n)
+end
+local b = {1}
+local r = g({ b }, 3)
+print(r[0])
+";
+
+#[test]
+fn c3f_mutual_recursion_refused_both_lanes_and_terminates() {
+    assert_refuses("c3f_mutual_auto", "auto", MUTUAL_RECURSION, W_MUTUAL);
+    assert_refuses(
+        "c3f_mutual_compiled",
+        "compiled",
+        MUTUAL_RECURSION,
+        W_MUTUAL,
+    );
+    // the analyzer runs before the checker's cycle wall: a cycle's
+    // first-walked member declines, both converge impure, the loop ends
+    assert!(
+        fixpoint_passes("c3f_mutual_passes", MUTUAL_RECURSION) <= 8,
+        "a cycle must not spin the fixpoint"
+    );
+}
+
+// Banked residual, pinned so it cannot move silently: a name assigned more
+// than once is excluded from the hoist table by ruling, so `g` still
+// summarizes through the analyzer's own callee binding (measured ground: the
+// instance tree binds the call to the LAST literal — `lane int 1` — both
+// before and after the hoist; never the FIRST literal's `lane int 0` face)
+// and the pre-card runtime residual stands.
+const REASSIGNED_ROOT: &str = "\
+function g(t)
+  return h(t)
+end
+function h(t)
+  return t[0]
+end
+h = function(t)
+  return t[1]
+end
+local b = {1}
+local c = {2}
+local r = g({ b, c })
+print(r[0])
+";
+
+#[test]
+fn c3f_reassigned_root_global_is_not_hoisted() {
+    let dump = dump_own("c3f_reassigned_dump", REASSIGNED_ROOT);
+    assert!(
+        !dump.contains("ret borrow-of-param 0 lane int 0"),
+        "a reassigned root global must not be hoisted to its first literal:\n{dump}"
+    );
+    assert_auto_fatal("c3f_reassigned", REASSIGNED_ROOT, FATAL_PRESENCE);
+    assert_refuses(
+        "c3f_reassigned_compiled",
+        "compiled",
+        REASSIGNED_ROOT,
+        W_RET_PATHS,
+    );
+}
+
+// An inner `local h` shadows the later root global at the call site; the
+// call binds the local (the table never names a shadowed site).
+const SHADOWED_INNER_LOCAL: &str = "\
+function g(t)
+  local h = function(u)
+    return u[0]
+  end
+  return h(t[0])
+end
+function h(u)
+  return u[1]
+end
+local b = {1}
+local r = g({ { b } })
+print(r[0])
+";
+
+#[test]
+fn c3f_shadowed_inner_local_binds_the_local() {
+    assert_clean_auto("c3f_shadowed", SHADOWED_INNER_LOCAL, "1\n");
+}
+
+// Option A boundary: a `local h;` forward decl stays with the checker —
+// refused in both lanes, by each lane's own wall (the compiled lane calls
+// through closures, so it has no expansion wall).
+const LOCAL_FWD_DECL: &str = "\
+local h
+local function g(t)
+  return h(t[0])
+end
+h = function(t)
+  return t[0]
+end
+local b = {1}
+local r = g({ { b } })
+print(r[0])
+";
+
+#[test]
+fn c3f_local_forward_decl_stays_refused_both_lanes() {
+    assert_refuses("c3f_local_fwd_auto", "auto", LOCAL_FWD_DECL, W_EXPANSION_H);
+    assert_refuses(
+        "c3f_local_fwd_compiled",
+        "compiled",
+        LOCAL_FWD_DECL,
+        W_RET_PATHS,
+    );
+}
+
+// A later `local g` is a different binding, not a forward decl (CHAIN2).
+const CHAIN2_LATER_LOCAL: &str = "\
+local f = function()
+  local h = function(x) return g(x) end
+  local g = function(t) return { t } end
+  local b = {1}
+  h({ b })
+  return 0
+end
+print(f())
+";
+
+#[test]
+fn c3f_chain2_later_local_stays_refused_both_lanes() {
+    assert_refuses("c3f_chain2_auto", "auto", CHAIN2_LATER_LOCAL, W_EXPANSION_G);
+    assert_refuses(
+        "c3f_chain2_compiled",
+        "compiled",
+        CHAIN2_LATER_LOCAL,
+        W_EXPANSION_G,
+    );
+}

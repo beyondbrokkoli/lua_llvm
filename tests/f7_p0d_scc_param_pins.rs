@@ -23,9 +23,10 @@
 //!   `m7` (asymmetric-site swap) — rc 134 stack overflow in both
 //!   lanes. Ten crash faces, one root cause.
 //! * `s5`/`s5b`/`s5c`/`s5d` (mutual) — refused by the standing F6b
-//!   table-cycle wall; the mutual ghost cycle cannot even form (the
-//!   shape walk resolves callees lexically, so a forward-declared
-//!   callee never resolves inside the referencing body).
+//!   table-cycle wall; the mutual ghost cycle cannot even form (the shape
+//!   walk resolves callees lexically — Card 3f's root-fn hoist resolves a
+//!   later root global, but a cycle's first-walked member still declines, so
+//!   both members converge impure and no ghost cycle forms).
 //! * `s7` (captured table) / `s8` (permutation, one stored) —
 //!   refused by the standing W7/W2 walls.
 //! * `i2`/`i3`/`i4` (the P0b isolation trio) — clean at baseline.

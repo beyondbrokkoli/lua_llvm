@@ -841,6 +841,18 @@ struct Analyzer {
     addr_taken: BTreeSet<NodeId>,
     fn_ret_reads: BTreeMap<NodeId, BTreeMap<String, BTreeSet<RetReadPath>>>,
     fn_ret_read_impure: BTreeSet<NodeId>,
+    /// Card 3f Track B: callee Identifier id -> the fn literal of a root
+    /// global (`function name` / `name = function`) that is assigned exactly
+    /// once anywhere in the program, at call sites no enclosing `local`
+    /// shadows. Built once before the fixpoint (pass-invariant) and consulted
+    /// only when the lexical lookup finds no fn yet.
+    hoisted_callees: BTreeMap<NodeId, NodeId>,
+    /// fns whose return deferred on an unsettled callee in the CURRENT pass
+    /// (re-derived per pass, like the Card 3e call maps)
+    fn_ret_deferred: BTreeSet<NodeId>,
+    /// the previous pass's `fn_ret_deferred` — the only order-insensitive
+    /// signal a caller defined BEFORE its callee can read
+    fn_ret_prev_deferred: BTreeSet<NodeId>,
     ret_read_ghosts: BTreeMap<(NodeId, usize, RetReadPath), usize>,
     fn_ret_params: BTreeMap<NodeId, BTreeSet<usize>>,
     fn_ret_nonparam_table: BTreeSet<NodeId>,
@@ -1077,6 +1089,9 @@ pub fn analyze_with_own_plan(
         addr_taken: BTreeSet::new(),
         fn_ret_reads: BTreeMap::new(),
         fn_ret_read_impure: BTreeSet::new(),
+        hoisted_callees: BTreeMap::new(),
+        fn_ret_deferred: BTreeSet::new(),
+        fn_ret_prev_deferred: BTreeSet::new(),
         ret_read_ghosts: BTreeMap::new(),
         fn_ret_params: BTreeMap::new(),
         fn_ret_nonparam_table: BTreeSet::new(),
@@ -1100,7 +1115,9 @@ pub fn analyze_with_own_plan(
         loop_scope_entries: Vec::new(),
     };
 
+    a.hoisted_callees = hoist_root_fns(ctx.ast);
     let mut prev_end: Vec<Scope> = Vec::new();
+    let mut prev_deferred: BTreeSet<NodeId> = BTreeSet::new();
     let mut dbg_pass: u32 = 0;
     omni::begin_analysis();
     loop {
@@ -1130,13 +1147,24 @@ pub fn analyze_with_own_plan(
         a.call_ret_edge_shapes.clear();
         a.call_join_tags.clear();
         a.own.arm_exit_edge_frees.clear();
+        // Card 3f Track B: the per-pass deferred set is re-derived; the
+        // previous pass's copy is the only order-insensitive signal a caller
+        // defined before its callee can read (see `forwarded_ret_reads`).
+        a.fn_ret_prev_deferred = prev_deferred.clone();
+        a.fn_ret_deferred.clear();
         // `fn_ret_edge_detail_map` stays consistent with
         // `fn_ret_edge_shapes`: both are keyed by fn and re-inserted
         // (overwritten) at every fn pop, so neither clears per pass.
         a.walk_stmts(None, ctx.ast);
         let end = a.walk.scopes.clone();
-        let stable = end == prev_end && !a.walk.changed;
+        let deferred = std::mem::take(&mut a.fn_ret_deferred);
+        // Card 3f Track B: a deferred set that is still changing is a
+        // monotone convergence signal — a reverse chain publishes back to
+        // front, one fn per pass, and a cycle's first-walked member declines
+        // (both members converge impure), so the set reaches `{}`
+        let stable = end == prev_end && !a.walk.changed && deferred == prev_deferred;
         prev_end = end.clone();
+        prev_deferred = deferred;
         omni::dump_scopes(&format!("end of fixpoint pass {dbg_pass}"), &end);
         if stable {
             break;
@@ -2072,4 +2100,155 @@ fn ever_rebound_names(ast: &[crate::ast::Stmt]) -> BTreeSet<String> {
     };
     let _ = crate::visit::walk_stmts(&mut v, ast);
     v.out
+}
+
+/// Card 3f Track B: the root-fn hoist table — callee Identifier id -> the
+/// fn literal it names. A bare-name assignment target that is assigned
+/// exactly once anywhere in the program (so its one fn literal IS the value
+/// every call sees) is resolvable at every call site that no enclosing
+/// `local` shadows, including one written before the definition. Keyed by
+/// the callee reference's own id so the walk's binding generations never
+/// enter the key. Reassigned names, `local` forward decls, and shadowed call
+/// sites are simply absent — their calls keep today's answer.
+fn hoist_root_fns(ast: &[Stmt]) -> BTreeMap<NodeId, NodeId> {
+    struct Scan<'a> {
+        assigns: &'a mut BTreeMap<String, Vec<Option<NodeId>>>,
+        calls: &'a mut Vec<(NodeId, String)>,
+        scopes: Vec<BTreeSet<String>>,
+    }
+    impl Scan<'_> {
+        fn shadowed(&self, name: &str) -> bool {
+            self.scopes.iter().any(|s| s.contains(name))
+        }
+        fn walk(&mut self, body: &[Stmt]) {
+            for stmt in body {
+                self.walk_stmt(stmt);
+            }
+        }
+        fn walk_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::LocalDecl { names, exprs, .. } => {
+                    // declared names shadow from here on (conservatively,
+                    // inside the initializer too)
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.extend(names.iter().cloned());
+                    }
+                    for e in exprs {
+                        self.walk_expr(e);
+                    }
+                }
+                Stmt::Assignment { name, expr, .. } => {
+                    let fn_id = match expr {
+                        Expr::Function { id, .. } => Some(*id),
+                        _ => None,
+                    };
+                    self.assigns.entry(name.clone()).or_default().push(fn_id);
+                    self.walk_expr(expr);
+                }
+                Stmt::IndexAssign {
+                    obj, key, value, ..
+                } => {
+                    self.walk_expr(obj);
+                    self.walk_expr(key);
+                    self.walk_expr(value);
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    self.walk_expr(condition);
+                    self.scopes.push(BTreeSet::new());
+                    self.walk(body);
+                    self.scopes.pop();
+                }
+                Stmt::Do { body, .. } => {
+                    self.scopes.push(BTreeSet::new());
+                    self.walk(body);
+                    self.scopes.pop();
+                }
+                Stmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.walk_expr(condition);
+                    self.scopes.push(BTreeSet::new());
+                    self.walk(then_body);
+                    self.walk(else_body);
+                    self.scopes.pop();
+                }
+                Stmt::Print { exprs, .. } => {
+                    for e in exprs {
+                        self.walk_expr(e);
+                    }
+                }
+                Stmt::Expr { expr, .. } => self.walk_expr(expr),
+                Stmt::Return { value, .. } => {
+                    if let Some(e) = value {
+                        self.walk_expr(e);
+                    }
+                }
+                Stmt::Break { .. } => {}
+            }
+        }
+        fn walk_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Function { params, body, .. } => {
+                    self.scopes.push(params.iter().cloned().collect());
+                    self.walk(body);
+                    self.scopes.pop();
+                }
+                Expr::Call { callee, args, .. } => {
+                    if let Expr::Identifier { name, id } = callee.as_ref()
+                        && !self.shadowed(name)
+                    {
+                        self.calls.push((*id, name.clone()));
+                    }
+                    self.walk_expr(callee);
+                    for a in args {
+                        self.walk_expr(a);
+                    }
+                }
+                Expr::TableCtor { entries, .. } => {
+                    for (_, e) in entries {
+                        self.walk_expr(e);
+                    }
+                }
+                Expr::Field { obj, .. } => self.walk_expr(obj),
+                Expr::Index { obj, key, .. } => {
+                    self.walk_expr(obj);
+                    self.walk_expr(key);
+                }
+                Expr::UnaryOp { expr, .. } => self.walk_expr(expr),
+                Expr::BinaryOp { left, right, .. } => {
+                    self.walk_expr(left);
+                    self.walk_expr(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut assigns: BTreeMap<String, Vec<Option<NodeId>>> = BTreeMap::new();
+    let mut calls: Vec<(NodeId, String)> = Vec::new();
+    let mut scan = Scan {
+        assigns: &mut assigns,
+        calls: &mut calls,
+        scopes: vec![BTreeSet::new()],
+    };
+    scan.walk(ast);
+    drop(scan);
+    let single: BTreeMap<String, NodeId> = assigns
+        .iter()
+        .filter_map(|(name, asg)| match asg.as_slice() {
+            [Some(fn_id)] => Some((name.clone(), *fn_id)),
+            _ => None,
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for (id, name) in calls {
+        if let Some(fn_id) = single.get(&name) {
+            out.insert(id, *fn_id);
+        }
+    }
+    out
 }
