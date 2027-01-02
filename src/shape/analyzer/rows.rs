@@ -936,8 +936,21 @@ impl Analyzer {
                 }
             }
         }
+        // `same_row` compares ghosts by their BASES, so a chained
+        // re-house — a row re-housed through an intermediate housing —
+        // presents a disjoint base and slips past it. the birth sites
+        // close that hole: a row re-housed through an intermediate
+        // housing carries the same birth site, so the second housing
+        // store refuses — one row has exactly one housing at every
+        // hop. the site arm pairs only two PRESENT birth sites: a
+        // missing birth site never matches (two `None`s are not a
+        // shared birth).
         for &h in &self.lattice.housed_ghosts {
-            if h != g && self.same_row(g, h) {
+            if h != g
+                && (self.same_row(g, h)
+                    || (self.lattice.ghost_site.contains_key(&g)
+                        && self.lattice.ghost_site.get(&g) == self.lattice.ghost_site.get(&h)))
+            {
                 return Err(ShapeError(Diagnostic::lifetime(
                     "the row read is already housed in another cell — \
                      one row has exactly one housing",

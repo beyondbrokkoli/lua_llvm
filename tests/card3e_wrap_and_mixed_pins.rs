@@ -46,12 +46,14 @@
 //! now refuses with the ungrounded-birth wall in both lanes (pinned) —
 //! and the fixpoint clears the per-pass call/mixed-join maps.
 //!
-//! Deferred (banked with Oversight's ruling): chained re-housing
-//! (`local u = { r[0] }`). Measured identical on the card3e base and
-//! this tree: the overwrite face accepts where it should refuse, and
-//! the clean read face compiles clean, prints 1, then DOUBLE FREEs at
-//! exit (rc 134) — a pre-existing single-hop
-//! `check_row_housing`/`housed_in_release` gap for the deferred queue.
+//! Closed (Card 3g Commit 1 — was deferred, banked with Oversight's
+//! ruling): chained re-housing (`local u = { r[0] }`). History, as
+//! measured identical on the card3e base and this tree: the overwrite
+//! face accepted where it should refuse, and the clean read face
+//! compiled clean, printed 1, then DOUBLE FREEs at exit (rc 134) — the
+//! second housing store now refuses in both lanes with the standing
+//! one-housing wall (the chained hops share one birth site), pinned in
+//! the card3g pin file (`tests/card3g_rehouse_and_reassigned_pins.rs`).
 
 mod common;
 
