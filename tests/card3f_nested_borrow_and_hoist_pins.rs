@@ -132,6 +132,7 @@ fn dump_own(name: &str, program: &str) -> String {
 
 const W_RET_PATHS: &str = "return paths disagree on row ownership";
 const W_EXPANSION_H: &str = "'h' is not an expansion — a call through a value needs a closure";
+const W_PARAM_STORE_G: &str = "the compiled fn 'g' stores into its parameter 't'";
 
 // ---------------------------------------------------------------------
 // The headline: the callee returns a 2-hop row and the caller overwrites
@@ -403,6 +404,80 @@ fn c3f_v3_named_arg_root_residual_leaks_one() {
     );
 }
 
+// The named-arg swap spelled inside a function, with the housing `a` a ROOT
+// local captured by `f`: `a` outlives `f`'s return edge; the borrower `r`
+// dies on it. No owned local of `f` dies on that edge, so the edge carries
+// no legacy row and the derived rows go through the `legacy.is_empty()`
+// branch of `derive_exit_edge_frees`, where the eligibility filter applies:
+// `r`'s detached release is planned. S3-B's exit-edge plan is complete by
+// itself; the root-scope twin above leaks only because root scope has no
+// return edge. Measured: the auto lane prints `1` and leaks nothing. The
+// compiled lane refuses on the F7 param-store wall — a different wall from
+// the root twin's — and the needle names the callee and the parameter.
+const V3_IN_FN_HOUSING_OUTLIVES: &str = "\
+local a = { { {1} } }
+local f = function()
+  local g = function(t)
+    local q = t[0]
+    t[0] = { { 9 } }
+    return q[0]
+  end
+  local r = g(a)
+  return r[0]
+end
+print(f())
+";
+
+// The same swap with the housing `a` a local OF `f`: `a` and the borrower
+// `r` die on the same return edge. Mechanism, read from the merge code, not
+// instrumented: the edge carries `a`'s legacy free, so the legacy row set is
+// non-empty; derived-only rows are filtered for eligibility only in the
+// `legacy.is_empty()` branch of `derive_exit_edge_frees`; when legacy rows
+// are present, the derived rows are admitted only if `edge_rows_match` pairs
+// the two sets; on a mismatch the branch keeps just the legacy rows plus the
+// by-site extras, so the eligible derived detached release for `r` is
+// dropped and the detached row `r` is housed in is never released. Measured:
+// the auto lane prints `1`, exits 0, and stderr names exactly
+// `1 allocation(s) leaked at exit` — a conservative leak, never a crash. The
+// compiled lane refuses on W_RET_PATHS. Banked residual: the fix belongs to
+// the polish card (an own-lane merge change that lets eligible derived rows
+// survive the legacy-mismatch branch). It is not fixed here.
+const V3_IN_FN_HOUSING_DIES: &str = "\
+local f = function()
+  local a = { { {1} } }
+  local g = function(t)
+    local q = t[0]
+    t[0] = { { 9 } }
+    return q[0]
+  end
+  local r = g(a)
+  return r[0]
+end
+print(f())
+";
+
+#[test]
+fn c3f_v3_in_fn_housing_outlives_edge_auto_clean() {
+    assert_clean_auto("c3f_v3_infn_outlives", V3_IN_FN_HOUSING_OUTLIVES, "1\n");
+    assert_refuses(
+        "c3f_v3_infn_outlives_compiled",
+        "compiled",
+        V3_IN_FN_HOUSING_OUTLIVES,
+        W_PARAM_STORE_G,
+    );
+}
+
+#[test]
+fn c3f_v3_in_fn_housing_dies_on_edge_leaks_one() {
+    assert_no_fatal_leaks("c3f_v3_infn_dies", V3_IN_FN_HOUSING_DIES, "1\n", 1);
+    assert_refuses(
+        "c3f_v3_infn_dies_compiled",
+        "compiled",
+        V3_IN_FN_HOUSING_DIES,
+        W_RET_PATHS,
+    );
+}
+
 // The escaping row leaks through the SAME banked 1-alloc exit leak the
 // direct-chain `PR3-ret` spelling has had since Card 3c.
 const SWAP1_RET: &str = "\
@@ -571,7 +646,20 @@ fn c3f_mutual_recursion_refused_both_lanes_and_terminates() {
 // summarizes through the analyzer's own callee binding (measured ground: the
 // instance tree binds the call to the LAST literal — `lane int 1` — both
 // before and after the hoist; never the FIRST literal's `lane int 0` face)
-// and the pre-card runtime residual stands.
+// and the pre-card runtime residual stands. The run is a LIVE rc 134: the
+// auto lane compiles, then the run aborts at run time on `presence test on
+// a released row`. This is a BANKED residual — not a clean refusal, and not
+// a clean run. The two lanes disagree. The own lane's instance tree
+// (checker-resolved) binds `h` to the LAST literal — the own dump reads
+// `ret borrow-of-param 0 lane int 1` — which is correct at run time. The
+// shape lane's `ret_param_reads` stays gated by the sticky
+// `fn_ret_read_impure` mark on `g`: the walk's lexical lookup of `h` fails,
+// and `h` is kept out of the hoist table because it is assigned twice
+// (`hoist_root_fns` admits single-assignment names only), so the call
+// `h(t)` has an alien ret-read face. The caller's temp therefore dies with
+// no keep, and `r` points at a released row. Ruling Q5: probe interleaved
+// calls (a call between the two assignments of `h`) before changing either
+// lane — last-assignment-wins is wrong at run time for an interleaved call.
 const REASSIGNED_ROOT: &str = "\
 function g(t)
   return h(t)
