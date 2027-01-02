@@ -17,12 +17,11 @@
 //! observed residuals): the return-wrap faces (`P1-wrap`/`P2-wrap`),
 //! the mixed-return-path poison (`P1-mixed-impure`), the escaping-row
 //! 1-alloc leak (`P2-ret`/`PR3-ret` — pinned with the leak count so it
-//! is tracked), the g-before-h walk-order limitation (a forward-declared
+//! is tracked), and the g-before-h walk-order limitation (a forward-declared
 //! callee is invisible to every fixpoint pass because the walk scopes
-//! reset per pass), and the `P2-bare-overwrite` displacement face (the
-//! own lane's `BorrowSource` vocabulary is 1-level, so a call-result
-//! binding cannot carry the nested borrow the store's displace-keeps
-//! need).
+//! reset per pass). The `P2-bare-overwrite` displacement face landed in
+//! Card 3f: the own lane's `SlotPath` ret effects carry a nested borrow
+//! across the call, so the call-result binding is a real borrower.
 //!
 //! Every clean pin checks exit code, stdout, and the zero-leak stderr
 //! contract in BOTH lanes unless the compiled wall refuses by design
@@ -828,14 +827,12 @@ fn mixed_unresolved_cb_impure_mark_kept() {
 // the call bound the chained row out of it.
 // ---------------------------------------------------------------------
 
-// BANKED to Card 3e: the auto lane still dies. `r`'s borrow of `a`'s
-// slot chain lives in the shape-side ghost/lineage facts, but the
-// store's displace-keeps are own-lane machinery and the own lane's
-// `BorrowSource` vocabulary is 1-level — the call instance summarizes
-// `ret unknown`, `r` stays `maybe-moved`, and the displaced row dies.
-// (The direct-chain spelling of the same face is the clean
-// `pr3_overwrite` pin from the recon; the own lane expresses that one.)
-// The compiled lane keeps its verbatim wall.
+// Card 3f: the call-result binding carries the nested borrow. `g`'s SlotPath
+// ret effect names `t[0][0]` as a path below the argument, so `r` lands as a
+// real borrower and the overwrite's displace-keeps name `r`: the displaced
+// housing dies, the kept row survives to the read, and `r`'s detached exit
+// free releases it. Clean in the auto lane; the compiled lane keeps its
+// verbatim wall.
 const P2_BARE_OVERWRITE: &str = "\
 local f = function()
   local g = function(t) return t[0][0] end
@@ -849,8 +846,8 @@ print(f())
 ";
 
 #[test]
-fn p2_bare_overwrite_banked_residual() {
-    assert_auto_fatal("c3d_p2_bare_overwrite", P2_BARE_OVERWRITE, FATAL_RELEASED);
+fn p2_bare_overwrite_auto_clean_compiled_wall() {
+    assert_clean_auto("c3d_p2_bare_overwrite", P2_BARE_OVERWRITE, "1\n");
     assert_refuses(
         "c3d_p2_bare_overwrite_compiled",
         "compiled",

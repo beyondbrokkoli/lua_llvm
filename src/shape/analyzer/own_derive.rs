@@ -1172,6 +1172,16 @@ impl<'a, 'u> Oracle<'a, 'u> {
                                             }
                                             reachable_from(&facts, id, &box_roots, *alloc)
                                         }
+                                        BorrowSource::SlotPath { alloc, lanes } => {
+                                            live_exit_slot_path(
+                                                &facts,
+                                                id,
+                                                *alloc,
+                                                lanes,
+                                                &box_roots,
+                                                facts.exit_allocs.get(id).and_then(|m| m.get(key)),
+                                            )
+                                        }
                                         _ => false,
                                     })
                             } else {
@@ -1378,6 +1388,44 @@ fn live_exit_slot<'f>(
     Some(sv)
 }
 
+/// Card 3f: the per-hop generalization of the `Slot` liveness check for a
+/// `SlotPath` source — every hop's slot is live at the exit, the cell's
+/// rows (when it has any) sit in the final hop, and the root is reachable
+/// from the sweep roots. A displaced hop is a dead path, so the answer is
+/// `false` exactly as it is for a displaced `Slot`.
+fn live_exit_slot_path(
+    facts: &OwnFacts,
+    inst: &InstanceId,
+    alloc: AllocId,
+    lanes: &[SlotLane],
+    roots: &BTreeSet<AllocId>,
+    rows: Option<&BTreeSet<AllocId>>,
+) -> bool {
+    let Some((first, rest)) = lanes.split_first() else {
+        return false;
+    };
+    let Some(sv) = live_exit_slot(facts, inst, alloc, first) else {
+        return false;
+    };
+    let mut frontier = sv.allocs.clone();
+    for lane in rest {
+        let mut next = BTreeSet::new();
+        for a in &frontier {
+            let Some(sv) = live_exit_slot(facts, inst, *a, lane) else {
+                return false;
+            };
+            next.extend(sv.allocs.iter().copied());
+        }
+        frontier = next;
+    }
+    if let Some(rows) = rows
+        && !rows.iter().all(|a| frontier.contains(a))
+    {
+        return false;
+    }
+    reachable_from(facts, inst, roots, alloc)
+}
+
 fn reachable_from(
     facts: &OwnFacts,
     inst: &InstanceId,
@@ -1476,6 +1524,11 @@ pub(super) fn still_housed_under(
             BorrowSource::Param(_) if allow_param => {}
             BorrowSource::Param(_) => return false,
             BorrowSource::Upval { .. } => return false,
+            BorrowSource::SlotPath { alloc, lanes } => {
+                if !live_exit_slot_path(facts, inst, *alloc, lanes, roots, allocs) {
+                    return false;
+                }
+            }
         }
     }
     true

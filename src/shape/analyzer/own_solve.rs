@@ -72,6 +72,10 @@ impl OwnState {
     }
 }
 
+/// Card 3f: the longest param-relative slot path a borrow source carries.
+/// Past it the read keeps only its 1-hop facts (the pre-card answer).
+pub(crate) const MAX_SLOT_PATH_HOPS: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BorrowSource {
     Slot {
@@ -83,6 +87,15 @@ pub enum BorrowSource {
         key: BindingKey,
     },
     Param(usize),
+    /// Card 3f: an n-hop (n >= 2) slot read rooted at `alloc` — the
+    /// caller-relative path a nested borrow needs to survive a call
+    /// boundary (`t[0][0]` is `SlotPath { alloc: t, lanes: [0, 0] }`).
+    /// Composed only from a base that already carries a `Slot`/`SlotPath`
+    /// source; the per-hop `Slot` facts stay alongside it unchanged.
+    SlotPath {
+        alloc: AllocId,
+        lanes: Vec<SlotLane>,
+    },
 }
 
 /// the Stage 2b-2b inline forwarding remap's outcome: the whole-table
@@ -91,6 +104,40 @@ pub enum BorrowSource {
 enum ForwardedRet {
     Alias(CellId),
     Slot(AllocId, SlotLane),
+    SlotPath(AllocId, Vec<SlotLane>),
+}
+
+/// Card 3f: does this call's ret effect borrow a slot(path) of a param whose
+/// argument is itself a `Slot`/`SlotPath` read? Then the result's borrow
+/// source is the argument's root with the callee's lanes appended (the
+/// call-side twin of `eval_slot_read`'s composition — `h(t[0])` against
+/// `h(u) return u[0]` roots the result at `t` with `[0, 0]`). An argument
+/// that is a whole param/local composes nothing: `forwarded_ret_remap`
+/// owns that face.
+fn compose_call_borrow(ret: &RetEffect, args: &[ExprVal]) -> Option<BTreeSet<BorrowSource>> {
+    let (param, callee_lanes): (usize, &[SlotLane]) = match ret {
+        RetEffect::BorrowOfParamSlot { param, lane } => (*param, std::slice::from_ref(lane)),
+        RetEffect::BorrowOfParamPath { param, lanes } => (*param, lanes.as_slice()),
+        _ => return None,
+    };
+    let arg = args.get(param)?;
+    let OwnState::Borrowed(srcs) = &arg.own else {
+        return None;
+    };
+    let mut composed = BTreeSet::new();
+    for src in srcs {
+        let (root, mut lanes) = match src {
+            BorrowSource::Slot { alloc, lane } => (*alloc, vec![lane.clone()]),
+            BorrowSource::SlotPath { alloc, lanes } => (*alloc, lanes.clone()),
+            BorrowSource::Upval { .. } | BorrowSource::Param(_) => continue,
+        };
+        if lanes.len() + callee_lanes.len() > MAX_SLOT_PATH_HOPS {
+            continue;
+        }
+        lanes.extend(callee_lanes.iter().cloned());
+        composed.insert(BorrowSource::SlotPath { alloc: root, lanes });
+    }
+    (!composed.is_empty()).then_some(composed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +295,13 @@ pub enum RetEffect {
         param: usize,
         lane: SlotLane,
     },
+    /// Card 3f: the multi-hop face of `BorrowOfParamSlot` — the returned
+    /// row sits `lanes` below the argument's own allocs. Never minted for a
+    /// 1-hop read (that stays `BorrowOfParamSlot`).
+    BorrowOfParamPath {
+        param: usize,
+        lanes: Vec<SlotLane>,
+    },
     Unknown,
 }
 
@@ -273,6 +327,13 @@ impl RetEffect {
                     lane: l.clone(),
                 }
             }
+            (
+                BorrowOfParamPath { param: p, lanes: l },
+                BorrowOfParamPath { param: q, lanes: m },
+            ) if p == q && l == m => BorrowOfParamPath {
+                param: *p,
+                lanes: l.clone(),
+            },
             _ => Unknown,
         }
     }
@@ -284,7 +345,8 @@ impl RetEffect {
             RetEffect::Unknown => OwnState::MaybeMoved,
             RetEffect::AliasOfParam(_)
             | RetEffect::AliasOfUpval(_)
-            | RetEffect::BorrowOfParamSlot { .. } => OwnState::Borrowed(BTreeSet::new()),
+            | RetEffect::BorrowOfParamSlot { .. }
+            | RetEffect::BorrowOfParamPath { .. } => OwnState::Borrowed(BTreeSet::new()),
         }
     }
 }
@@ -1099,12 +1161,25 @@ impl<'a> Solver<'a> {
                 // the chained summary dies, and the mid(t) -> g(t) keep
                 // never plans.
                 let mut own = effects.ret.own_state();
+                // Card 3f: a callee that borrows a slot of its param, called
+                // on an argument that is itself a nested read, composes — the
+                // result keeps the argument's root with the callee's lanes
+                // appended. The param-cell forwarding below still wins when
+                // it applies (a slot read never has a `source_cell`).
+                if let Some(composed) = compose_call_borrow(&effects.ret, &arg_vals) {
+                    own = OwnState::Borrowed(composed);
+                }
                 let mut source_cell = None;
                 match self.forwarded_ret_remap(&effects.ret, &arg_vals) {
                     Some(ForwardedRet::Alias(src)) => source_cell = Some(src),
                     Some(ForwardedRet::Slot(alloc, lane)) => {
                         let mut sources = std::collections::BTreeSet::new();
                         sources.insert(BorrowSource::Slot { alloc, lane });
+                        own = OwnState::Borrowed(sources);
+                    }
+                    Some(ForwardedRet::SlotPath(alloc, lanes)) => {
+                        let mut sources = std::collections::BTreeSet::new();
+                        sources.insert(BorrowSource::SlotPath { alloc, lanes });
                         own = OwnState::Borrowed(sources);
                     }
                     None => {}
@@ -1219,6 +1294,24 @@ impl<'a> Solver<'a> {
                 if *alloc == *a && l.may_alias(&lane) {
                     allocs.extend(slot.allocs.iter().copied());
                 }
+            }
+        }
+        // Card 3f: compose the hop onto the base's own slot sources so a
+        // nested read keeps its ROOT (`t[0][0]` → `SlotPath { alloc: t,
+        // lanes: [0, 0] }`). The per-hop `Slot` facts above are untouched;
+        // a path past the cap simply stops growing.
+        if let OwnState::Borrowed(base_sources) = &base.own {
+            for src in base_sources {
+                let (root, mut lanes) = match src {
+                    BorrowSource::Slot { alloc, lane } => (*alloc, vec![lane.clone()]),
+                    BorrowSource::SlotPath { alloc, lanes } => (*alloc, lanes.clone()),
+                    BorrowSource::Upval { .. } | BorrowSource::Param(_) => continue,
+                };
+                if lanes.len() >= MAX_SLOT_PATH_HOPS {
+                    continue;
+                }
+                lanes.push(lane.clone());
+                sources.insert(BorrowSource::SlotPath { alloc: root, lanes });
             }
         }
         {
@@ -1399,6 +1492,14 @@ impl<'a> Solver<'a> {
                             };
                         }
                     }
+                    BorrowSource::SlotPath { alloc, lanes } => {
+                        if let Some(param) = self.param_of_alloc(alloc, state) {
+                            return RetEffect::BorrowOfParamPath {
+                                param,
+                                lanes: lanes.clone(),
+                            };
+                        }
+                    }
                     BorrowSource::Param(_) => {}
                 }
             }
@@ -1446,6 +1547,13 @@ impl<'a> Solver<'a> {
                 self.param_cells.get(&src)?;
                 let alloc = *arg.allocs.iter().next()?;
                 Some(ForwardedRet::Slot(alloc, lane.clone()))
+            }
+            RetEffect::BorrowOfParamPath { param, lanes } => {
+                let arg = args.get(*param)?;
+                let src = arg.source_cell?;
+                self.param_cells.get(&src)?;
+                let alloc = *arg.allocs.iter().next()?;
+                Some(ForwardedRet::SlotPath(alloc, lanes.clone()))
             }
             _ => None,
         }

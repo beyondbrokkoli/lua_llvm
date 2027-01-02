@@ -204,6 +204,13 @@ pub fn render_own(
                         render_lane(lane)
                     );
                 }
+                super::own_solve::RetEffect::BorrowOfParamPath { param, lanes } => {
+                    let _ = writeln!(
+                        out,
+                        "    ret borrow-of-param {param} lanes [{}]",
+                        lanes.iter().map(render_lane).collect::<Vec<_>>().join(", ")
+                    );
+                }
             }
         }
         if let Some(states) = facts.exit_states.get(instance) {
@@ -315,6 +322,11 @@ fn render_own_state(own: &OwnState, ctor_lines: &[usize]) -> String {
                         "slot ctor@line {} lane {}",
                         ctor_line(alloc, ctor_lines),
                         render_lane(lane)
+                    ),
+                    super::own_solve::BorrowSource::SlotPath { alloc, lanes } => format!(
+                        "slot-path ctor@line {} lanes [{}]",
+                        ctor_line(alloc, ctor_lines),
+                        lanes.iter().map(render_lane).collect::<Vec<_>>().join(", ")
                     ),
                     super::own_solve::BorrowSource::Upval { key, .. } => {
                         format!("upval {}", render_key(key))

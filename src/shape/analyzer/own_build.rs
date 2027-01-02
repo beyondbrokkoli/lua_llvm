@@ -555,6 +555,26 @@ impl CalleeOracle for Oracle<'_, '_> {
                         }
                     }
                 }
+                RetEffect::BorrowOfParamPath { param, lanes } => {
+                    // Card 3f: walk the caller's slot map lane by lane from
+                    // the argument's own allocs — the n-hop twin of the
+                    // `BorrowOfParamSlot` arm above.
+                    if let Some(arg) = args.get(*param) {
+                        let mut frontier: BTreeSet<AllocId> = arg.allocs.clone();
+                        for lane in lanes {
+                            let mut next: BTreeSet<AllocId> = BTreeSet::new();
+                            for a in &frontier {
+                                for (k, v) in &state.slots {
+                                    if k.0 == *a && k.1.may_alias(lane) {
+                                        next.extend(v.allocs.iter().copied());
+                                    }
+                                }
+                            }
+                            frontier = next;
+                        }
+                        ret_allocs.extend(frontier);
+                    }
+                }
                 _ => {}
             }
             for (key, sites) in &summary.upval_effects {
